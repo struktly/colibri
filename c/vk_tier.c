@@ -20,6 +20,7 @@
  * stays on the primary device. A second device that fails gives its experts back
  * to the CPU and the tier goes on with the primary one. */
 #ifdef COLI_VULKAN
+#include "v41_stream_policy.h"
 #include "backend_names.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -4034,6 +4035,9 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
         double avail = (double)mem_available();
         double ram_room = avail > 0 ? avail - (double)T.c.ram_reserve - (double)T.c.dense_bytes - (double)T.c.ram_later - 2.0 * GiB : room;
         want = ram_room / 4;
+#if defined(COLI_VULKAN) && !defined(VKT_PLAN_GB_ENV)
+        if (avail > 0) want = v41_uma_bytes(ram_room, eng, coli_vk_device_name());
+#endif
         if (T.c.whole && T.exp_bytes) {
             /* in whole blocks of the pool, as `fit` counts them below */
             const size_t wb = coli_vk_block_bytes((size_t)256 << 20), per = wb / T.exp_bytes;
