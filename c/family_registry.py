@@ -40,6 +40,9 @@ class FamilyCapabilities:
     # command) and generates nothing. The engine confirms it at start-up with
     # `CAPS decide=1 chat=0`, which is what the gateway routes on.
     decision: bool = False
+    # Audio transcription / speech-to-text: the engine announces transcribe=1
+    # and serves POST /v1/audio/transcriptions through the gateway.
+    transcribe: bool = False
     # The numeric logprobs/echo channel (the SUBMIT `logprobs=` key): the engine
     # emits one ECHO frame per prompt position it read out, position 0 included
     # (" nan 0"), so the gateway can serve a run that starts at 0 -- which is what
@@ -53,8 +56,13 @@ class FamilyCapabilities:
     # of the key=value extension keys -- the shape decode_batch.h's coli_submit_parse
     # reads. The siblings speak a 6-field header (c/qwen36.c takes its keys straight
     # after top_p), so handing them the extra field puts a bare `0` where their
-    # parser wants `key=value` and the engine answers "bad submit extension".
+    # parser wants `key=value` and the engine refuses the header ("bad submit header").
     submit_gbytes: bool = False
+    # The engine seeds a request's sampler from the SUBMIT `seed=` key, in a state of
+    # that request's own, so two requests with the same seed and the same batch shape
+    # draw the same tokens. A family without it keeps `seed` accepted and ignored
+    # (#1720), and the gateway never puts the key on its wire.
+    seed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,6 +108,9 @@ class PlannerGeometry:
     # A dense checkpoint (no expert count in its config): zero experts is its shape,
     # not a broken MoE config, and the planner keeps every weight resident (#1757).
     dense: bool = False
+    # The float32 bytes of context_state_bytes that an engine keeping K and V as float16 holds in
+    # half (qwen38's served K/V, Q38_KV): resource_plan._engine_state_bytes takes it for the cache's sizing.
+    halved_state_bytes: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +144,9 @@ class FamilyDescriptor:
     has_gateway_adapter: bool = False
     has_cli_adapter: bool = False
     tune_prompt_template: str = "{prompt}"
+    # `coli tune` renders its prompts through the gateway (openai_server.tune_chat_prompt)
+    # instead of tune_prompt_template: the family's checkpoints ship different templates
+    tune_renders_chat: bool = False
     # The environment variable the engine reads for extra shard folders, a model
     # split across drives (st_init_multi: the shards of every listed folder, by
     # file name). The launcher looks there too before it calls a model incomplete
@@ -182,12 +196,13 @@ class FamilyDescriptor:
     # banner stampa display_scale come sempre.
     reference_experts: int = 0
     # "text" for the chat engines, "image" for a text-to-image pipeline,
-    # "decision" for a decision model. An image family has no KV cache, no
+    # "decision" for a decision model, "speech" for speech to text. An image family has no KV cache, no
     # experts and no chat template: coli routes it to the image REPL, the image
     # planner and POST /v1/images/generations, and every text-only invariant
     # (context variable, segment conformance, tuning) is scoped to modality
     # "text". A decision family has none of them either: it is served by
-    # `coli serve` / `coli web` and answers POST /v1/systemone only.
+    # `coli serve` / `coli web` and answers POST /v1/systemone only. A speech family
+    # (qwen3_asr) answers POST /v1/audio/transcriptions only: no chat, no tuning.
     modality: str = "text"
     # Where the tokenizer lives, relative to the model directory. A diffusers
     # pipeline keeps it in processor/, not at the root.
@@ -196,6 +211,8 @@ class FamilyDescriptor:
     # the tokenizer, relative to the model directory: what `coli doctor`
     # checks. Each decision family keeps its configuration in its own layout.
     checkpoint_files: tuple = ()
+    # Tried, in order, when tokenizer_file is absent.
+    tokenizer_fallbacks: tuple = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -378,6 +395,8 @@ _QWEN38_PREFILL_WORKSPACE_BYTES = 64 << 20
 # serve reads a prompt in segments of this many rows at most (q38_serve_prefill:
 # coli_prompt_segment_rows, 8192 with a dense chain, 2048 without), so a forward's
 # row buffers hold one segment, not the context. COLI_PROMPT_SEGMENT sets both.
+# (The CUDA chain reads a prompt past 8192 rows in segments of 16384 where 3 GB of RAM
+# are free when it arrives: that forward's rows are priced there, at run time.)
 _QWEN38_PROMPT_SEGMENT_ROWS = 8192
 
 
@@ -414,7 +433,7 @@ def _qwen38_geometry(config, context, _model_dir):
     vocab = _required_int(config, "vocab_size", family)
     max_positions = _required_int(config, "max_position_embeddings", family)
     eos = _required_int(config, "eos_token_id", family, 0)
-    if layers > 512 or hidden > 65536 or max_positions > 262144 or eos >= vocab:
+    if layers > 512 or hidden > 65536 or max_positions > 1048576 or eos >= vocab:
         raise ValueError(f"{family}: model dimensions exceed the native engine limits")
     if context > max_positions:
         raise ValueError(f"{family}: context {context} exceeds max_position_embeddings "
@@ -423,12 +442,13 @@ def _qwen38_geometry(config, context, _model_dir):
     if not isinstance(kinds, list) or len(kinds) != layers:
         raise ValueError(f"{family}: missing or invalid planning key 'layer_types'")
     # Upstream calls these ``full_attention``; early Qwen4-Exp exports and the
-    # tiny oracle call the same QSA layer ``qwen_sparse_attention``.
-    allowed_kinds = {"linear_attention", "full_attention", "qwen_sparse_attention"}
-    unknown_kinds = sorted({kind for kind in kinds if kind not in allowed_kinds})
+    # tiny oracle call the same QSA layer ``qwen_sparse_attention``; transformers
+    # after 5.16.1 saves it as ``indexed_attention``.
+    qsa_kinds = ("full_attention", "qwen_sparse_attention", "indexed_attention")
+    unknown_kinds = sorted({kind for kind in kinds if kind != "linear_attention" and kind not in qsa_kinds})
     if unknown_kinds:
         raise ValueError(f"{family}: unsupported layer types {unknown_kinds!r}")
-    full = sum(kind in ("full_attention", "qwen_sparse_attention") for kind in kinds)
+    full = sum(kind in qsa_kinds for kind in kinds)
     linear = layers - full
 
     n_kv = _required_int(config, "num_key_value_heads", family)
@@ -456,6 +476,8 @@ def _qwen38_geometry(config, context, _model_dir):
     # never grows it in place. One context-sized bank is therefore both the
     # steady allocation and the allocation peak; no old/new growth pair exists.
     context_state = full * context * (2 * n_kv * head_dim + index_kv * index_dim) * 4
+    # served, the engine keeps K and V as float16 (qwen38_core.h's Q38Kv: they are rounded where they are made)
+    halved_state = full * context * 2 * n_kv * head_dim * 4
 
     value_heads = _required_int(config, "linear_num_value_heads", family)
     key_dim = _required_int(config, "linear_key_head_dim", family)
@@ -554,7 +576,7 @@ def _qwen38_geometry(config, context, _model_dir):
         moe_chunk_bytes, delta_chunk_bytes)
     workspace = max(workspace, prefill_workspace)
     return PlannerGeometry(context_state, fixed, workspace,
-                           experts)
+                           experts, halved_state_bytes=halved_state)
 
 
 def _olmoe_geometry(config, context, _model_dir):
@@ -630,6 +652,19 @@ def _kimi_geometry(config, context, _model_dir):
     qh = qk_nope + qk_rope
     ws_mla = context * (q_lora + heads * qh + kv_lora + qk_rope +
                         2 * heads * v_head) * 4
+    # Kimi K3.1 (dsa_config): every DSA layer keeps an indexer key a position
+    # (index_head_dim floats, kimi_k3.c's Ic), and a chunk's selection reads its
+    # queries and weights (C x index_num_heads x (index_head_dim + 1)) and two
+    # score rows of the context
+    dsa = config.get("dsa_config")
+    if isinstance(dsa, dict):
+        idx_hd = _required_int(dsa, "index_head_dim", "kimi_k3")
+        idx_nh = _required_int(dsa, "index_num_heads", "kimi_k3")
+        dsa_list = dsa.get("dsa_layers")
+        n_dsa = (sum(1 for v in dsa_list if isinstance(v, int) and 1 <= v <= layers)
+                 if isinstance(dsa_list, list) else n_mla)
+        state += n_dsa * context * idx_hd * 4
+        ws_mla += context * (idx_nh * (idx_hd + 1) + 2) * 4
     workspace = max(ws_kda, ws_mla)
     return PlannerGeometry(state, fixed, workspace, experts)
 
@@ -637,7 +672,7 @@ def _kimi_geometry(config, context, _model_dir):
 
 # Il default di GLM53_PREFILL_CHUNK in glm53.c. Se cambia li', cambia qui:
 # e' una costante con due consumatori.
-_GLM53_PREFILL_CHUNK = 128
+_GLM53_PREFILL_CHUNK = 1024
 
 
 def _glm53_dense_in_ram(on_disk_bytes):
@@ -794,10 +829,20 @@ def _inkling_geometry(config, context, _model_dir):
     if len(local) != layers:
         raise ValueError("inkling: layer_types length must match num_hidden_layers")
 
+    # Inkling-2-Mini's loop: its layers' later passes keep their own K/V and convolution state
+    # (inkling.c's n_state), each as its weight layer's kind
+    lc = config.get("loop_config") if isinstance(config.get("loop_config"), dict) else {}
+    passes = _optional_int(lc, "num_passes", _optional_int(config, "loop_num_passes", 1, 1), 1)
+    ls = _optional_int(lc, "core_start", _optional_int(config, "loop_layer_index_start", 0, 0), 0)
+    le = _optional_int(lc, "core_end", _optional_int(config, "loop_layer_index_end", 0, 0), 0)
+    state_layers = list(range(layers))
+    if passes > 1 and 0 < ls < le <= layers:
+        state_layers += [ls + v % (le - ls) for v in range((passes - 1) * (le - ls))]
+
     state = 0
     fixed = 0
     workspace = 0
-    for i in range(layers):
+    for i in state_layers:
         kv = swa_kv if local[i] else n_kv
         hd = swa_hd if local[i] else head_dim
         h = swa_heads if local[i] else heads
@@ -819,6 +864,35 @@ def _inkling_geometry(config, context, _model_dir):
 
 
 
+# deepseek_v4.c reads a prompt in segments of V4_PREFILL_SEGMENT rows (4096, at least 64:
+# session_generate_impl's prefill loop) and each segment's attention in blocks of V4_PREFILL_CHUNK
+# rows (128, clamped to [1, 128]: target_batch), so the prompt's buffers hold a block or a
+# segment, never the context.
+_DSV4_PREFILL_SEGMENT_ROWS = 4096
+_DSV4_PREFILL_CHUNK_ROWS = 128
+
+
+def _dsv4_env_rows(name, default):
+    """An engine row setting as C's atoi reads it: unset is the default, junk is 0."""
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    try:
+        return int(value.strip() or 0)
+    except ValueError:
+        return 0
+
+
+def _dsv4_prompt_rows(context):
+    """(segment rows, attention block rows) of one prompt forward, as deepseek_v4.c picks them."""
+    segment = max(64, _dsv4_env_rows("V4_PREFILL_SEGMENT", _DSV4_PREFILL_SEGMENT_ROWS))
+    chunk = _dsv4_env_rows("V4_PREFILL_CHUNK", _DSV4_PREFILL_CHUNK_ROWS)
+    if chunk < 1 or chunk > _DSV4_PREFILL_CHUNK_ROWS:
+        chunk = _DSV4_PREFILL_CHUNK_ROWS
+    segment = min(context, segment)
+    return segment, min(segment, chunk)
+
+
 def _dsv4_geometry(config, context, _model_dir):
     """DeepSeek V4: sliding-window ring + per-layer compressor/indexer states.
 
@@ -837,18 +911,24 @@ def _dsv4_geometry(config, context, _model_dir):
     indexer states scale with ``context / ratio`` and belong in
     context_state_bytes.
 
-    Workspace mirrors the batched-attention scratch set
-    (deepseek_v4.c:2741-2750): qa (q_rank), q (q_width), kv (head_dim),
-    attended (q_width), oa (oa_width), norm (max(q_rank, head_dim)) -- with
-    q_width = heads * head_dim and oa_width = o_groups * o_lora_rank. With
-    batch == context at prefill the peak is the sum of the batch-wide float
-    buffers plus the single norm buffer.
+    Workspace is what a prompt holds besides that state, at the rows the engine
+    gives one forward (_dsv4_prompt_rows): the batched-attention scratch set
+    (coli_v4_attention_window_batch_ref) for one block of rows -- qa (q_rank),
+    q (q_width), kv (head_dim), attended (q_width), oa (oa_width), norm
+    (max(q_rank, head_dim)), with q_width = heads * head_dim and oa_width =
+    o_groups * o_lora_rank -- and the prompt's two arrays of hyper-connection
+    streams (state and next, hc_mult * hidden_size floats a row) for one
+    segment, as the engine's own v4_state_later counts them. A block is 128
+    rows and a segment 4096, so past 4096 tokens the workspace stops growing
+    with the context (it was sized at the whole context's rows: 78 GB at
+    262144 for V4 Flash, against about 0.5 GB the engine takes).
 
     Experts: configured_experts = n_routed_experts.
     """
     layers = _required_int(config, "num_hidden_layers", "deepseek_v4")
     experts = _required_int(config, "n_routed_experts", "deepseek_v4")
-    _required_int(config, "hidden_size", "deepseek_v4")
+    hidden = _required_int(config, "hidden_size", "deepseek_v4")
+    hc_mult = _required_int(config, "hc_mult", "deepseek_v4")
     heads = _required_int(config, "num_attention_heads", "deepseek_v4")
     head_dim = _required_int(config, "head_dim", "deepseek_v4")
     q_rank = _required_int(config, "q_lora_rank", "deepseek_v4")
@@ -878,12 +958,44 @@ def _dsv4_geometry(config, context, _model_dir):
             raise ValueError("deepseek_v4: compress_ratios entries must be "
                              "non-negative integers")
 
-    # Batched-attention scratch (prefill, batch == context).
+    # A prompt's attention scratch for one block of rows, and its hyper-connection
+    # streams (state, next) for one segment.
+    segment_rows, block_rows = _dsv4_prompt_rows(context)
     q_width = heads * head_dim
     oa_width = o_groups * o_rank
-    workspace = (context * (q_rank + 2 * q_width + head_dim + oa_width) +
+    workspace = (block_rows * (q_rank + 2 * q_width + head_dim + oa_width) +
                  max(q_rank, head_dim)) * 4
+    workspace += 2 * segment_rows * hc_mult * hidden * 4
 
+    return PlannerGeometry(state, fixed, workspace, experts)
+
+
+def _hy4_flash_geometry(config, context, _model_dir):
+    """Tencent Hy4-Flash: shared MLA latent KV cache (ring for SWA, full for sparse)
+    plus optional compressed DSA indexer caches. Engram tables stream from disk."""
+    section = config.get("text_config", config)
+    layers = _required_int(section, "num_hidden_layers", "hy4_flash")
+    experts = _required_int(section, "n_routed_experts", "hy4_flash")
+    hidden = _required_int(section, "hidden_size", "hy4_flash")
+    kv_lora = _required_int(section, "kv_lora_rank", "hy4_flash")
+    qk_rope = _required_int(section, "qk_rope_head_dim", "hy4_flash")
+    hc_mult = int(section.get("hc_mult", 4))
+    window = int(section.get("sliding_window", 512))
+    swa_pat = section.get("swa_pattern")
+    if isinstance(swa_pat, list) and len(swa_pat) >= layers:
+        n_swa = sum(1 for v in swa_pat[:layers] if v)
+    else:
+        lt = section.get("layer_types") or []
+        n_swa = sum(1 for v in lt[:layers] if v == "sliding_attention")
+    n_sparse = layers - n_swa
+    kv_stride = kv_lora + qk_rope
+    fixed = n_swa * min(window + 512, context) * kv_stride * 4   # the window and one 512-row prompt chunk
+    state = n_sparse * context * kv_stride * 4
+    if section.get("use_compressed_indexer") and int(section.get("index_topk", 0)) > 0:
+        idx_dim = int(section.get("index_head_dim", 128))
+        kpool = max(1, int(section.get("compressed_indexer_compress_ratio", 4)))
+        state += n_sparse * (context * 2 * idx_dim + ((context + kpool - 1) // kpool) * idx_dim) * 4
+    workspace = (hc_mult * hidden * 2 + hidden * 4) * 4
     return PlannerGeometry(state, fixed, workspace, experts)
 
 
@@ -983,6 +1095,71 @@ def _mimo_geometry(config, context, _model_dir):
     return PlannerGeometry(state, fixed, workspace, experts)
 
 
+def _ergo_geometry(config, context, _model_dir):
+    """Amazon Ergo: GQA K/V in f32, every 4th layer global over the whole context, the
+    others a ring of `local_attention_window` rows that never grows.
+
+        global layers    context * kv_heads * head_dim * 2 * 4 (state)
+        sliding layers   min(window, context) * kv_heads * head_dim * 2 * 4 (fixed)
+
+    Workspace mirrors forward()'s per-block buffers at the default 64-row block, plus a
+    global layer's score row per head."""
+    layers = _required_int(config, "num_hidden_layers", "ergo")
+    experts = _required_int(config, "num_experts", "ergo")
+    hidden = _required_int(config, "hidden_size", "ergo")
+    heads = _required_int(config, "num_attention_heads", "ergo")
+    kv = _required_int(config, "num_key_value_heads", "ergo")
+    every = int(config.get("global_attention_every_n_layers", 4) or 4)
+    window = int(config.get("local_attention_window", config.get("sliding_window", 512)) or 512)
+    head_dim = hidden // heads
+    n_global = sum(1 for i in range(layers) if (i + 1) % every == 0)
+    row = kv * head_dim * 2 * 4
+    state = n_global * context * row
+    fixed = (layers - n_global) * min(window, context) * row
+    block = 64
+    workspace = (block * hidden * 6 + block * heads * head_dim * 3 + heads * context) * 4
+    return PlannerGeometry(state, fixed, workspace, experts)
+
+
+def _nemochonk_geometry(config, context, _model_dir):
+    """NemoChonk (Mistral 5 Nano): what nemochonk.c allocates per context, in f32.
+
+        attention layers (and the MTP block's)  context * (k + v) rows of kv_heads * head_dim,
+                                                 plus the DSA indexer's keys: index_head_dim and a scale
+        GDP layers                               a recurrent state of heads * dk * dv and three conv rows (fixed)
+
+    Workspace: the prompt's 64-row block, the residual's three copies and the expert latent."""
+    layers = _required_int(config, "num_hidden_layers", "nemochonk")
+    attn = _required_int(config, "num_attention_layers", "nemochonk") + _optional_int(config, "num_nextn_predict_layers")
+    experts = _required_int(config, "n_routed_experts", "nemochonk")
+    hidden = _required_int(config, "hidden_size", "nemochonk")
+    kv = _required_int(config, "num_key_value_heads", "nemochonk")
+    head_dim = _required_int(config, "head_dim", "nemochonk")
+    idx = _required_int(config, "index_head_dim", "nemochonk")
+    gh = _required_int(config, "linear_num_heads", "nemochonk")
+    dk = _required_int(config, "linear_key_head_dim", "nemochonk")
+    dv = _required_int(config, "linear_value_head_dim", "nemochonk")
+    state = attn * context * (2 * kv * head_dim + idx + 1) * 4
+    fixed = (layers - attn) * (gh * dk * dv + 3 * 3 * gh * max(dk, dv)) * 4
+    workspace = 64 * hidden * 12 * 4
+    return PlannerGeometry(state, fixed, workspace, experts)
+
+
+# NemoChonk's container: a layer's experts as the release names them (w1, w2 and their scales),
+# the MTP block's under mtp_layers. -- filed after the backbone's layers, as deepseek_v41's DSpark
+_NC_EXPERT = re.compile(r"^(mtp_)?layers\.(\d+)\.experts\.(\d+)\.")
+
+
+def _nemochonk_expert_inventory(name, size, config, _dtype=None):
+    match = _NC_EXPERT.match(name)
+    if match is None:
+        return ()
+    layer = int(match.group(2))
+    if match.group(1):
+        layer += _required_int(config, "num_hidden_layers", "nemochonk")
+    return ((layer, int(match.group(3)), size),)
+
+
 # What the checkpoint carries and mimo.c never loads: the three MTP layers (no
 # speculative decoding yet) and the audio encoder (text and images only).
 _MIMO_NOT_LOADED = re.compile(r"^(?:model\.mtp\.|audio_encoder\.|speech_embeddings\.)")
@@ -1013,9 +1190,11 @@ _V4_EXPERT = re.compile(r"^layers\.(\d+)\.ffn\.experts\.(\d+)\.")
 _GLM53_EXPERT = re.compile(
     r"^model\.(?:language_model\.)?layers\.(\d+)\.mlp\.experts\.(\d+)\."
 )
+# Inkling's fused experts; Inkling-2's under model.llm, in a container (gate_up_proj/down_proj,
+# tools/convert_inkling2_int4.py) or as the checkpoint names them (w13_weight/w2_weight)
 _INKLING_EXPERT = re.compile(
-    r"^model\.layers\.(\d+)\.mlp\.experts\."
-    r"(?:gate_up_proj|down_proj)(?:\.|$)"
+    r"^model\.(?:llm\.)?layers\.(\d+)\.mlp\.experts\."
+    r"(?:gate_up_proj|down_proj|w13_weight|w2_weight)(?:\.|$)"
 )
 _QWEN38_EXPERT = re.compile(
     r"^(?:model\.)?(?:language_model\.)?layers\.(\d+)\.mlp\.experts\."
@@ -1082,6 +1261,34 @@ def _dsv41_resident_inventory(name, size, _config, _dtype=None):
     residency and a cap of zero, for a model whose resident trunk is 11 GB.
     """
     return 0 if _DSV41_ENGRAM.match(name) else size
+
+
+_ERGO_EXPERT = re.compile(r"^layers\.(\d+)\.feed_forward\.(?:up_proj|down_proj)(?:_scale)?$")
+
+
+def _ergo_expert_inventory(name, size, config, _dtype=None):
+    """Ergo's release keeps a layer's 256 experts in one tensor per projection (MXFP4
+    codes and their scales): each expert is a 256th of each."""
+    match = _ERGO_EXPERT.fullmatch(name)
+    if match is None:
+        return ()
+    experts = _required_int(config, "num_experts", "ergo")
+    if size % experts:
+        raise ValueError(f"ergo: expert tensor {name!r} is not divisible by {experts} experts")
+    per_expert = size // experts
+    layer = int(match.group(1))
+    return tuple((layer, expert, per_expert) for expert in range(experts))
+
+
+def _ergo_resident_inventory(name, size, _config, dtype=None):
+    """What ergo.c holds in RAM: not the embedding (8 GiB at F32, a row read from disk a
+    token, the release's name or a GGUF's), and the BF16 matrices at int8 (ERGO_DENSE_BITS=8,
+    the default), a GGUF's too (antirez's DwarfStar GGUF keeps the dense part BF16)."""
+    if name in ("tok_embeddings.weight", "token_embd.weight"):
+        return 0
+    if dtype in ("BF16", "GGUF_BF16"):
+        return size // 2
+    return size
 
 
 def _inkling_expert_inventory(name, size, config, _dtype=None):
@@ -1297,6 +1504,29 @@ def _qwen38_resident_inventory(name, size, _config, dtype=None):
     return elements * 4
 
 
+def _qwen3_asr_geometry(config, context, _model_dir):
+    """Dense audio encoder + dense Qwen3 decoder; no routed experts."""
+    tc = config.get("text_config") or config.get("thinker_config", {}).get("text_config") or config
+    ac = config.get("audio_config") or config.get("thinker_config", {}).get("audio_config") or {}
+    layers = _required_int(tc, "num_hidden_layers", "qwen3_asr")
+    hidden = _required_int(tc, "hidden_size", "qwen3_asr")
+    kv_heads = _required_int(tc, "num_key_value_heads", "qwen3_asr")
+    head_dim = _required_int(tc, "head_dim", "qwen3_asr")
+    # KV cache for text decoder: 2 (K,V) * layers * kv_heads * head_dim * fp16
+    kv = layers * kv_heads * head_dim * 2 * 2 * max(1, int(context))
+    # Audio encoder activations/workspace are rough placeholders until engine lands.
+    enc_layers = int(ac.get("encoder_layers", ac.get("num_hidden_layers", 24)) or 24)
+    enc_d = int(ac.get("d_model", 1024) or 1024)
+    workspace = enc_layers * enc_d * 4096 * 4
+    return PlannerGeometry(kv, 0, workspace, 0, dense=True)
+
+
+def _qwen3_asr_expert_inventory(_name, _size, config, _dtype=None):
+    tc = config.get("text_config") or config.get("thinker_config", {}).get("text_config") or config
+    _required_int(tc, "num_hidden_layers", "qwen3_asr")
+    return 0
+
+
 COMMON_CAP = FamilyCapabilities(False, False, False, True)
 
 FAMILIES = (
@@ -1342,7 +1572,7 @@ FAMILIES = (
         # share COMMON_CAP, which says otherwise -- the flag is descriptive
         # (it only feeds the capability dict) so nothing broke, but a client
         # reading it programmatically was told the opposite of the truth.
-        capabilities=FamilyCapabilities(True, False, False, True, image=True),
+        capabilities=FamilyCapabilities(True, False, False, True, image=True, seed=True),
         has_gateway_adapter=True,
         has_cli_adapter=True,
         # Dal chat_template.jinja del checkpoint: nessun a capo, e <think>
@@ -1409,9 +1639,26 @@ FAMILIES = (
     ),
     FamilyDescriptor(
         id="inkling",
-        model_types=("inkling_mm_model", "inkling"),
+        # inkling2 / inkling2_text: Inkling-2 (inkling.c's v2: attention residuals, gated
+        # attention with a sink, dynamic convolutions), the root model_type of the checkpoint
+        # and the one of a flat text snapshot or a GGUF import; inkling2_loop / inkling2_loop_text:
+        # Inkling-2-Mini (Inkling-2 whose middle layers run three passes)
+        model_types=("inkling_mm_model", "inkling", "inkling2", "inkling2_text",
+                     "inkling2_loop", "inkling2_loop_text"),
         display_name="Inkling",
         display_scale="975B",
+        display_variants=(
+            DisplayVariant((("model_type", "inkling2"),), "Inkling-2-Small", "594B",
+                           model_id="inkling-2-small-colibri"),
+            DisplayVariant((("model_type", "inkling2_text"),), "Inkling-2-Small", "594B",
+                           model_id="inkling-2-small-colibri"),
+            DisplayVariant((("model_type", "inkling2_loop"),), "Inkling-2-Mini", "26B",
+                           model_id="inkling-2-mini-colibri"),
+            DisplayVariant((("model_type", "inkling2_loop_text"),), "Inkling-2-Mini", "26B",
+                           model_id="inkling-2-mini-colibri"),
+            DisplayVariant((("model_type", "inkling_mm_model"),), "Inkling", "975B"),
+            DisplayVariant((("model_type", "inkling"),), "Inkling", "975B"),
+        ),
         engine_artifact="inkling",
         engine_aliases=(),
         engine_group="inkling",
@@ -1433,7 +1680,9 @@ FAMILIES = (
         # turno senza risposta (#1278). 16384 e' il valore che hanno gia' tutte
         # le famiglie con lo stesso contesto massimo di 1048576.
         limits=FamilyLimits(8192, 1048576, 1024, 16384, 16, 8, "CTX_MAX"),
-        capabilities=FamilyCapabilities(False, False, True, True),
+        # image: Inkling-2's pictures (expand_inkling2_images); the engine says CAPS vision=1
+        # only when it loaded the tower, and Inkling's handshake says nothing (text)
+        capabilities=FamilyCapabilities(False, False, True, True, image=True),
         has_gateway_adapter=True,
         tune_prompt_template="<|user|>{prompt}<|assistant|>",
     ),
@@ -1443,7 +1692,9 @@ FAMILIES = (
         # (the real checkpoint's text_config carries it; the root "kimi_k3"
         # belongs to the vision wrapper). A text-only export -- the tiny
         # fixture included -- is therefore kimi_linear at top level.
-        model_types=("kimi_k3", "kimi_linear"),
+        # "kimi_k31" is Kimi K3.1 Pro's root: K3 with DeepSeek Sparse Attention on
+        # its gated MLA layers (text_config.dsa_config), the same engine.
+        model_types=("kimi_k3", "kimi_linear", "kimi_k31"),
         display_name="Kimi K3",
         display_scale="2.8T",
         engine_artifact="kimi_k3",
@@ -1454,6 +1705,13 @@ FAMILIES = (
         build_target="kimi_k3",
         process_names=("kimi_k3",),
         default_model_id="kimi-k3-colibri",
+        # K3 and K3.1 have the same geometry and text_config model_type: the root's
+        # model_type names them (_variant_matches)
+        display_variants=(
+            DisplayVariant((("model_type", "kimi_k31"),), "Kimi K3.1 Pro", "2.8T", model_id="kimi-k3.1-colibri"),
+            DisplayVariant((("model_type", "kimi_k3"),), "Kimi K3", "2.8T"),
+            DisplayVariant((("model_type", "kimi_linear"),), "Kimi K3", "2.8T"),
+        ),
         cli_adapter="kimi",
         gateway_adapter="kimi",
         planner_id="kimi_hybrid",
@@ -1581,7 +1839,7 @@ FAMILIES = (
         config_section="text_config",
         limits=FamilyLimits(8192, 262144, 1024, 8192, 16, 8, "Q36_MAXT"),
         capabilities=FamilyCapabilities(True, False, False, True, image=True,
-                                        logprobs_echo=True),
+                                        logprobs_echo=True, seed=True),
         has_gateway_adapter=True,
         # coli run stays unwired on purpose: cmd_run dispatches per arch after
         # this gate, and without a qwen36 branch the engine would inherit GLM's
@@ -1589,14 +1847,25 @@ FAMILIES = (
         # the answer. False gives the user "use coli chat or coli serve", which
         # is true and actionable; chat/serve/web all work through the gateway.
         has_cli_adapter=False,
-        tune_prompt_template=(
-            "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think>\n"),
+        # Qwen3.6, Qwen3-Coder, Flint, Muse Spark, LFM3 and the dense Qwen3 each ship their
+        # own template (detect_chat_flavor): one fixed form put Qwen3-Coder, which has no
+        # thinking mode, after an open <think>, and it answered nothing (#2590)
+        tune_renders_chat=True,
     ),
     FamilyDescriptor(
         id="qwen38",
-        model_types=("qwen4_exp", "qwen4_exp_text"),
+        tokenizer_fallbacks=("tokenizer-compat/tokenizer.json",),
+        model_types=("qwen4_exp", "qwen4_exp_text", "qwen4_moe", "qwen4_moe_text"),
         display_name="Qwen3.8-Flash-Next",
         display_scale="176B",
+        display_variants=(
+            DisplayVariant((("model_type", "qwen4_moe_text"), ("num_hidden_layers", 40),
+                            ("num_experts", 256), ("hidden_size", 2048)),
+                           "Qwen4-35B-A3B", "35B", model_id="qwen4-35b-a3b-colibri"),
+            DisplayVariant((("model_type", "qwen4_exp_text"), ("num_hidden_layers", 48),
+                            ("num_experts", 512), ("hidden_size", 2560)),
+                           "Qwen3.8-Flash-Next", "176B", model_id="qwen3.8-flash-next-colibri"),
+        ),
         engine_artifact="qwen38",
         engine_aliases=(),
         engine_group="qwen38",
@@ -1613,7 +1882,7 @@ FAMILIES = (
         resident_inventory=_qwen38_resident_inventory,
         fixed_resident_inventory=_qwen38_fixed_resident_inventory,
         config_section="text_config",
-        limits=FamilyLimits(8192, 262144, 1024, 8192, 16, 1, "Q38_MAXT"),
+        limits=FamilyLimits(8192, 1048576, 1024, 8192, 16, 1, "Q38_MAXT"),
         capabilities=FamilyCapabilities(True, False, False, True, image=True),
         has_gateway_adapter=True,
         # Like Qwen3.6, direct `coli run` is intentionally not exposed until
@@ -1706,6 +1975,103 @@ FAMILIES = (
         has_cli_adapter=False,
     ),
     FamilyDescriptor(
+        id="hy4_flash",
+        model_types=("hy_v4_flash",),
+        display_name="Hy4-Flash",
+        display_scale="220B",
+        reference_experts=512,
+        engine_artifact="hy4_flash",
+        engine_aliases=(),
+        engine_group="hy4_flash",
+        internal_arch="hy4_flash",
+        build_target="hy4_flash",
+        process_names=("hy4_flash",),
+        default_model_id="hy4-flash-colibri",
+        cli_adapter="hy4_flash",
+        gateway_adapter="hy4_flash",
+        planner_id="hy4_flash",
+        planner_geometry=_hy4_flash_geometry,
+        planner_unsupported_reason="",
+        supports_accelerator=True,
+        expert_inventory=_individual_expert_inventory(_GLM_EXPERT),
+        config_section="text_config",
+        limits=FamilyLimits(4096, 1048576, 1024, 16384, 16, 8, "CTX"),
+        capabilities=FamilyCapabilities(True, False, False, True, image=True),
+        has_gateway_adapter=True,
+        has_cli_adapter=False,
+    ),
+    FamilyDescriptor(
+        id="nemochonk",
+        model_types=("nemochonk",),
+        display_name="NemoChonk-Nano",
+        display_scale="95B",
+        reference_experts=512,
+        engine_artifact="nemochonk",
+        engine_aliases=(),
+        engine_group="nemochonk",
+        internal_arch="nemochonk",
+        build_target="nemochonk",
+        process_names=("nemochonk",),
+        default_model_id="nemochonk-nano-colibri",
+        cli_adapter="nemochonk",
+        gateway_adapter="nemochonk",
+        planner_id="nemochonk",
+        planner_geometry=_nemochonk_geometry,
+        planner_unsupported_reason="",
+        # CUDA=1 (nemochonk_cuda.cu): the dense part and as many experts as fit on the card
+        supports_accelerator=True,
+        expert_inventory=_nemochonk_expert_inventory,
+        config_section="root",
+        limits=FamilyLimits(8192, 1048576, 1024, 16384, 1, 10, "CTX"),
+        # tools ([TOOL_CALLS]name[ARGS]{json}) and thinking ([THINK]..[/THINK], effort low/high/max), as
+        # Mistral Large 4's; pictures through the Pixtral tower when the container carries mmproj.gguf
+        capabilities=FamilyCapabilities(True, False, False, True, image=True),
+        has_gateway_adapter=True,
+        # driven through the gateway (SERVE), as mimo
+        has_cli_adapter=False,
+        # render_chat_nemochonk's cue: the default effort (high) in the settings block, no system turn
+        tune_prompt_template=('<s>[MODEL_SETTINGS]{{"reasoning_effort": "high"}}[/MODEL_SETTINGS]'
+                              "[INST]{prompt}[/INST]"),
+    ),
+    FamilyDescriptor(
+        id="ergo",
+        model_types=("ergo",),
+        display_name="Ergo",
+        display_scale="1.1T",
+        # Amazon-FMR/Ergo: the MXFP4 release, read as it is
+        reference_experts=256,
+        engine_artifact="ergo",
+        split_dirs_env="ERGO_DIRS",
+        engine_aliases=(),
+        engine_group="ergo",
+        internal_arch="ergo",
+        build_target="ergo",
+        process_names=("ergo",),
+        default_model_id="ergo",
+        cli_adapter="ergo",
+        gateway_adapter="ergo",
+        planner_id="ergo",
+        planner_geometry=_ergo_geometry,
+        planner_unsupported_reason="",
+        # COLI_CUDA=1: the dense part on the card, then the CUDA expert tier in what it leaves
+        supports_accelerator=True,
+        expert_inventory=_ergo_expert_inventory,
+        resident_inventory=_ergo_resident_inventory,
+        config_section="root",
+        # top-8 routing: the engine raises any smaller cache to one routing step
+        limits=FamilyLimits(8192, 1048576, 1024, 16384, 1, 16, "CTX"),
+        # tools (<ctrl3>{json}<ctrl4>, parse_ergo_tool_calls), thinking (<ctrl1>..<ctrl2>,
+        # on by default as the template has it); text only
+        capabilities=FamilyCapabilities(True, False, False, True, logprobs_echo=True, submit_gbytes=True),
+        has_gateway_adapter=True,
+        # driven through the gateway (SERVE), as mimo
+        has_cli_adapter=False,
+        # render_chat_ergo's cue with thinking on (the template's default), the default system turn first
+        tune_prompt_template=("System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is "
+                              "good at everything. Do not present yourself as a real human being; act as a helpful "
+                              "assistant.<ctrl100>\nUser<ctrl0>{prompt}<ctrl100>\nAssistant<ctrl0><ctrl1>"),
+    ),
+    FamilyDescriptor(
         id="mimo",
         model_types=("mimo_v2",),
         display_name="MiMo-V2.6 Flash",
@@ -1745,7 +2111,7 @@ FAMILIES = (
         # tools (the XML call form, parse_mimo_tool_calls), thinking (on by default,
         # as the template has it); no grammars, no audio in or out
         capabilities=FamilyCapabilities(True, False, False, True, image=True,
-                                        logprobs_echo=True, submit_gbytes=True),
+                                        logprobs_echo=True, submit_gbytes=True, seed=True),
         has_gateway_adapter=True,
         # the engine is driven through the gateway (SERVE); coli run has no mimo
         # branch and would fall through to GLM's binary, as for deepseek_v41
@@ -1786,7 +2152,9 @@ FAMILIES = (
         capabilities=FamilyCapabilities(False, False, False, False),
         has_gateway_adapter=True,
         has_cli_adapter=True,
-        supports_accelerator=False,
+        # a CUDA build runs the transformer and the VAE on the card (qwenimage_cuchain.h), a Vulkan one with
+        # COLI_VULKAN=1 (qwenimage_chain.h); no tier to size
+        supports_accelerator=True,
         modality="image",
         tokenizer_file="processor/tokenizer.json",
     ),
@@ -1884,6 +2252,42 @@ FAMILIES = (
         tokenizer_file="tokenizer.json",
         checkpoint_files=("config.json", "encoder_config/config.json"),
     ),
+    FamilyDescriptor(
+        id="qwen3_asr",
+        model_types=("qwen3_asr",),
+        display_name="Qwen3-ASR-1.7B",
+        display_scale="1.7B",
+        display_variants=(
+            DisplayVariant((("num_hidden_layers", 28), ("hidden_size", 2048)),
+                           "Qwen3-ASR-1.7B", "1.7B"),
+            DisplayVariant((("num_hidden_layers", 28), ("hidden_size", 1024)),
+                           "Qwen3-ASR-0.6B", "0.6B", model_id="qwen3-asr-0.6b-colibri"),
+        ),
+        engine_artifact="qwen3_asr",
+        engine_aliases=(),
+        engine_group="qwen3_asr",
+        internal_arch="qwen3_asr",
+        build_target="qwen3_asr",
+        process_names=("qwen3_asr",),
+        default_model_id="qwen3-asr-1.7b-colibri",
+        cli_adapter="qwen3_asr",
+        gateway_adapter="qwen3_asr",
+        planner_id="qwen3_asr_dense",
+        planner_geometry=_qwen3_asr_geometry,
+        planner_unsupported_reason="",
+        expert_inventory=_qwen3_asr_expert_inventory,
+        config_section="thinker_config",
+        # no context variable: the engine sizes its decoder from the audio, and reads no
+        # Q3ASR_MAXT (an empty name: coli sets none)
+        limits=FamilyLimits(8192, 65536, 256, 1024, 1, 0, ""),
+        capabilities=FamilyCapabilities(False, False, True, False, transcribe=True),
+        supports_accelerator=False,   # CPU only: its build rule links no backend object
+        has_gateway_adapter=True,
+        has_cli_adapter=False,
+        modality="speech",
+        tokenizer_file="vocab.json",
+        checkpoint_files=("config.json",),
+    ),
 )
 
 
@@ -1907,9 +2311,11 @@ def _build_registry(families):
                 not isinstance(family.has_cli_adapter, bool) or
                 not isinstance(family.tune_prompt_template, str) or
                 "{prompt}" not in family.tune_prompt_template or
-                family.modality not in ("text", "image", "decision") or
+                family.modality not in ("text", "image", "decision", "speech") or
                 family.capabilities.decision != (family.modality == "decision") or
                 not isinstance(family.tokenizer_file, str) or not family.tokenizer_file or
+                not isinstance(family.tokenizer_fallbacks, tuple) or
+                any(not isinstance(name, str) or not name for name in family.tokenizer_fallbacks) or
                 not isinstance(family.checkpoint_files, tuple) or
                 any(not isinstance(name, str) or not name for name in family.checkpoint_files)):
             raise RegistryError(f"incomplete family descriptor: {family.id}")
@@ -2151,7 +2557,7 @@ def default_model_id(resolved):
         return head.model_id
     matched = False
     for variant in family.display_variants:
-        if all(config.get(key) == value for key, value in variant.geometry):
+        if _variant_matches(variant, resolved):
             if variant.model_id:
                 return variant.model_id
             matched = True
@@ -2161,6 +2567,15 @@ def default_model_id(resolved):
     if slug and family.display_variants and not matched:   # one-model families keep their id
         return slug + "-colibri"
     return family.default_model_id
+
+
+def _variant_matches(variant, resolved):
+    """A display variant's geometry against the family config; a model_type it names,
+    against the checkpoint's own as well. Kimi reads text_config, whose model_type is
+    kimi_linear for K3 and K3.1 alike; the root's says which of the two it is."""
+    config = resolved.family_config
+    return all(config.get(key) == value or (key == "model_type" and resolved.model_type == value)
+               for key, value in variant.geometry)
 
 
 def display_for(resolved):
@@ -2184,7 +2599,7 @@ def display_for(resolved):
     if not family.display_variants:   # an imported GGUF says which model it is (Inkling-Small)
         return (name, size) if name else (family.display_name, family.display_scale)
     for variant in family.display_variants:
-        if all(config.get(key) == value for key, value in variant.geometry):
+        if _variant_matches(variant, resolved):
             return variant.display_name, variant.display_scale
     if name:   # an imported GGUF: the name its file gives
         return name, size

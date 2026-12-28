@@ -16,12 +16,15 @@
 #include "vk_tier.h"
 #include "vk_alloc.h"
 #include "vk_load.h"
+#include "vk_pcache.h"
 #include "shaders/chain_qsa.h"
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include "compat.h"
+#include "coli_event_log.h"   /* why the chain or the device stopped, kept in a file too (#2793) */
 
 /* Every device memory block goes through the backend's books (COLI_VK_DEVICE_CAP_MB,
  * coli_vk_mem_alloc): the chain's buffers count against the device's budget as its
@@ -96,6 +99,8 @@ typedef struct {
     unsigned long long serial;
     uint64_t wait_h, sig_g;           /* hybrid steps: the host's value this frame waits for, the value it signals */
     VkQueryPool qp; int nq; unsigned char kind[VKC_PROF_Q];   /* COLI_VK_CHAIN_PROF: a timestamp after each op */
+    VkQueryPool gq; int gq_set;       /* the frame's start and end on the device, for the frame governor (frame_gov) */
+    int nops, nattn, ncopy; double copy_mb;   /* the ops recorded in it, of them attention; its copies (the governor's line) */
     uint32_t shape[VKC_PROF_Q];   /* COLI_VK_CHAIN_PROF=2: a matmul's (fmt, O, I) slot in prof_sh, else 0 */
 } VkcFrame;
 
@@ -106,6 +111,8 @@ typedef struct {
     VkDevice dev;
     VkQueue queue;
     uint64_t fence_ns;                /* a frame's wait before the device counts as lost (vkc_init) */
+    int gov_on, gov_shrink, gov_fast; double gov_ms, gov_max_ms;   /* the frame governor (COLI_VK_FRAME_MS) */
+    float gq_period; uint64_t gq_mask;
     VkDescriptorSetLayout dsl;
     VkPipelineLayout pl;
     VkShaderModule mod[P_NPIPE], mod_gemm, mod_dnrec;
@@ -150,15 +157,17 @@ typedef struct {
     VkPipeline gemv4x;                /* chain_gemv.comp with x read from its buffer (a row past the staging) */
     VkPipeline gemv4n, gemv4xn;       /* the same taking up to 4 rows of x a workgroup (a verify's), NR 4 */
     VkShaderModule mod_adec; VkPipeline adec; int adec_tried; VkcBuf *adec_x;   /* chain_attn_dec.comp and its scratch */
+    VkcBuf *dpa_sc, *dpa_den;   /* chain_dsv4_pa.comp's scores and denominators */
     VkPipeline adg[VKC_ADG_MAX]; int adg_hd[VKC_ADG_MAX], adg_gq[VKC_ADG_MAX], adg_kv[VKC_ADG_MAX], nadg;   /* its grouped mode's */
     VkPipeline attn_h, adec_h; int attn_h_tried, adec_h_tried;   /* chain_attn and chain_attn_dec over a float16 cache (KV16) */
     VkShaderModule mod_mdec; VkPipeline mdec; int mdec_tried;   /* chain_mla_dec.comp (the same scratch) */
+    VkPipeline mla16, mdec16; int mla16_tried, mdec16_tried;     /* chain_mla and chain_mla_dec over float16 caches (LAT16) */
     /* chain_gemm.comp: int8/int4 prompt GEMMs, x rounded to f16 once (COLI_VK_CHAIN_GEMM) */
     VkShaderModule mod_tg; VkPipeline tg;
     VkShaderModule mmod[PM_N]; VkPipeline mpipe[PM_N]; int mla_ok;   /* chain_mla, chain_hgemv, chain_dsa */
     /* chain_attn_flash.comp: the attention core on the matrix units for prompt chunks,
      * one pipeline per (head dim, query heads per kv head) */
-    VkShaderModule mod_fa; VkPipeline fa[VKC_FA_MAX]; int fa_hd[VKC_FA_MAX], fa_gq[VKC_FA_MAX], fa_kv[VKC_FA_MAX], nfa;
+    VkShaderModule mod_fa; VkPipeline fa[VKC_FA_MAX]; int fa_hd[VKC_FA_MAX], fa_gq[VKC_FA_MAX], fa_sub[VKC_FA_MAX], fa_kv[VKC_FA_MAX], nfa;
     VkPipeline kdarec[VKC_KDA_MAX]; int kdarec_kd[VKC_KDA_MAX], nkdarec;   /* chain_kda's recurrence per key dim */
     VkShaderModule mod_kdar; int kdar_tried;   /* chain_kda_rows.spv: a prompt chunk's rows, made on first use */
     VkPipeline kdar[VKC_KDA_MAX]; int kdar_kd[VKC_KDA_MAX], nkdar;
@@ -204,17 +213,37 @@ void vkc_shutdown_all(void) {   /* both devices' contexts, the second first (at 
     g_kd = was;
 }
 int vkc_lost(void) { return KC.lost; }
+int vkc_lost_any(void) { return g_kctx[0].lost || g_kctx[1].lost; }
 
 static void lose(const char *what, VkResult r) {
-    if (!KC.lost) fprintf(stderr, "[VK] chain: %s failed (%d): the device is lost\n", what, (int)r);
+    if (!KC.lost) coli_event("[VK] chain: %s failed (%d): the device is lost", what, (int)r);
     KC.lost = 1;
     coli_vk_mark_lost_dev(g_kd);
 }
+/* The last request the chain's memory refused (#2793: a frame could not be built and nothing said why): what was
+ * asked and how many bytes, for the line a chain prints when it stops (vkc_frame_failed) */
+static struct { char what[160]; size_t bytes; unsigned long long n; } g_kc_ref;
+static void kc_refused(const char *what, size_t bytes) {
+    snprintf(g_kc_ref.what, sizeof g_kc_ref.what, "%s", what);
+    g_kc_ref.bytes = bytes; g_kc_ref.n++;
+}
+static const char *kc_kind_name(int kind) { return kind == VKC_UP ? "host-written" : kind == VKC_DOWN ? "host-read" : "device"; }
 
 /* ---- blocks ---------------------------------------------------------------------- */
 #define VKC_BLOCK ((uint64_t)64 << 20)
 static int pool_grow(VkcPool *P, uint64_t need) {
     uint64_t cap = vka_block_size_for(&P->p, need);
+    if (P == &KC.pool[VKC_DEV]) {   /* do not ask the driver for more than its budget (#2975) */
+        double used = 0, bud = 0;
+        if (coli_vk_mem_budget_dev(g_kd, &used, &bud)) {
+            uint64_t free_b = bud > used ? (uint64_t)((bud - used) * 1e9) : 0;
+            if (cap > free_b) {
+                uint64_t min_cap = (need + 4095) & ~(uint64_t)4095;
+                if (min_cap > free_b) return 0;
+                cap = min_cap;
+            }
+        }
+    }
     VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = cap, .memoryTypeIndex = P->memtype};
 #ifdef VK_EXT_memory_priority
@@ -264,15 +293,25 @@ VkcBuf *vkc_buf(size_t bytes, int kind) {
     if (!vkc_ready() || kind < 0 || kind > 2) return NULL;
     if (!bytes) bytes = 4;
     bytes = (bytes + 3) & ~(size_t)3;
-    if (KC.core.ssbo_range && bytes > KC.core.ssbo_range) return NULL;   /* one binding could not address it */
+    char why[160];
+    if (KC.core.ssbo_range && bytes > KC.core.ssbo_range) {   /* one binding could not address it */
+        snprintf(why, sizeof why, "a %s buffer past the device's %llu-byte binding range", kc_kind_name(kind), (unsigned long long)KC.core.ssbo_range);
+        kc_refused(why, bytes);
+        return NULL;
+    }
     VkcBuf *b = calloc(1, sizeof *b);
     if (!b) return NULL;
     b->kind = kind; b->bytes = bytes; b->d = g_kd;
+    /* the pools' types come from a probe with these usages (backend_vulkan.c, vk_buffer_types):
+     * a usage added here goes there too */
     VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bytes,
         .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                  VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,   /* vkc_moe_rows' dispatches */
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
-    if (vkCreateBuffer(KC.dev, &bi, NULL, &b->buf) != VK_SUCCESS) { free(b); return NULL; }
+    if (vkCreateBuffer(KC.dev, &bi, NULL, &b->buf) != VK_SUCCESS) {
+        snprintf(why, sizeof why, "a %s buffer (vkCreateBuffer)", kc_kind_name(kind)); kc_refused(why, bytes);
+        free(b); return NULL;
+    }
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(KC.dev, b->buf, &req);
     VkcPool *P = &KC.pool[kind];
@@ -280,6 +319,8 @@ VkcBuf *vkc_buf(size_t bytes, int kind) {
     if (!(req.memoryTypeBits & (1u << P->memtype)) ||
         (!vka_alloc(&P->p, req.size, align, &b->r) &&
          !(pool_grow(P, req.size + align) && vka_alloc(&P->p, req.size, align, &b->r)))) {
+        snprintf(why, sizeof why, "a %s buffer (memory type %u: the driver gave no block for it)", kc_kind_name(kind), P->memtype);
+        kc_refused(why, bytes);
         vkDestroyBuffer(KC.dev, b->buf, NULL); free(b); return NULL;
     }
     VkcBlock *bk = P->p.b[b->r.block].user;
@@ -315,6 +356,7 @@ static void buf_release(VkcBuf *b) {
 
 /* a frame that may still read b must finish first */
 static int frame_wait(VkcFrame *f);
+static double frame_gov_ms(void);
 static void vkc_free_here(VkcBuf *b) {
     if (!KC.dev) { free(b); return; }
     if (!KC.lost)
@@ -338,8 +380,14 @@ void vkc_free(VkcBuf *b) {   /* on the device that made it, whichever is current
 int vkc_reserve(VkcBuf **b, size_t bytes, int kind) {
     if (*b && (*b)->bytes >= bytes && (*b)->kind == kind) return 1;
     size_t want = bytes;
+    /* Freeing a buffer the open frame has used submits that frame and waits for it (vkc_free_here). The caller is
+     * in the middle of recording and goes on with its next op, so the frame is opened again: without it every
+     * record after this returned 0 with the device alive and nothing refused, and the chain stopped (#2793: a
+     * prompt chunk whose expert step needs bigger scratch at a later layer than the frame's first). */
+    const int was_open = KC.cur >= 0;
     if (*b) { want = (*b)->bytes + (*b)->bytes / 2; if (want < bytes) want = bytes; vkc_free(*b); }
     *b = vkc_buf(want, kind);
+    if (was_open && KC.cur < 0 && !KC.lost && !vkc_begin()) return 0;
     return *b != NULL;
 }
 void *vkc_ptr(const VkcBuf *b) { return b ? b->ptr : NULL; }
@@ -359,6 +407,11 @@ VkcBuf *vkc_buf_addr(size_t bytes, uint64_t *addr) {
     if (vkCreateBuffer(KC.dev, &bi, NULL, &b->buf) != VK_SUCCESS) { free(b); return NULL; }
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(KC.dev, b->buf, &req);
+    double used = 0, bud = 0;
+    if (coli_vk_mem_budget_dev(g_kd, &used, &bud)) {
+        uint64_t free_b = bud > used ? (uint64_t)((bud - used) * 1e9) : 0;
+        if (req.size > free_b) { vkDestroyBuffer(KC.dev, b->buf, NULL); free(b); return NULL; }
+    }
     VkMemoryAllocateFlagsInfo fl = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
         .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
     VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &fl,
@@ -401,6 +454,25 @@ static size_t dir_prefix(const char *path) {
 #endif
     return sl ? (size_t)(sl - path) + 1 : 0;
 }
+/* the file each module came from (load_module), for the line a long build gives
+ * (vk_pcache.h); a handle the driver hands out again takes the new file */
+static struct { VkShaderModule m; char file[48]; } g_mod_file[128];
+static void mod_note(VkShaderModule m, const char *file) {
+    int i = 0, n = (int)(sizeof g_mod_file / sizeof *g_mod_file);
+    while (i < n && g_mod_file[i].m && g_mod_file[i].m != m) i++;
+    if (i == n) return;
+    g_mod_file[i].m = m;
+    snprintf(g_mod_file[i].file, sizeof g_mod_file[i].file, "%s", file);
+}
+static const char *mod_file(VkShaderModule m) {
+    for (size_t i = 0; m && i < sizeof g_mod_file / sizeof *g_mod_file && g_mod_file[i].m; i++)
+        if (g_mod_file[i].m == m) return g_mod_file[i].file;
+    return "a chain pipeline";
+}
+/* vkCreateComputePipelines of one pipeline, through the device's cache on disk */
+static VkResult chain_pipe(const VkComputePipelineCreateInfo *ci, VkPipeline *p) {
+    return coli_vk_pipe_create(KC.dev, ci, p, mod_file(ci->stage.module));
+}
 static VkShaderModule load_module(const char *dir_spv, const char *file) {
     char path[1200];
     size_t pre = dir_prefix(dir_spv);
@@ -418,6 +490,7 @@ static VkShaderModule load_module(const char *dir_spv, const char *file) {
     if (vkCreateShaderModule(KC.dev, &ci, NULL, &m) != VK_SUCCESS) m = VK_NULL_HANDLE;
     free(code);
     if (!m) fprintf(stderr, "[VK] chain: cannot load %s\n", path);
+    else mod_note(m, file);
     return m;
 }
 /* The chain's shaders size their work by gl_SubgroupSize and gl_SubgroupID, so each
@@ -442,7 +515,7 @@ static VkPipeline make_pipe(VkShaderModule m, const VkSpecializationInfo *si) {
                   .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main", .pSpecializationInfo = si},
         .layout = KC.pl};
     VkPipeline p = VK_NULL_HANDLE;
-    if (vkCreateComputePipelines(KC.dev, VK_NULL_HANDLE, 1, &ci, NULL, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
+    if (chain_pipe(&ci, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
     return p;
 }
 
@@ -461,7 +534,7 @@ static VkPipeline coop_pipe(VkShaderModule m, const VkSpecializationInfo *si) {
                   .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = m, .pName = "main", .pSpecializationInfo = si},
         .layout = KC.pl};
     VkPipeline p = VK_NULL_HANDLE;
-    if (vkCreateComputePipelines(KC.dev, VK_NULL_HANDLE, 1, &ci, NULL, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
+    if (chain_pipe(&ci, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
     return p;
 }
 /* COLI_VK_<name>=0 keeps a family of matrix-unit shaders off */
@@ -472,6 +545,8 @@ static int coop_on(const char *env) {
 
 static void dsv4_init(void);       /* chain_dsv4.comp (DeepSeek V4.1 / V4), below */
 static void dsv4_shutdown(void);
+static void hy4_init(void);        /* chain_hy4.comp (Hy4-Flash), below */
+static void hy4_shutdown(void);
 static void kvs_shutdown(void);    /* chain_kvs.comp (the split KV cache), below */
 /* The compute shared memory a workgroup may declare: the device's
  * maxComputeSharedMemorySize, or COLI_VK_SHARED_LIMIT (tests: Lavapipe reports 32 KiB of
@@ -504,9 +579,23 @@ static uint32_t kc_shared_limit(void) {
 #ifndef VKC_SANITIZED
 #define VKC_SANITIZED 0
 #endif
+/* vkc_init's ways out, each said: an engine whose vkc_init fails takes its per-matrix path, and
+ * on an Arc Pro B60 (Mesa ANV) the chain stayed off at its first device buffer without a line,
+ * its memory type one the buffers do not take (backend_vulkan.c, pick_memtype). Returns 0. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((format(printf, 1, 2)))
+#endif
+static int init_off(const char *fmt, ...) {
+    char why[256];
+    va_list ap;
+    va_start(ap, fmt); vsnprintf(why, sizeof why, fmt, ap); va_end(ap);
+    fprintf(stderr, "[VK] %schain: %s, the chain stays off\n", g_kd ? "dev2 " : "", why);
+    return 0;
+}
+static void ev_setup(void);
 int vkc_init(void) {
     if (KC.ready) return !KC.lost;
-    if (!coli_vk_core_dev(g_kd, &KC.core)) return 0;
+    if (!coli_vk_core_dev(g_kd, &KC.core)) return init_off("no device ready (not started, or lost)");
     KC.dev = (VkDevice)KC.core.device; KC.queue = (VkQueue)KC.core.queue;
     /* 20 s tells a GPU that hangs. A software device (llvmpipe) generates a shader's code
      * at its first launch, inside the frame's wait, and caches it on disk: on a CI runner's
@@ -531,19 +620,19 @@ int vkc_init(void) {
     VkDescriptorSetLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
         .bindingCount = VKC_BIND, .pBindings = b};
     VkPushConstantRange pr = {.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT, .offset = 0, .size = 128};
-    if (vkCreateDescriptorSetLayout(KC.dev, &li, NULL, &KC.dsl) != VK_SUCCESS) return 0;
+    VkResult r;
+    if ((r = vkCreateDescriptorSetLayout(KC.dev, &li, NULL, &KC.dsl)) != VK_SUCCESS)
+        return init_off("its descriptor set layout was refused (%d)", (int)r);
     VkPipelineLayoutCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = 1, .pSetLayouts = &KC.dsl, .pushConstantRangeCount = 1, .pPushConstantRanges = &pr};
-    if (vkCreatePipelineLayout(KC.dev, &pi, NULL, &KC.pl) != VK_SUCCESS) return 0;
+    if ((r = vkCreatePipelineLayout(KC.dev, &pi, NULL, &KC.pl)) != VK_SUCCESS)
+        return init_off("its pipeline layout was refused (%d)", (int)r);
     for (int i = 0; i < P_NPIPE; i++) {
         KC.mod[i] = load_module(KC.core.spv_path, pipe_file[i]);
-        if (!KC.mod[i] || !(KC.pipe[i] = make_pipe(KC.mod[i], NULL))) {
-            fprintf(stderr, "[VK] chain: shader %s unavailable, the chain stays off\n", pipe_file[i]);
-            return 0;
-        }
+        if (!KC.mod[i] || !(KC.pipe[i] = make_pipe(KC.mod[i], NULL))) return init_off("shader %s unavailable", pipe_file[i]);
     }
     KC.mod_dnrec = load_module(KC.core.spv_path, "chain_dnrec.spv");
-    if (!KC.mod_dnrec) return 0;
+    if (!KC.mod_dnrec) return init_off("shader chain_dnrec.spv unavailable");
     /* the vectorized decode GEMV, its x staging as large as the device's shared memory
      * allows (16 KiB floats at most); COLI_VK_CHAIN_GEMV=0 keeps qmatmul.comp's */
     {
@@ -652,6 +741,7 @@ int vkc_init(void) {
      * subgroups of 64 or 32, the shader's tiling four subgroups' (the first four of eight at 32) */
     if (KC.core.coop_sg == 64 || KC.core.coop_sg == 32) KC.mod_fa = load_module(KC.core.spv_path, "chain_attn_flash.spv");
     dsv4_init();
+    hy4_init();
     /* the int8/int4 prompt GEMM on the matrix units (chain_gemm.comp, 256 invocations:
      * four subgroups of 64, or eight of 32 as NVIDIA's cooperative matrices run);
      * COLI_VK_CHAIN_GEMM=0 leaves those formats to the GEMMs below */
@@ -671,7 +761,7 @@ int vkc_init(void) {
                           .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = KC.mod_tg, .pName = "main",
                           .pSpecializationInfo = &si}, .layout = KC.pl};
             host_first();
-            if (vkCreateComputePipelines(KC.dev, VK_NULL_HANDLE, 1, &ci, NULL, &KC.tg) != VK_SUCCESS) KC.tg = VK_NULL_HANDLE;
+            if (chain_pipe(&ci, &KC.tg) != VK_SUCCESS) KC.tg = VK_NULL_HANDLE;
         }
     }
     /* the fp32 tiled GEMM at the backend's tiles; none = every S on the GEMV */
@@ -687,13 +777,15 @@ int vkc_init(void) {
     }
     VkCommandPoolCreateInfo cp = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = KC.core.qfam};
-    if (vkCreateCommandPool(KC.dev, &cp, NULL, &KC.cpool) != VK_SUCCESS) return 0;
+    if ((r = vkCreateCommandPool(KC.dev, &cp, NULL, &KC.cpool)) != VK_SUCCESS)
+        return init_off("its command pool was refused (%d)", (int)r);
     for (int i = 0; i < VKC_FRAMES; i++) {
         VkCommandBufferAllocateInfo ca = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
             .commandPool = KC.cpool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
         VkFenceCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        if (vkAllocateCommandBuffers(KC.dev, &ca, &KC.fr[i].cmd) != VK_SUCCESS ||
-            vkCreateFence(KC.dev, &fi, NULL, &KC.fr[i].fence) != VK_SUCCESS) return 0;
+        if ((r = vkAllocateCommandBuffers(KC.dev, &ca, &KC.fr[i].cmd)) != VK_SUCCESS ||
+            (r = vkCreateFence(KC.dev, &fi, NULL, &KC.fr[i].fence)) != VK_SUCCESS)
+            return init_off("frame %d's command buffer or fence was refused (%d)", i, (int)r);
     }
     if (g_kd == 0 && coli_vk_timeline() && hyb_load(KC.dev)) {
         VkSemaphoreTypeCreateInfo st = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO, .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
@@ -721,15 +813,43 @@ int vkc_init(void) {
             }
         }
     }
+    {   /* the frame governor's two timestamps a frame (frame_gov) */
+        uint32_t nqf = 0; vkGetPhysicalDeviceQueueFamilyProperties((VkPhysicalDevice)KC.core.phys, &nqf, NULL);
+        VkQueueFamilyProperties qf[16]; if (nqf > 16) nqf = 16;
+        vkGetPhysicalDeviceQueueFamilyProperties((VkPhysicalDevice)KC.core.phys, &nqf, qf);
+        VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties((VkPhysicalDevice)KC.core.phys, &pp);
+        uint32_t bits = KC.core.qfam < nqf ? qf[KC.core.qfam].timestampValidBits : 0;
+        KC.gov_ms = frame_gov_ms();
+        /* not on a CPU device (Lavapipe): no driver's timeout to keep under, and its vkGetQueryPoolResults waits for
+         * the whole device idle, a frame queued behind the one read waiting for a hybrid step's host signal the
+         * reader has not given yet (the host pool's gate hung there) */
+        if (KC.gov_ms > 0 && bits && pp.limits.timestampPeriod > 0 && pp.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU) {
+            KC.gq_period = pp.limits.timestampPeriod; KC.gq_mask = bits >= 64 ? ~0ull : (1ull << bits) - 1;
+            KC.gov_on = 1;
+            for (int i = 0; i < VKC_FRAMES && KC.gov_on; i++) {
+                VkQueryPoolCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                    .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2};
+                if (vkCreateQueryPool(KC.dev, &qi, NULL, &KC.fr[i].gq) != VK_SUCCESS) { KC.fr[i].gq = VK_NULL_HANDLE; KC.gov_on = 0; }
+            }
+        }
+    }
     for (int k = 0; k < 3; k++) {
         KC.pool[k].memtype = memtype_of(k);
         KC.pool[k].mapped = memtype_host_visible(KC.pool[k].memtype);
         vka_pool_init(&KC.pool[k].p, coli_vk_block_bytes_dev(g_kd, VKC_BLOCK), 0);   /* smaller under COLI_VK_DEVICE_CAP_MB */
     }
-    if (!KC.pool[VKC_UP].mapped || !KC.pool[VKC_DOWN].mapped) return 0;
+    if (!KC.pool[VKC_UP].mapped || !KC.pool[VKC_DOWN].mapped)
+        return init_off("its upload or read-back memory type (%u, %u) is not host-visible",
+                        KC.pool[VKC_UP].memtype, KC.pool[VKC_DOWN].memtype);
     KC.ready = 1;
     KC.dummy = vkc_buf(256, VKC_DEV);
-    if (!KC.dummy) { KC.ready = 0; return 0; }
+    if (!KC.dummy) {   /* its first device buffer, and with it the device pool's first block */
+        KC.ready = 0;
+        return init_off("its first device buffer was refused (memory type %u: the buffer, its pool's first block of "
+                        "%llu KiB, or the binding)", KC.pool[VKC_DEV].memtype,
+                        (unsigned long long)(KC.pool[VKC_DEV].p.block_bytes >> 10));
+    }
+    ev_setup();
     return 1;
 }
 
@@ -758,17 +878,76 @@ static long chain_spin_us(void) {
     }
     return v;
 }
+/* ---- the frame governor (COLI_VK_FRAME_MS) ---------------------------------------------
+ * A submission the device runs too long is killed by its driver and the device is lost: Windows'
+ * TDR at 2 s, amdgpu's job timeout at 10 s (#3149: a 64K prompt of Inkling-2 on an RX 9060 XT,
+ * "ring gfx timeout", then the CPU for the rest of the request), and the CPU takes everything
+ * from there on. The chain's work a submission had fixed sizes: the attention's slices
+ * (COLI_VK_ATTN_SLICE), a frame every few layers (COLI_VK_CHAIN_SPLIT), set on fast GPUs. Each
+ * frame's time on the device is now read from two timestamps when it comes back: past
+ * COLI_VK_FRAME_MS (1500; 0 = off) the next frames are made smaller, a level a time (the
+ * attention's budget halved, a frame every 2 layers, then every one), and after 64 frames under
+ * half of it one level back. 1500 ms is three quarters of Windows' TDR: at 400 and back only
+ * under a quarter (100 ms), a Quadro P5200's prompt frames (0.9-2.1 s at any level) took the
+ * governor to its smallest frames on the first 14K-token prompt and kept it there, Qwen3.6's
+ * prompt 184 -> 130 tok/s against v2.2.0 (#3247), with no timeout at 1500. The same ops in the same order cut at other places: the
+ * bytes do not move. A frame past the limit says so on stderr and in the event log, with what it
+ * held, so that a run that comes close to a driver's timeout leaves a line saying which. */
+#define FRAME_GOV_LEVELS 6
+static double frame_gov_ms(void) {
+    const char *e = getenv("COLI_VK_FRAME_MS");
+    double v = e && *e ? atof(e) : 1500.0;
+    return v < 0 ? 0 : v;
+}
+static void frame_gov(const VkcFrame *f, double ms) {
+    if (ms > KC.gov_max_ms) KC.gov_max_ms = ms;
+    if (!KC.gov_on) return;
+    if (ms > KC.gov_ms) {
+        KC.gov_fast = 0;
+        if (KC.gov_shrink < FRAME_GOV_LEVELS) {
+            KC.gov_shrink++;
+            KC.st.gov_shrinks++;
+            /* a line for a level never reached before or a frame well past the longest one said: the governor's
+             * swings between two levels say nothing new */
+            static int top; static double said_ms;
+            const int news = KC.gov_shrink > top || ms > 1.5 * said_ms;
+            if (KC.gov_shrink > top) top = KC.gov_shrink;
+            if (ms > said_ms) said_ms = ms;
+            if (news) coli_event("[VK] chain: a frame ran %.0f ms on the device (%d ops, %d of them attention; %d copies, %.1f MiB; "
+                       "COLI_VK_FRAME_MS %.0f): the next frames smaller (level %d of %d)", ms, f->nops, f->nattn, f->ncopy, f->copy_mb,
+                       KC.gov_ms, KC.gov_shrink, FRAME_GOV_LEVELS);
+        } else if (ms > 4 * KC.gov_ms) {
+            static int said;
+            if (said++ < 8)
+                coli_event("[VK] chain: a frame ran %.0f ms on the device (%d ops, %d of them attention; %d copies, %.1f MiB) at the "
+                           "smallest frames; a driver's timeout is near (COLI_VK_CHAIN_ROWS lowers the prompt's chunk)",
+                           ms, f->nops, f->nattn, f->ncopy, f->copy_mb);
+        }
+    } else if (ms < KC.gov_ms / 2 && KC.gov_shrink > 0 && ++KC.gov_fast >= 64) {
+        KC.gov_shrink--; KC.gov_fast = 0;
+    }
+}
 static int frame_wait(VkcFrame *f) {
     if (!f->inflight) return 1;
-    if (g_hyb_flush) g_hyb_flush();   /* a hybrid step's host part the frame may wait for */
+    /* A hybrid step's host part, which a frame still running may wait for. Only then: vkc_begin
+     * waits here for the ring slot it recycles, a frame long done, and flushing there ran the
+     * newest step's pairs before its frame B was even recorded, the device idle through them
+     * (Qwen3.8-Flash-Next-FP8 on an Arc Pro B60: 1.4 ms of pairs, then frame B, a layer). */
+    VkResult r = vkGetFenceStatus(KC.dev, f->fence);
+    if (r == VK_NOT_READY && g_hyb_flush) g_hyb_flush();
     double t0 = vkc_now_ms();
-    VkResult r = VK_NOT_READY;
     for (long spin = chain_spin_us(); spin > 0 && r == VK_NOT_READY && (vkc_now_ms() - t0) * 1000.0 < spin; )
         r = vkGetFenceStatus(KC.dev, f->fence);
     if (r == VK_NOT_READY) r = vkWaitForFences(KC.dev, 1, &f->fence, VK_TRUE, KC.fence_ns);
     KC.st.wait_ms += vkc_now_ms() - t0; KC.st.waits++;
     f->inflight = 0;
     if (r != VK_SUCCESS) { lose("fence wait", r); return 0; }
+    if (f->gq_set) {
+        uint64_t ts[2];
+        f->gq_set = 0;
+        if (vkGetQueryPoolResults(KC.dev, f->gq, 0, 2, sizeof ts, ts, sizeof ts[0], VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+            frame_gov(f, (double)((ts[1] - ts[0]) & KC.gq_mask) * KC.gq_period / 1e6);
+    }
     if (KC.prof && f->qp && f->nq > 1) {
         uint64_t ts[VKC_PROF_Q];
         if (vkGetQueryPoolResults(KC.dev, f->qp, 0, (uint32_t)f->nq, sizeof ts, ts, sizeof ts[0],
@@ -802,6 +981,91 @@ int vkc_finish(void) {
     if (KC.cur >= 0 && !vkc_submit(0)) return 0;
     for (int i = 0; i < VKC_FRAMES; i++) if (!frame_wait(&KC.fr[i])) return 0;
     return !KC.lost;
+}
+/* A chain's frame failed and the chain turns itself off (its `lost:` exits). The device is lost only when it said
+ * so (a submission, a fence, a reset: lose() marked it then); a frame refused for want of memory leaves the device
+ * to the backend's per-matrix path and the expert tier, where every such frame had marked it lost and the CPU had
+ * taken everything until the process ended (#2793: "the device stopped answering", 300 s for a 12.7k prompt and
+ * 7 tok/s after). The line says which of the two, what the chain's memory refused last, at which position. */
+/* Between two requests: a device lost for real (the chain's or the expert tier's: a driver reset, Windows' 2 s
+ * watchdog) leaves this process on the CPU, and a Vulkan device does not come back in it. The engine exits instead,
+ * after saying why, and the gateway starts it again (keep_engine) on a fresh device: the next request waits for it
+ * there and runs at the device's speed again. Once in ten minutes: a second loss within them keeps the CPU
+ * (colibri-logs/lost-restart holds the time). COLI_VK_LOST_RESTART=0 keeps the CPU always. */
+void vkc_restart_if_lost(const char *engine) {
+    if (!(g_kctx[0].lost || g_kctx[1].lost || vkt_lost())) return;
+    static int said;
+    const char *e = getenv("COLI_VK_LOST_RESTART");
+    if (e && *e == '0') return;
+    /* only an engine something starts again: the gateway sets COLI_ENGINE_SUPERVISED for the one keep_engine watches.
+     * Run alone (a test, a script, a front end of its own), an exit would end the service: the CPU runs on instead */
+    const char *sup = getenv("COLI_ENGINE_SUPERVISED");
+    if (!(sup && *sup == '1')) return;
+    char mark[1024] = "";
+    const char *home = getenv("HOME");
+    if (!home || !*home) home = getenv("USERPROFILE");
+    if (home && *home) { snprintf(mark, sizeof mark, "%s/colibri-logs", home); (void)coli_ev_mkdir(mark); }
+    if (*mark) { size_t l = strlen(mark); snprintf(mark + l, sizeof mark - l, "/lost-restart"); }
+    time_t now = time(NULL);
+    FILE *f = *mark ? fopen(mark, "r") : NULL;
+    long long last = 0;
+    if (f) { if (fscanf(f, "%lld", &last) != 1) last = 0; fclose(f); }
+    if (last > 0 && now - (time_t)last < 600) {
+        if (!said++) coli_event("[VK] %s: the device was lost again within ten minutes of a restart for that; the CPU runs "
+                                "from here on (COLI_VK_LOST_RESTART=0 always keeps it)", engine);
+        return;
+    }
+    /* the time kept, or no restart: without it a device lost at every start would restart the engine for ever */
+    f = *mark ? fopen(mark, "w") : NULL;
+    if (!f || fprintf(f, "%lld\n", (long long)now) < 0) {
+        if (f) fclose(f);
+        if (!said++) coli_event("[VK] %s: the device was lost; %s cannot be written, so the engine stays (the CPU runs from "
+                                "here on) rather than risk restarting for ever", engine, *mark ? mark : "the home folder");
+        return;
+    }
+    fclose(f);
+    coli_event("[VK] %s: the device was lost; the engine exits so that the gateway starts it again on a fresh device", engine);
+    fflush(stdout); fflush(stderr);
+    _Exit(75);   /* C99: no atexit handlers (the device is gone), the same on Windows */
+}
+/* every submitted frame waited for, their temporaries and staging buffers given back (stage_relieve's, between two
+ * requests: no frame open after vkc_finish) */
+static void stage_relieve_idle(void) {
+    if (KC.lost || !vkc_finish()) return;
+    for (int i = 0; i < VKC_FRAMES; i++) {
+        VkcFrame *g = &KC.fr[i];
+        frame_reclaim(g);
+        if (g->stage) { buf_release(g->stage); g->stage = NULL; }
+    }
+}
+/* the soft stops (vkc_frame_failed with the device alive) and the requests to wait before the next try */
+static int g_chain_soft, g_chain_wait;
+int vkc_chain_retry(const char *engine) {
+    if (!g_chain_soft || KC.lost || !KC.ready) return 0;
+    if (--g_chain_wait > 0) return 0;
+    stage_relieve_idle();
+    coli_event("[VK] %s chain: back on the device after its stop (%d so far); the state goes up from the host's", engine, g_chain_soft);
+    return 1;
+}
+void vkc_frame_failed(const char *engine, int pos, int rows) {
+    /* either device: a chain split over two (COLI_VK_CHAIN_LAYERS2) reaches its lost: path back on the primary, the
+     * second one the device that went */
+    const int dead = vkc_lost_any() || !vkc_finish();
+    if (dead) {
+        coli_event("[VK] %s chain: the device is lost at position %d (%d rows); the CPU runs from here on", engine, pos, rows);
+        return;
+    }
+    g_chain_soft++;
+    g_chain_wait = 1 << (g_chain_soft - 1 < 6 ? g_chain_soft - 1 : 6);   /* the next request, then 2, 4, ... 64 later */
+    if (g_kc_ref.n)
+        coli_event("[VK] %s chain: a frame failed at position %d (%d rows) without a device error: %s of %.1f MiB was refused; "
+                   "the chain off, the device stays (the per-matrix path and the expert tier), the chain again in %d request%s",
+                   engine, pos, rows, g_kc_ref.what, g_kc_ref.bytes / 1048576.0, g_chain_wait, g_chain_wait == 1 ? "" : "s");
+    else
+        coli_event("[VK] %s chain: a frame failed at position %d (%d rows) without a device error or a refused buffer; "
+                   "the chain off, the device stays (the per-matrix path and the expert tier), the chain again in %d request%s",
+                   engine, pos, rows, g_chain_wait, g_chain_wait == 1 ? "" : "s");
+    g_kc_ref.n = 0;
 }
 
 static void barrier_now(VkCommandBuffer c, VkPipelineStageFlags dst_stage, VkAccessFlags dst) {
@@ -841,6 +1105,11 @@ int vkc_begin(void) {
         vkCmdPipelineBarrier(f->cmd, VK_PIPELINE_STAGE_HOST_BIT, ALL_STAGES, 0, 1, &hb, 0, NULL, 0, NULL);
     }
     track_reset();
+    f->nops = f->nattn = f->ncopy = 0; f->copy_mb = 0;
+    if (KC.gov_on && f->gq) {
+        vkCmdResetQueryPool(f->cmd, f->gq, 0, 2);
+        vkCmdWriteTimestamp(f->cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, f->gq, 0);
+    }
     if (KC.prof && f->qp) {
         vkCmdResetQueryPool(f->cmd, f->qp, 0, VKC_PROF_Q);
         f->nq = 0;
@@ -852,14 +1121,30 @@ int vkc_begin(void) {
 int vkc_submit(int wait) {
     if (KC.cur < 0) return vkc_ready();
     VkcFrame *f = &KC.fr[KC.cur];
+    /* a frame that waits for the host's value goes off once the host has signalled it: its pairs
+     * now (they run while the frame B before computes the device's experts), never a frame
+     * submitted before the value it waits for */
+    if (f->wait_h && g_hyb_flush) g_hyb_flush();
     barrier_now(f->cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+    if (KC.gov_on && f->gq) { vkCmdWriteTimestamp(f->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, f->gq, 1); f->gq_set = 1; }
     vkEndCommandBuffer(f->cmd);
     f->open = 0; KC.cur = -1;
     if (KC.lost) return 0;
     {   /* COLI_VK_CHAIN_FAULT=n (tests): the primary device's n-th submission fails as a lost
          * device would; COLI_VK_CHAIN_FAULT2 the second device's */
         static long fault[2] = {-2, -2};
-        if (fault[g_kd] == -2) { const char *e = getenv(g_kd ? "COLI_VK_CHAIN_FAULT2" : "COLI_VK_CHAIN_FAULT"); fault[g_kd] = e && *e ? atol(e) : -1; }
+        if (fault[g_kd] == -2) {
+            const char *e = getenv(g_kd ? "COLI_VK_CHAIN_FAULT2" : "COLI_VK_CHAIN_FAULT");
+            fault[g_kd] = e && *e ? atol(e) : -1;
+            /* COLI_VK_CHAIN_FAULT_ONCE=file: only a process that finds no such file (it makes it), so the engine
+             * the gateway starts again after the loss runs on a working device, as after a driver's reset */
+            const char *once = getenv("COLI_VK_CHAIN_FAULT_ONCE");
+            if (fault[g_kd] > 0 && once && *once) {
+                FILE *fo = fopen(once, "r");
+                if (fo) { fclose(fo); fault[g_kd] = -1; }
+                else if ((fo = fopen(once, "w"))) fclose(fo);
+            }
+        }
         if (fault[g_kd] > 0 && (long)KC.st.frames + 1 >= fault[g_kd])
             { lose(g_kd ? "queue submit (COLI_VK_CHAIN_FAULT2)" : "queue submit (COLI_VK_CHAIN_FAULT)", VK_ERROR_DEVICE_LOST); return 0; }
     }
@@ -914,11 +1199,14 @@ int vkc_hybrid_host_signal(uint64_t h) {
 int vkc_split_layers(void) {
     static int n = -1;
     if (n < 0) { const char *e = getenv("COLI_VK_CHAIN_SPLIT"); n = e && *e ? atoi(e) : 4; if (n < 0) n = 0; }
-    return n;
+    if (!KC.gov_shrink) return n;
+    const int base = n ? n : 4;   /* the frame governor: a frame every base >> level layers, one at least */
+    return base >> KC.gov_shrink > 0 ? base >> KC.gov_shrink : 1;
 }
 int vkc_layer_recorded(int *layers) {
     const int every = vkc_split_layers();
     if (every < 1 || ++*layers < every) return 1;
+    if (KC.cur >= 0 && KC.fr[KC.cur].wait_h) return 1;   /* a frame C goes off with the next layer's step */
     *layers = 0;
     return vkc_submit(0) && vkc_begin();
 }
@@ -969,11 +1257,12 @@ static int record(VkPipeline pipe, const VkcBind *bd, int n, const void *pc, siz
     VkcFrame *f = open_frame();
     if (KC.misuse) { KC.misuse = 0; return 0; }
     if (!f || KC.lost || !gx || !gy || !gz) return f && !KC.lost;
+    f->nops++; f->nattn += KC.kind == PK_ATTN;
     VkBuffer rd[VKC_BIND], wr[VKC_BIND]; int nr = 0, nw = 0;
     VkDescriptorBufferInfo bi[VKC_BIND];
     VkWriteDescriptorSet w[VKC_BIND];
     VkDescriptorSet set = alloc_set(f);
-    if (!set) { fprintf(stderr, "[VK] chain: out of descriptor sets\n"); return 0; }
+    if (!set) { fprintf(stderr, "[VK] chain: out of descriptor sets\n"); kc_refused("a descriptor set (the frame's pools are full)", 0); return 0; }
     for (int i = 0; i < VKC_BIND; i++) {
         if (i < n && bd[i].buf) {
             bi[i] = (VkDescriptorBufferInfo){bd[i].buf, bd[i].off, bd[i].range ? bd[i].range : VK_WHOLE_SIZE};
@@ -1018,6 +1307,7 @@ static int copy_bytes(VkcBuf *dst, size_t doff, VkcBuf *src, size_t soff, size_t
     if (dst->d != g_kd || src->d != g_kd) { fprintf(stderr, "[VK] chain: a copy across devices\n"); return 0; }
     VkBuffer r = src->buf, w = dst->buf;
     hazard(f, &r, 1, &w, 1);
+    f->ncopy++; f->copy_mb += bytes / 1048576.0;
     VkBufferCopy c = {soff, doff, bytes};
     vkCmdCopyBuffer(f->cmd, src->buf, dst->buf, 1, &c);
     prof_mark(f, PK_COPY);
@@ -1077,6 +1367,32 @@ static VkPipeline cp2h_pipe(void) {
     static const VkBool32 on = VK_TRUE;
     VkSpecializationInfo si = {1, &me, 4, &on};
     return CP2.pipe_h = make_pipe(CP2.mod, &si);
+}
+/* ---- prism.hadamard's activation rotation (chain_hadamard.comp), made on first use ---- */
+static struct { VkShaderModule mod; VkPipeline pipe; int tried; } g_hdm[2];
+#define HDM (g_hdm[g_kd])
+static VkPipeline hdm_pipe(void) {
+    if (HDM.pipe || HDM.tried || !vkc_ready()) return HDM.pipe;
+    HDM.tried = 1;
+    if ((HDM.mod = load_module(KC.core.spv_path, "chain_hadamard.spv"))) HDM.pipe = make_pipe(HDM.mod, NULL);
+    return HDM.pipe;
+}
+static void hdm_shutdown(void) {
+    if (HDM.pipe) vkDestroyPipeline(KC.dev, HDM.pipe, NULL);
+    if (HDM.mod) vkDestroyShaderModule(KC.dev, HDM.mod, NULL);
+    memset(&HDM, 0, sizeof HDM);
+}
+int vkc_hadamard_ready(void) { return hdm_pipe() != VK_NULL_HANDLE; }
+int vkc_hadamard(VkcBuf *x, VkcBuf *sg, VkcBuf *y, const VkcHadamard *p) {
+    if (!x || !sg || !y || !p || !p->n || p->B < 2 || (p->B & (p->B - 1)) || p->B > 4096 || p->I < p->B || p->I % p->B) return 0;
+    if (p->rep > 1 && (x == y || !p->nk || p->I % (p->rep * p->nk))) return 0;
+    if (((uint64_t)p->x_off + (uint64_t)p->n * p->I) * 4 > x->bytes || ((uint64_t)p->y_off + (uint64_t)p->n * p->I) * 4 > y->bytes ||
+        ((uint64_t)p->s_off + p->I) * 4 > sg->bytes) return 0;
+    VkPipeline pp = hdm_pipe();
+    if (!pp) return 0;
+    KC.kind = PK_EW;
+    VkcBind bd[3] = {B(x, 0), B(sg, 0), B(y, 1)};
+    return record(pp, bd, 3, p, sizeof *p, p->I / p->B, p->n, 1);
 }
 static void cp2_shutdown(void) {
     if (CP2.pipe_h) vkDestroyPipeline(KC.dev, CP2.pipe_h, NULL);
@@ -1237,6 +1553,42 @@ static void zero_now(VkcBuf *b) {
     vkc_zero(b, 0, b->bytes / 4);
     if (!was_open) vkc_submit(1);
 }
+/* COLI_VK_CHAIN_STAGE_REFUSE=n (tests): the n-th staging buffer vkc_write asks for is refused, as a driver short of
+ * host-visible memory would, and COLI_VK_CHAIN_STAGE_REFUSE_N (1) of them in a row (2: the least's retry too, so the
+ * frames so far are done and their staging given back); COLI_VK_CHAIN_STAGE_REFUSE_ALL=1: every one from there on */
+static int stage_refused(size_t want) {
+    static long at = -2, all = -1, rn = 1, seen;
+    if (at == -2) {
+        const char *e = getenv("COLI_VK_CHAIN_STAGE_REFUSE"), *a = getenv("COLI_VK_CHAIN_STAGE_REFUSE_ALL"),
+                   *k = getenv("COLI_VK_CHAIN_STAGE_REFUSE_N");
+        at = e && *e ? atol(e) : -1; all = a && *a == '1'; rn = k && atol(k) > 0 ? atol(k) : 1;
+    }
+    if (at < 1) return 0;
+    ++seen;
+    if ((seen >= at && seen < at + rn) || (all && seen > at)) {
+        kc_refused("a host-written staging buffer (COLI_VK_CHAIN_STAGE_REFUSE)", want);
+        return 1;
+    }
+    return 0;
+}
+static VkcBuf *stage_buf(size_t want) { return stage_refused(want) ? NULL : vkc_buf(want, VKC_UP); }
+/* A frame's staging refused (#2793: right after the expert tier gave device memory back and the KV mirror grew,
+ * a long prompt chunk's doubled staging buffer was refused, the frame could not be built and the device was taken
+ * for lost): every frame so far submitted and waited for, their temporaries and staging buffers given back, and a
+ * new frame opened, as vkc_layer_recorded splits one every few layers. Not a frame that waits for the host's value
+ * (a hybrid step's goes off as it is). 1: the open frame is a new one. */
+static int stage_relieve(void) {
+    VkcFrame *f = open_frame();
+    if (!f || f->wait_h || f->sig_g || KC.lost) return 0;
+    if (!vkc_finish()) return 0;
+    for (int i = 0; i < VKC_FRAMES; i++) {
+        VkcFrame *g = &KC.fr[i];
+        frame_reclaim(g);
+        if (g->stage) { buf_release(g->stage); g->stage = NULL; }
+    }
+    KC.st.stage_relieved++;
+    return vkc_begin();
+}
 int vkc_write(VkcBuf *dst, size_t off, const void *src, size_t bytes) {
     VkcFrame *f = open_frame();
     if (!f || KC.lost) return 0;
@@ -1248,7 +1600,29 @@ int vkc_write(VkcBuf *dst, size_t off, const void *src, size_t bytes) {
         /* a new staging buffer; the old one stays alive until the frame comes back */
         size_t want = f->stage ? 2 * f->stage->bytes : VKC_STAGE0;
         while (want < bytes) want *= 2;
-        VkcBuf *n = vkc_buf(want, VKC_UP);
+        VkcBuf *n = stage_buf(want);
+        /* refused: the least that holds this write (not the doubled size), then the frames so far done and their
+         * staging given back, once more (the same copies in the same order: the bytes do not move) */
+        const size_t least = (bytes + 65535) & ~(size_t)65535;
+        if (!n && least < want) n = stage_buf(least);
+        if (!n) {
+            static int said;
+            if (said++ < 4)
+                fprintf(stderr, "[VK] chain: a staging buffer of %.1f MiB refused (%s); the frames so far done and their "
+                                "staging given back, once more\n", want / 1048576.0, g_kc_ref.what);
+        }
+        if (!n && stage_relieve()) {
+            f = open_frame();
+            n = stage_buf(want);
+            if (!n && least < want) n = stage_buf(least);
+            if (n) {   /* the new frame's first staging buffer */
+                f->stage = n;
+                memcpy(n->ptr, src, bytes);
+                f->stage_used = bytes;
+                KC.st.bytes_up += bytes;
+                return copy_bytes(dst, off * 4, n, 0, bytes);
+            }
+        }
         if (!n) return 0;
         if (f->stage) {
             if (f->ntmp == f->ctmp) {
@@ -1308,6 +1682,8 @@ static int codes_of(int I) {
     for (int b = 0; b < KC_STAGES; b++) if (kc_codes[b] >= need) return b;
     return KC_STAGES;
 }
+/* vkc_matmul_epi's request while its matmul records: the op, its fc, a dispatch that took it, one that did not */
+static int g_mm_epi, g_mm_epi_done, g_mm_epi_plain; static float g_mm_fc;
 /* A block-format matrix (fmt >= 100, a GGUF's): qmatmul_bd.comp, its table at binding 2,
  * one row of outputs per workgroup row as the expert batch dispatches it; every row's
  * products as a decode step's. */
@@ -1447,7 +1823,9 @@ static int matmul_bd(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcBuf *y
         int steps = ti->I / 32, lpr = 1;
         if (e && *e) lpr = atoi(e); else while (lpr < 32 && lpr * 6 < steps) lpr *= 2;
         if (lpr < 1) lpr = 1;
-        struct { int fmt, S, I, O, rowWords, gs, lpr, nr; } pc = {ti->fmt, S, ti->I, ti->O, ti->rowWords, ti->gs, lpr, nr};
+        struct { int fmt, S, I, O, rowWords, gs, lpr, nr, epi; float fc; } pc = {ti->fmt, S, ti->I, ti->O, ti->rowWords, ti->gs, lpr, nr,
+                                                                                  g_mm_epi, g_mm_fc};
+        g_mm_epi_done = g_mm_epi != 0;
         /* at most 256 workgroups, the rest by grid-stride: each stages x once for more rows
          * (an RTX PRO 4000: Q4_K 10240 x 2560 65 -> 57 us, IQ2_S 116 -> 95) */
         int rows_wg = 256 / lpr, wg = (ti->O + rows_wg - 1) / rows_wg;
@@ -1461,7 +1839,15 @@ static int matmul_bd(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcBuf *y
     return ok;
 }
 static int matmul_aligned(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcBuf *y, size_t yb, int S) {
-    if (ti->fmt >= 100) return matmul_bd(ti, x, xb, y, yb, S);
+    if (ti->fmt >= 100) {
+        const int was = g_mm_epi_done;
+        g_mm_epi_done = 0;
+        const int ok = matmul_bd(ti, x, xb, y, yb, S);
+        if (!g_mm_epi_done) g_mm_epi_plain = 1;
+        g_mm_epi_done |= was;
+        return ok;
+    }
+    g_mm_epi_plain = 1;
     int path = -1;   /* GEMM slot, -1 the GEMV */
     if (KC.ngemm && S >= 2) {
         int take = KC.gemm_rows < 0 ? (KC.core.gemm_min_s && S >= KC.core.gemm_min_s &&
@@ -1544,6 +1930,22 @@ static int matmul_aligned(const ColiVkTensorInfo *ti, VkcBuf *x, size_t xb, VkcB
     return ok;
 }
 static int vkc_matmul_in(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int S);
+/* vkc_matmul with chain_ew.comp's op `epi` (VKC_EW_HC_LOW or VKC_EW_HC_INJ, its fc) on the outputs in the GEMV's own
+ * dispatch, where the rows take chain_gemv_bd.comp: 1 so, -1 the matmul recorded without it (the caller's vkc_ew
+ * then), 0 refused. A decode step's dispatches are what it waits for, not their arithmetic. */
+int vkc_matmul_epi(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int S, int epi, float fc) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_VK_CHAIN_GEMV_EPI"); on = !(e && *e == '0'); }
+    if (!on || (epi != VKC_EW_HC_LOW && epi != VKC_EW_HC_INJ)) return vkc_matmul(t, x, xo, y, yo, S) ? -1 : 0;
+    g_mm_epi = epi; g_mm_fc = fc; g_mm_epi_done = 0; g_mm_epi_plain = 0;
+    int ok = vkc_matmul(t, x, xo, y, yo, S);
+    const int done = g_mm_epi_done && !g_mm_epi_plain;
+    g_mm_epi = 0;
+    if (!ok) return 0;
+    if (g_mm_epi_done && g_mm_epi_plain) return 0;   /* some rows with it, some without: no path does that */
+    KC.st.gemv_epi += done;
+    return done ? 1 : -1;
+}
 int vkc_matmul(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_t yo, int S) {
     ColiVkTensorInfo ti;
     if (KC.prof == 2 && vkc_tensor_info(t, &ti))
@@ -1558,6 +1960,16 @@ static int vkc_matmul_in(ColiVkTensor *t, VkcBuf *x, size_t xo, VkcBuf *y, size_
     if (!open_frame() || KC.lost || S < 1 || S > 65535 || !vkc_tensor_info(t, &ti)) return 0;
     size_t xb = xo * 4, yb = yo * 4, xn = (size_t)S * ti.I * 4, yn = (size_t)S * ti.O * 4;
     if (xb + xn > x->bytes || yb + yn > y->bytes) { fprintf(stderr, "[VK] chain: matmul out of range\n"); return 0; }
+    /* vkc_gemm_rows(0) past 4 rows (a multiplexed decode step, a long verify): groups of 4, each the GEMV that
+     * decodes a weight once for its rows and gives them a decode step's bits, instead of a GEMV a row each that
+     * reads every weight S times. COLI_VK_GEMV_GROUPS=0: a row each. */
+    static int groups = -1;
+    if (groups < 0) { const char *e = getenv("COLI_VK_GEMV_GROUPS"); groups = !(e && *e == '0'); }
+    if (S > 4 && KC.gemm_rows == 0 && groups) {
+        for (int r0 = 0; r0 < S; r0 += 4)
+            if (!vkc_matmul_in(t, x, xo + (size_t)r0 * ti.I, y, yo + (size_t)r0 * ti.O, S - r0 < 4 ? S - r0 : 4)) return 0;
+        return 1;
+    }
     if (xb % KC.align == 0 && yb % KC.align == 0) return matmul_aligned(&ti, x, xb, y, yb, S);
     /* an offset the device cannot bind: through temporaries that live with the frame */
     VkcFrame *f = open_frame();
@@ -1608,36 +2020,78 @@ static VkPipeline attn_h_pipe(void) {
  * KV cache S * H times, which held a 2048-row chunk of Qwen3.6 at 1.2 s a layer on a
  * Radeon 780M. From COLI_VK_ATTN_BLOCK rows (16; 0 = never) a call takes chain_attnb,
  * one workgroup per KV head and block of rows: each K and V row read once per block.
- * Below it, and for decode and an MTP verify, chain_attn's bits as before. */
-static struct { VkShaderModule mod; VkPipeline pipe, pipe_h; int tried, tried_h, bc; } g_kab[2];
+ * Below it, and for decode and an MTP verify, chain_attn's bits as before.
+ * The head dims fixed in the pipeline (the shader's HDC and VDC), one a (head dim, V's head
+ * dim, cache type, vec): no test of each dim against the push constants, and with vec a
+ * float16 cache's K and V a uvec4 a load. An Arc Pro B60 at subgroups of 16, Qwen3.6 over
+ * 16K positions with a float16 cache: a 255-row chunk 185.1 -> 25.7 ms (in 2^32 slices at the
+ * reported 32: 485.4 -> 130.0 ms), 4096 rows in 2^36 slices 2.32 -> 0.32 s (32K: 5.66 -> 0.78 s); a float32
+ * cache about 3 times faster. Their q.k sums are the fused multiply-adds in order, what the
+ * generic pipeline's compile to where the driver fuses a*b + c, and not one output bit moved:
+ * on the B60 (Mesa ANV 26.0.8, tiles of 8 positions) in every form the shader takes
+ * (test_vk_chain's blocked cases) and in those chunks of 255 to 4096 rows at 16K and 32K
+ * positions, either cache, at subgroups of 16 and 32; on Lavapipe (tiles of 8) in every form.
+ * So they are the default there only: ANV on Xe2 (its smallest subgroup 16) and Lavapipe, at
+ * tiles of 8 or 4. Other Intel GPUs under ANV, tiles of 16 (64 KiB of shared memory) and
+ * other drivers keep the generic pipeline, one a cache type, unless
+ * COLI_VK_ATTN_BLOCK_FIXED=1 (0: the generic one everywhere). VKC_KAB_MAX shapes: a model
+ * takes one or two head-dim pairs a cache type, with and without vec; the last two places are
+ * the generic pipelines', which a shape past the others takes, as one whose fixed pipeline
+ * failed does (the same bits where the fixed ones are the default). */
+#define VKC_KAB_MAX 32
+static struct {
+    VkShaderModule mod; int tried, bc, fixed, n;
+    VkPipeline p[VKC_KAB_MAX]; int hd[VKC_KAB_MAX], vd[VKC_KAB_MAX], kv[VKC_KAB_MAX], vec[VKC_KAB_MAX];
+} g_kab[2];
 #define KAB (g_kab[g_kd])
-static VkPipeline kab_pipe(void) {
-    if (g_kvh && KAB.pipe && !KAB.pipe_h && !KAB.tried_h) {   /* a float16 cache's twin */
-        KAB.tried_h = 1;
-        int32_t v[2] = {KAB.bc, 1};
-        VkSpecializationMapEntry me[2] = {{0, 0, 4}, {7, 4, 4}};
-        VkSpecializationInfo si = {2, me, sizeof v, v};
-        KAB.pipe_h = make_pipe(KAB.mod, &si);
+static VkPipeline kab_pipe(int hd, int vd, int kv16, int vec) {
+    if (!KAB.mod) {
+        if (KAB.tried || !vkc_ready()) return VK_NULL_HANDLE;
+        KAB.tried = 1;
+        /* the tile of positions as the device's shared memory allows: K and V rows of 256
+         * floats, the partial dots and the scores, about 3.2 KiB a position */
+        VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties((VkPhysicalDevice)KC.core.phys, &pp);
+        int bc = 16;
+        while (bc >= 4 && (size_t)bc * (2 * 256 + 32 * 8 + 32 + 1) * 4 > pp.limits.maxComputeSharedMemorySize) bc /= 2;
+        if (bc < 4 || !(KAB.mod = load_module(KC.core.spv_path, "chain_attnb.spv"))) return VK_NULL_HANDLE;
+        KAB.bc = bc;
+        VkPhysicalDeviceDriverProperties dp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &dp};
+        if (pp.apiVersion >= VK_API_VERSION_1_2) vkGetPhysicalDeviceProperties2((VkPhysicalDevice)KC.core.phys, &p2);
+        uint32_t min_sg = 0;
+        if (dp.driverID == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA) {   /* ANV has subgroup size control on every GPU it drives */
+            VkPhysicalDeviceSubgroupSizeControlPropertiesEXT sp = {
+                .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES_EXT};
+            VkPhysicalDeviceProperties2 s2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sp};
+            vkGetPhysicalDeviceProperties2((VkPhysicalDevice)KC.core.phys, &s2);
+            min_sg = sp.minSubgroupSize;
+        }
+        KAB.fixed = bc <= 8 && (dp.driverID == VK_DRIVER_ID_MESA_LLVMPIPE ||
+                                (dp.driverID == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA && min_sg == 16));   /* measured: Xe2, Lavapipe */
     }
-    if (KAB.pipe || KAB.tried || !vkc_ready()) return g_kvh ? KAB.pipe_h : KAB.pipe;
-    KAB.tried = 1;
-    /* the tile of positions as the device's shared memory allows: K and V rows of 256
-     * floats, the partial dots and the scores, about 3.2 KiB a position */
-    VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties((VkPhysicalDevice)KC.core.phys, &pp);
-    int bc = 16;
-    while (bc >= 4 && (size_t)bc * (2 * 256 + 32 * 8 + 32 + 1) * 4 > pp.limits.maxComputeSharedMemorySize) bc /= 2;
-    if (bc < 4) return VK_NULL_HANDLE;
-    if ((KAB.mod = load_module(KC.core.spv_path, "chain_attnb.spv"))) {
-        int32_t v = bc;
-        VkSpecializationMapEntry me = {0, 0, 4};
-        VkSpecializationInfo si = {1, &me, 4, &v};
-        if ((KAB.pipe = make_pipe(KAB.mod, &si))) KAB.bc = bc;
-    }
-    return g_kvh && KAB.pipe ? kab_pipe() : KAB.pipe;
+    const char *e = getenv("COLI_VK_ATTN_BLOCK_FIXED");   /* each call, as COLI_VK_ATTN_BLOCK (tests switch it) */
+    if (!(e && *e ? *e == '1' : KAB.fixed)) hd = vd = vec = 0;
+    const int fixed = hd || vd || vec;
+    for (int i = 0; i < KAB.n; i++)
+        if (KAB.hd[i] == hd && KAB.vd[i] == vd && KAB.kv[i] == kv16 && KAB.vec[i] == vec)
+            return KAB.p[i] || !fixed ? KAB.p[i] : kab_pipe(0, 0, kv16, 0);
+    if (fixed && KAB.n >= VKC_KAB_MAX - 2) return kab_pipe(0, 0, kv16, 0);   /* the last two places: the generic ones' */
+    if (KAB.n == VKC_KAB_MAX) return VK_NULL_HANDLE;
+    int32_t sv[5] = {KAB.bc, hd, vd, vec, kv16};
+    VkSpecializationMapEntry me[5] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}, {7, 16, 4}};
+    VkSpecializationInfo si = {5, me, sizeof sv, sv};
+    VkPipeline p = make_pipe(KAB.mod, &si);   /* kept when it fails too: not tried again */
+    KAB.p[KAB.n] = p; KAB.hd[KAB.n] = hd; KAB.vd[KAB.n] = vd; KAB.kv[KAB.n] = kv16; KAB.vec[KAB.n++] = vec;
+    if (!p && fixed)
+        fprintf(stderr, "[VK] %schain: chain_attnb's pipeline for head dims %d/%d (a %s cache%s) failed: its generic one "
+                "instead\n", g_kd ? "dev2 " : "", hd, vd, kv16 ? "float16" : "float32", vec ? ", uvec4 loads" : "");
+    else if (!p)
+        fprintf(stderr, "[VK] %schain: chain_attnb's pipeline (a %s cache) failed: no blocked attention\n", g_kd ? "dev2 " : "",
+                kv16 ? "float16" : "float32");
+    return p || !fixed ? p : kab_pipe(0, 0, kv16, 0);
 }
 static void kab_shutdown(void) {
-    if (KAB.pipe) vkDestroyPipeline(KC.dev, KAB.pipe, NULL);
-    if (KAB.pipe_h) vkDestroyPipeline(KC.dev, KAB.pipe_h, NULL);
+    for (int i = 0; i < KAB.n; i++) if (KAB.p[i]) vkDestroyPipeline(KC.dev, KAB.p[i], NULL);
     if (KAB.mod) vkDestroyShaderModule(KC.dev, KAB.mod, NULL);
     memset(&KAB, 0, sizeof KAB);
 }
@@ -1650,38 +2104,82 @@ static void kab_shutdown(void) {
  * frame it is in (submitted, not waited for) and the next opening a frame of its own: the
  * next frame's first barrier orders it after the slice. A slice starts at a multiple of
  * `align` (the blocked attention's rows per workgroup), so its blocks are the ones the
- * whole dispatch would have made, and no row's arithmetic changes. */
+ * whole dispatch would have made, and no row's arithmetic changes.
+ * The budget alone starves a big GPU: chain_attnb makes a workgroup of a KV head and 32 / G
+ * rows, so Qwen3.6's 16K prompt went in slices of 64 rows, 32 workgroups, to an Arc Pro B60
+ * that keeps 80 resident (20 Xe-cores x 4) and runs 2 to 40 of them in the same 90 ms; raising
+ * the budget to 2^36 took its 16K prompt from 118.5 to 74.4-75.7 s and its 32K one from 741.6
+ * to 262.7. So a slice is cut to keep COLI_VK_ATTN_SLICE_WG workgroups (64,
+ * most of the B60's 80; 0 = the budget alone), `wg` of them a block of `align` rows, as far as
+ * 4x the budget's work (up to 7x the budget's own slice where that one rounds down to one
+ * block), and a chunk's rows then go in slices of one size on the blocks, not full ones and a
+ * last of a few blocks (so some, and the last, may keep fewer). One layer of that prompt
+ * replayed on the B60 (4096-row chunks, this chain_attnb): 16K 9.31 -> 6.04 s, 161 -> 112
+ * submissions, the longest 90 -> 94 ms; 32K 69.0 -> 24.2 s, 592 -> 240, 180 -> 188 ms. An
+ * integrated GPU keeps the budget alone (0) until one is measured: the budget is there for
+ * the slow GPUs a driver's timeout catches (the 780M above; Windows' TDR at 2 s). */
 static long long attn_slice_budget(void) {
-    const char *e = getenv("COLI_VK_ATTN_SLICE");
+    const char *e = getenv("COLI_VK_ATTN_SLICE");   /* read at each call, as the tests change it */
     long long v = e && *e ? atoll(e) : (1LL << 32);
-    return v < 0 ? 0 : v;
+    if (v < 0) v = 0;
+    return v ? v >> KC.gov_shrink : 0;   /* the frame governor's level halves it */
 }
 long long vkc_attn_slice_budget(void) { return attn_slice_budget(); }
-static int attn_slice_rows(int S, int pos_base, double width, int align) {
+static int attn_slice_wg(void) {
+    const char *e = getenv("COLI_VK_ATTN_SLICE_WG");
+    int v = e && *e ? atoi(e) : KC.core.integrated ? 0 : 64;
+    return v < 0 ? 0 : v;
+}
+static int attn_slice_rows_span(int S, int span, double width, int align, int wg) {
     long long b = attn_slice_budget();
     if (align < 1) align = 1;
+    if (wg < 1) wg = 1;
     if (!b || S <= align) return S;
-    double per_row = (double)(pos_base + S) * (width > 1 ? width : 1);
-    long long rr = (long long)((double)b / per_row);
+    if (span < 1) span = 1;
+    double per_row = (double)span * (width > 1 ? width : 1);
+    long long rr = (long long)((double)b / per_row), mw = attn_slice_wg();
     rr = rr / align * align;
     if (rr < align) rr = align;
-    return rr >= S ? S : (int)rr;
+    if (!mw) return rr >= S ? S : (int)rr;
+    long long fl = (mw + wg - 1) / wg * align;   /* the floor's rows */
+    if (rr < fl) {   /* up to the floor, as far as 4x the budget's rows */
+        long long cap = (long long)(4.0 * (double)b / per_row) / align * align;
+        if (cap > fl) cap = fl;
+        if (cap > rr) rr = cap;
+    }
+    if (rr >= S) return S;
+    long long k = (S + rr - 1) / rr;   /* that many slices, of one size on the blocks */
+    return (int)(((S + k - 1) / k + align - 1) / align * align);
+}
+static int attn_slice_rows(int S, int pos_base, double width, int align, int wg) {
+    return attn_slice_rows_span(S, pos_base + S, width, align, wg);
 }
 static int attn_slice_next(void) {   /* the open frame out, a new one in */
     KC.st.attn_slices++;
     return vkc_submit(0) && vkc_begin();
 }
-/* chain_attn_flash.comp's pipeline for this head dim and grouping, made on first use;
- * NULL when the shader is missing or the pipeline fails */
-static VkPipeline fa_pipe(int hd, int gq) {
-    for (int i = 0; i < KC.nfa; i++) if (KC.fa_hd[i] == hd && KC.fa_gq[i] == gq && KC.fa_kv[i] == g_kvh) return KC.fa[i];
+/* chain_attn_flash's grouping of a kv head's G query heads: GQ of them a workgroup's rows
+ * (VKC_FA_ROWS / GQ tokens), the largest divisor of G that divides VKC_FA_ROWS, and *sub = G / GQ
+ * workgroups a kv head. Qwen3.8-27B's 6 (24 query heads, 4 kv): three pairs a kv head, 32 tokens
+ * a workgroup; its prompt took chain_attnb (64 % 6) */
+static int fa_group(int G, int *sub) {
+    int gq = G > 0 ? G : 1;
+    while (gq > 1 && (VKC_FA_ROWS % gq || G % gq)) gq--;
+    *sub = G > 0 ? G / gq : 1;
+    return gq;
+}
+/* chain_attn_flash.comp's pipeline for this head dim and grouping (sub workgroups a kv head),
+ * made on first use; NULL when the shader is missing or the pipeline fails */
+static VkPipeline fa_pipe(int hd, int gq, int sub) {
+    for (int i = 0; i < KC.nfa; i++)
+        if (KC.fa_hd[i] == hd && KC.fa_gq[i] == gq && KC.fa_sub[i] == sub && KC.fa_kv[i] == g_kvh) return KC.fa[i];
     if (!KC.mod_fa || KC.nfa == VKC_FA_MAX) return VK_NULL_HANDLE;
     /* keys a block (64, 32 at head dim 256: its scores, P and K/V tiles in 28 KiB of shared
      * memory) and the subgroups that share a row tile's work (256 invocations, 4 row tiles);
      * a float16 cache's twin (KV16) */
-    int32_t sv[5] = {hd, gq, hd > 128 ? 32 : 64, 256 / KC.core.coop_sg / 4, g_kvh};
-    VkSpecializationMapEntry me[5] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}, {7, 16, 4}};
-    VkSpecializationInfo si = {5, me, sizeof sv, sv};
+    int32_t sv[6] = {hd, gq, hd > 128 ? 32 : 64, 256 / KC.core.coop_sg / 4, g_kvh, sub};
+    VkSpecializationMapEntry me[6] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}, {7, 16, 4}, {8, 20, 4}};
+    VkSpecializationInfo si = {6, me, sizeof sv, sv};
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT rss = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT,
         .requiredSubgroupSize = (uint32_t)KC.core.coop_sg};
@@ -1692,11 +2190,11 @@ static VkPipeline fa_pipe(int hd, int gq) {
                   .pSpecializationInfo = &si}, .layout = KC.pl};
     VkPipeline p = VK_NULL_HANDLE;
     host_first();
-    if (vkCreateComputePipelines(KC.dev, VK_NULL_HANDLE, 1, &ci, NULL, &p) != VK_SUCCESS) {
+    if (chain_pipe(&ci, &p) != VK_SUCCESS) {
         vkDestroyShaderModule(KC.dev, KC.mod_fa, NULL); KC.mod_fa = VK_NULL_HANDLE;   /* not again */
         return VK_NULL_HANDLE;
     }
-    KC.fa[KC.nfa] = p; KC.fa_hd[KC.nfa] = hd; KC.fa_kv[KC.nfa] = g_kvh; KC.fa_gq[KC.nfa++] = gq;
+    KC.fa[KC.nfa] = p; KC.fa_hd[KC.nfa] = hd; KC.fa_kv[KC.nfa] = g_kvh; KC.fa_sub[KC.nfa] = sub; KC.fa_gq[KC.nfa++] = gq;
     return p;
 }
 /* From COLI_VK_CHAIN_FLASH rows (16; 0 = never) a causal attention without a selection
@@ -1708,6 +2206,20 @@ int vkc_attn_flash_rows(void) {
     const char *e = getenv("COLI_VK_CHAIN_FLASH");
     int v = e && *e ? atoi(e) : 16;
     return v < 0 ? 0 : v;
+}
+/* A prompt chunk's rows with a selection list (Qwen3.8's QSA) on the matrix units too: chain_attn_flash
+ * masks each key block by the rows' lists. It walks every key block up to the rows' positions where
+ * chain_attnb walks a row's list alone, on units 8.5 to 13 times faster, so it takes the rows whose
+ * last position is within COLI_VK_ATTN_SEL_FLASH times a list's length (16; 0 = never): past that the
+ * blocked shader. Not bit-identical to it (f16 operands), as the plain causal case is not. */
+static int attn_sel_k(void) {
+    static int k = -1;
+    if (k < 0) { const char *e = getenv("COLI_VK_ATTN_SEL_FLASH"); k = e && *e ? atoi(e) : 16; if (k < 0) k = 0; }
+    return k;
+}
+static int attn_sel_flash(const VkcAttn *a) {
+    const int k = attn_sel_k();
+    return k > 0 && a->sel_row > 1 && (long long)a->pos_base + a->S <= (long long)k * (a->sel_row - 1);
 }
 int vkc_attn_block_rows(void) {
     const char *e = getenv("COLI_VK_ATTN_BLOCK");
@@ -1731,9 +2243,16 @@ static int attn_dec_len(int n, int H) {   /* chain_attn_dec.comp's dec_len, H th
     while (L < 256 && (int64_t)H * nb > 1024) { L *= 2; nb = (n + L - 1) / L; }
     return L;
 }
+/* COLI_VK_ATTN_DEC, the knob (not chain_attn_dec.comp's modes), read on each call as
+ * COLI_VK_ATTN_BLOCK is (test_vk_chain switches it): 0 keeps chain_attn; unset (1) takes
+ * chain_attn_dec where attn_dec's rule allows; 2 also on a device without the flash module
+ * (attn_dec) */
+static int adec_knob(void) {
+    const char *e = getenv("COLI_VK_ATTN_DEC");
+    return e && *e == '0' ? 0 : e && atoi(e) == 2 ? 2 : 1;
+}
 static VkPipeline adec_pipe(void) {
-    static int on = -1;
-    if (on < 0) { const char *e = getenv("COLI_VK_ATTN_DEC"); on = !(e && *e == '0'); }
+    int on = adec_knob() > 0;
     if (on && !KC.adec && !KC.adec_tried) {
         KC.adec_tried = 1;
         if ((KC.mod_adec = load_module(KC.core.spv_path, "chain_attn_dec.spv"))) KC.adec = make_pipe(KC.mod_adec, NULL);
@@ -1744,7 +2263,8 @@ static VkPipeline adec_pipe(void) {
 }
 /* chain_attn_dec's grouped pipeline (mode 2) for gq query heads a KV head of head dim hd, made
  * on first use; NULL where the shared memory it takes (the heads' q rows, scores and sums) is
- * past the device's, or COLI_VK_ATTN_DEC_GQA=0 */
+ * past the device's, or COLI_VK_ATTN_DEC_GQA=0, or where it failed (kept as a pipeline is:
+ * attn_dec asks on every call, and the build is not tried again) */
 static VkPipeline adg_pipe(int hd, int gq) {
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_VK_ATTN_DEC_GQA"); on = !(e && *e == '0'); }
@@ -1762,8 +2282,7 @@ static VkPipeline adg_pipe(int hd, int gq) {
     int32_t sv[4] = {gq, hd, g_kvh, tpp};
     VkSpecializationMapEntry me[4] = {{0, 0, 4}, {1, 4, 4}, {7, 8, 4}, {2, 12, 4}};
     VkSpecializationInfo si = {4, me, sizeof sv, sv};
-    VkPipeline p = make_pipe(KC.mod_adec, &si);
-    if (!p) return VK_NULL_HANDLE;
+    VkPipeline p = make_pipe(KC.mod_adec, &si);   /* VK_NULL_HANDLE too: mode 0 from then on */
     KC.adg[KC.nadg] = p; KC.adg_hd[KC.nadg] = hd; KC.adg_kv[KC.nadg] = g_kvh; KC.adg_gq[KC.nadg++] = gq;
     return p;
 }
@@ -1786,7 +2305,7 @@ static VkcBuf *adec_scratch(size_t bytes) {
     }
     return KC.adec_x = nb;
 }
-static int attn_dec(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, VkcBuf *snk, const VkcAttnW *w) {
+static int attn_dec(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, VkcBuf *sel, VkcBuf *snk, const VkcAttnW *w) {
     int S = w->a.S, last = w->a.pos_base + S;   /* the last row's positions */
     int n = w->win > 0 && w->win < last ? w->win : last;
     /* Only where a prompt chunk of this attention would take chain_attn_flash (f16, so a
@@ -1795,11 +2314,17 @@ static int attn_dec(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, 
      * answer to the last digit as the prompt recomputed does (tests/test_brio_serve.py).
      * Windows, rings and sinks too, since the flash shader takes them: Flint's decode after a
      * 17K prompt read its full layers' positions a workgroup a head, 15.4 tok/s on an
-     * RTX PRO 4000 */
-    int G = w->a.H / w->a.KVH;
-    if (!(KC.mod_fa && vkc_attn_flash_rows() > 0 && !w->kv_pm && w->vd == w->a.hd &&
-          w->a.hd % 64 == 0 && VKC_FA_ROWS % G == 0 && (!g_kvh || (w->a.k_off % 8 == 0 && w->a.v_off % 8 == 0)) &&
-          fa_pipe(w->a.hd, G))) return 0;
+     * RTX PRO 4000. COLI_VK_ATTN_DEC=2 (opt-in) gives those bits up on a device without the
+     * flash module, as if it had it: the rest of the rule holds (the grouped pipeline, adg_pipe,
+     * counts on its head dims and float16 offsets), and chain_attn_dec takes no matrix units. An
+     * Arc Pro B60 (Xe2, its cooperative matrices 8 rows tall: no flash module; an SR-IOV VF, Mesa
+     * ANV 26.0.8, the chain on at subgroups of 16) decoded Qwen3.6 after a 16K prompt at 5.03
+     * tok/s, chain_attn's 16 workgroups walking every position, and at 35.52 with =2 (32K: 2.71
+     * -> 33.88; after a short prompt 37.21 -> 38.00), its prompts as fast, the same answers */
+    int G = w->a.H / w->a.KVH, fsub = 1, fgq = fa_group(G, &fsub);
+    if (!((KC.mod_fa || adec_knob() == 2) && vkc_attn_flash_rows() > 0 && !w->kv_pm && w->vd == w->a.hd &&
+          w->a.hd % 64 == 0 && (!g_kvh || (w->a.k_off % 8 == 0 && w->a.v_off % 8 == 0)) &&
+          (!KC.mod_fa || fa_pipe(w->a.hd, fgq, fsub)))) return 0;
     if (S < 1 || S > VKC_ATTN_DEC_ROWS || n < VKC_ATTN_DEC_MIN || w->a.pos_base + 1 < VKC_ATTN_DEC_MIN || !adec_pipe()) return 0;
     /* a KV head's query heads in one workgroup a block (mode 2), each K and V row read once
      * for them, four floats a load (the offsets whole vec4s). Its blocks' rule counts four
@@ -1807,16 +2332,25 @@ static int attn_dec(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, 
      * block, 279 us a layer; 64 (a workgroup a KV head) 325 us, its join alone 60 */
     VkPipeline gp = G >= 1 && w->a.hd == w->vd && w->a.k_off % 4 == 0 && w->a.v_off % 4 == 0 ? adg_pipe(w->a.hd, G) : VK_NULL_HANDLE;
     int hc = gp ? 4 * w->a.KVH : w->a.H, nb = 1;
+    const int lst = sel && w->a.sel_row > 0;
     for (int r = 0; r < S; r++) {   /* the most blocks a row takes, of its window's positions as the shader counts them */
         int nr = w->a.pos_base + r + 1;
         if (w->win > 0 && nr > w->win) nr = w->win;
         int Lr = attn_dec_len(nr, hc), m = (nr + Lr - 1) / Lr;
+        if (lst) {
+            /* a row's list holds at most sel_row - 1 entries (the shader reads the count): the most blocks any count
+             * up to that takes, by dec_len's rule (64 positions a block while hc * blocks <= 1024, then up to 256) */
+            int nx = w->a.pos_base + r + 1 < w->a.sel_row - 1 ? w->a.pos_base + r + 1 : w->a.sel_row - 1;
+            int a64 = (nx + 63) / 64, cap = 1024 / hc > (nx + 255) / 256 ? 1024 / hc : (nx + 255) / 256;
+            m = a64 < cap ? a64 : cap;
+            if (m < 1) m = 1;
+        }
         if (m > nb) nb = m;
     }
     VkcBuf *xs = adec_scratch((size_t)S * w->a.H * nb * (w->vd + 2) * 4);
     if (!xs) return 0;
     struct { VkcAttnW w; int mode, L, nb; } pc = {*w, gp ? 2 : 0, hc, nb};
-    VkcBind bd[8] = {B(q, 0), B(kc, 0), B(vc, 0), B(o, 1), B(gate, 0), B(NULL, 0), B(snk, 0), B(xs, 1)};
+    VkcBind bd[8] = {B(q, 0), B(kc, 0), B(vc, 0), B(o, 1), B(gate, 0), B(lst ? sel : NULL, 0), B(snk, 0), B(xs, 1)};
     VkPipeline p0 = adec_pipe();   /* a float16 cache's mode 0 where g_kvh */
     int ok = gp ? record(gp, bd, 8, &pc, sizeof pc, (uint32_t)w->a.KVH, (uint32_t)nb, (uint32_t)S)
                 : p0 && record(p0, bd, 8, &pc, sizeof pc, (uint32_t)w->a.H, (uint32_t)nb, (uint32_t)S);
@@ -1824,7 +2358,15 @@ static int attn_dec(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, 
     pc.mode = 1;
     bd[7].written = 0;
     ok = ok && record(KC.adec, bd, 8, &pc, sizeof pc, (uint32_t)w->a.H, (uint32_t)S, 1);
-    KC.st.attn_dec += ok;
+    KC.st.attn_dec += ok; KC.st.attn_dec_sel += ok && lst;
+    static int said[2];   /* the opt-in, said where it first takes effect (the split KV cache, say, never does) */
+    if (ok && !KC.mod_fa && !said[g_kd]) {
+        said[g_kd] = 1;
+        fprintf(stderr, "[VK] %schain: COLI_VK_ATTN_DEC=2: attention of up to %d rows (decode, verify, a short prompt "
+                "chunk) over %d positions or more in blocks (chain_attn_dec) with no chain_attn_flash on this device; a "
+                "resumed prefix or a snapshot's scoring may differ in the last digits from a cold recompute (unset: "
+                "chain_attn, the prompt's bits)\n", g_kd ? "dev2 " : "", VKC_ATTN_DEC_ROWS, VKC_ATTN_DEC_MIN);
+    }
     return ok;
 }
 int vkc_attn_w(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, VkcBuf *sel, VkcBuf *snk,
@@ -1834,16 +2376,25 @@ int vkc_attn_w(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, VkcBu
     if (w.vd <= 0) w.vd = w.a.hd;
     if (w.a.hd > 256 || w.vd > 256 || w.a.H % w.a.KVH || w.win < 0 || w.ring < 0 || (w.sink && !snk)) return 0;
     VkcBind bd[7] = {B(q, 0), B(kc, 0), B(vc, 0), B(o, 1), B(gate, 0), B(sel, 0), B(snk, 0)};
-    int G = w.a.H / w.a.KVH, blk = vkc_attn_block_rows(), fl = vkc_attn_flash_rows();
-    /* a prompt chunk's causal attention on the matrix units (chain_attn_flash), VKC_FA_ROWS / G
-     * tokens a workgroup; else the blocked shader, else chain_attn */
-    VkPipeline fp = KC.mod_fa && fl > 0 && w.a.S >= fl && !(sel && w.a.sel_row > 0) && !w.kv_pm &&
-                    w.vd == w.a.hd && w.a.hd % 64 == 0 && VKC_FA_ROWS % G == 0 && (!g_kvh || (w.a.k_off % 8 == 0 && w.a.v_off % 8 == 0))
-                    ? fa_pipe(w.a.hd, G) : VK_NULL_HANDLE;
-    int blocked = !fp && blk > 0 && w.a.S >= blk && G <= 32 && kab_pipe(), br = w.a.sel_row > 0 ? 1 : 32 / G;
+    int G = w.a.H / w.a.KVH, blk = vkc_attn_block_rows(), fl = vkc_attn_flash_rows(), fsub = 1, fgq = fa_group(G, &fsub);
+    /* a prompt chunk's causal attention on the matrix units (chain_attn_flash), VKC_FA_ROWS / fgq
+     * tokens a workgroup, fsub workgroups a kv head (fa_group); else the blocked shader, else chain_attn */
+    const int lst = sel && w.a.sel_row > 0;
+    VkPipeline fp = KC.mod_fa && fl > 0 && w.a.S >= fl && (!lst || (attn_sel_flash(&w.a) && !w.win)) && !w.kv_pm &&
+                    w.vd == w.a.hd && w.a.hd % 64 == 0 && (!g_kvh || (w.a.k_off % 8 == 0 && w.a.v_off % 8 == 0))
+                    ? fa_pipe(w.a.hd, fgq, fsub) : VK_NULL_HANDLE;
+    /* the blocked shader's K and V a uvec4 a load: a float16 cache's rows of whole uvec4s,
+     * head-major, a tile's positions consecutive (no ring, no list) */
+    int vec = g_kvh && !w.kv_pm && !w.ring && w.a.sel_row <= 0 && w.a.hd % 8 == 0 && w.vd % 8 == 0 &&
+              w.a.k_off % 8 == 0 && w.a.v_off % 8 == 0;
+    VkPipeline kp = !fp && blk > 0 && w.a.S >= blk && G <= 32 ? kab_pipe(w.a.hd, w.vd, g_kvh, vec) : VK_NULL_HANDLE;
+    int blocked = kp != VK_NULL_HANDLE, br = w.a.sel_row > 0 ? 1 : 32 / G;
     /* a decode's or a verify's rows over many positions: split over them; a verify across
      * VKC_ATTN_DEC_MIN positions in two calls, its rows before it as their decode steps run */
-    if (!fp && !blocked && !(sel && w.a.sel_row > 0) && w.a.S > 1 && w.a.S <= VKC_ATTN_DEC_ROWS &&
+    /* rows with selection lists too (COLI_VK_ATTN_SEL_FLASH=0: chain_attn.comp), with no window or ring: the list's
+     * entries are the row's positions then, as chain_attn.comp reads them */
+    const int dl = !lst || (attn_sel_k() > 0 && !w.win && !w.ring);
+    if (!fp && !blocked && dl && w.a.S > 1 && w.a.S <= VKC_ATTN_DEC_ROWS &&
         w.a.pos_base + 1 < VKC_ATTN_DEC_MIN && w.a.pos_base + w.a.S >= VKC_ATTN_DEC_MIN) {
         int k = VKC_ATTN_DEC_MIN - (w.a.pos_base + 1);
         VkcAttnW lo = *p, hi = *p;
@@ -1851,14 +2402,17 @@ int vkc_attn_w(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, VkcBu
         hi.a.S -= k; hi.a.pos_base += k; hi.a.q_off += k * p->a.q_row; hi.a.o_off += k * p->a.o_row; hi.a.g_off += k * p->a.g_row;
         return vkc_attn_w(q, kc, vc, o, gate, sel, snk, &lo) && vkc_attn_w(q, kc, vc, o, gate, sel, snk, &hi);
     }
-    if (!fp && !blocked && !(sel && w.a.sel_row > 0) && attn_dec(q, kc, vc, o, gate, snk, &w)) return 1;
+    if (!fp && !blocked && dl && attn_dec(q, kc, vc, o, gate, sel, snk, &w)) return 1;
     /* the slices' budget counts chain_attnb's work: the matrix units do a unit of it 8.5 to 13
      * times faster (a Radeon 8060S, 186 -> 22 ms; Flint's 16K prompt on an RTX PRO 4000,
      * 100 -> 7.8 s), so a slice of theirs takes VKC_FA_SLICE times the units, about twice
      * chain_attnb's time a submission. At the budget's own size Qwen3.6's 16K prompt was cut
      * into slices of 64 rows, 16 workgroups and a submission each: 5.9 s of attention */
-    int S = w.a.S, rr = attn_slice_rows(S, w.a.pos_base, (double)w.a.H * (w.a.hd > w.vd ? w.a.hd : w.vd) / (fp ? VKC_FA_SLICE : 1),
-                                        fp ? VKC_FA_ROWS / G : blocked ? br : 1);
+    int S = w.a.S, span = w.a.pos_base + S;
+    if (sel && w.a.sel_row > 0 && w.a.sel_row - 1 < span) span = w.a.sel_row - 1;
+    if (w.win > 0 && w.win < span) span = w.win;
+    int rr = attn_slice_rows_span(S, span, (double)w.a.H * (w.a.hd > w.vd ? w.a.hd : w.vd) / (fp ? VKC_FA_SLICE : 1),
+                                  fp ? VKC_FA_ROWS / fgq : blocked ? br : 1, fp ? w.a.KVH * fsub : blocked ? w.a.KVH : w.a.H);
     int ok = 1;
     for (int r0 = 0; ok && r0 < S; r0 += rr) {
         VkcAttnW x = w;
@@ -1868,11 +2422,12 @@ int vkc_attn_w(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *gate, VkcBu
         if (w.a.sel_row > 0) x.a.sel_off += r0 * w.a.sel_row;
         if (r0 && !attn_slice_next()) return 0;
         if (fp) {
-            ok = record(fp, bd, 7, &x, sizeof x, (uint32_t)((x.a.S + VKC_FA_ROWS / G - 1) / (VKC_FA_ROWS / G)), (uint32_t)x.a.KVH, 1);
-            KC.st.attn_flash += ok;
+            ok = record(fp, bd, 7, &x, sizeof x, (uint32_t)((x.a.S + VKC_FA_ROWS / fgq - 1) / (VKC_FA_ROWS / fgq)),
+                        (uint32_t)(x.a.KVH * fsub), 1);
+            KC.st.attn_flash += ok; KC.st.attn_flash_sel += ok && lst;
         } else if (blocked) {
             struct { VkcAttnW w; int br, B, anchor, part, st_off; } pc = {x, br, 0, 0, 0, 0};
-            ok = record(kab_pipe(), bd, 7, &pc, sizeof pc, (uint32_t)x.a.KVH, (uint32_t)((x.a.S + br - 1) / br), 1);
+            ok = record(kp, bd, 7, &pc, sizeof pc, (uint32_t)x.a.KVH, (uint32_t)((x.a.S + br - 1) / br), 1);
             KC.st.attn_blocked += ok;
         } else {
             VkPipeline ap = g_kvh ? attn_h_pipe() : KC.pipe[P_ATTN];
@@ -1888,10 +2443,13 @@ static int attn_part_rec(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, const Vkc
     if (w.vd <= 0) w.vd = w.a.hd;
     int G = w.a.KVH > 0 ? w.a.H / w.a.KVH : 0;
     if (w.a.hd > 256 || w.vd > 256 || G < 1 || G > 32 || w.a.H % w.a.KVH || w.a.sel_row > 0 || w.sink || w.ring || blk < 1 ||
-        anchor < 0 || ch < 0 || (ch > 0 && (ch % 16 || nz < 1 || nz > 65535)) || !kab_pipe()) return 0;
+        anchor < 0 || ch < 0 || (ch > 0 && (ch % 16 || nz < 1 || nz > 65535))) return 0;
+    VkPipeline kp = kab_pipe(w.a.hd, w.vd, 0, 0);   /* the shadow's rows are float32 */
+    if (!kp) return 0;
     w.a.has_gate = 0; w.a.g_off = ch; w.a.g_row = o_z; w.a.g_seg = st_z;   /* the chunks (unused by part otherwise) */
     VkcBind bd[7] = {B(q, 0), B(kc, 0), B(vc, 0), B(o, 1), B(NULL, 0), B(NULL, 0), B(NULL, 0)};
-    int br = 32 / G, S = w.a.S, rr = attn_slice_rows(S, w.a.pos_base, (double)w.a.H * (w.a.hd > w.vd ? w.a.hd : w.vd), br);
+    int br = 32 / G, S = w.a.S, rr = attn_slice_rows(S, w.a.pos_base, (double)w.a.H * (w.a.hd > w.vd ? w.a.hd : w.vd), br,
+                                                     w.a.KVH * (ch > 0 ? nz : 1));
     int ok = 1;
     for (int r0 = 0; ok && r0 < S; r0 += rr) {
         VkcAttnW x = w;
@@ -1900,13 +2458,10 @@ static int attn_part_rec(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, const Vkc
         x.a.q_off += r0 * w.a.q_row; x.a.o_off += r0 * w.a.o_row;
         if (r0 && !attn_slice_next()) return 0;
         struct { VkcAttnW w; int br, B, anchor, part, st_off; } pc = {x, br, blk, anchor, 1, st_off + r0 * w.a.H * 2};
-        ok = record(KAB.pipe, bd, 7, &pc, sizeof pc, (uint32_t)x.a.KVH, (uint32_t)((x.a.S + br - 1) / br), (uint32_t)(ch > 0 ? nz : 1));
+        ok = record(kp, bd, 7, &pc, sizeof pc, (uint32_t)x.a.KVH, (uint32_t)((x.a.S + br - 1) / br), (uint32_t)(ch > 0 ? nz : 1));
         KC.st.attn_blocked += ok;
     }
     return ok;
-}
-int vkc_attn_part(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, const VkcAttnW *p, int blk, int anchor, int st_off) {
-    return attn_part_rec(q, kc, vc, o, p, blk, anchor, st_off, 0, 1, 0, 0);
 }
 int vkc_attn_part_chunks(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, const VkcAttnW *p, int blk, int anchor, int st_off,
                          int ch, int nz, int o_z, int st_z) {
@@ -2012,6 +2567,156 @@ static int ev_init(void) {
     return 1;
 }
 int vkc_ev_ready(void) { return ev_init(); }
+/* COLI_VK_TEST_EV_NOWAIT=1 (tests): a frame does not wait for the host's event, as a driver
+ * that lets it through: the probe must see it and the steps leave the events */
+static int ev_nowait(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("COLI_VK_TEST_EV_NOWAIT"); v = e && *e == '1'; }
+    return v;
+}
+/* the blocks of a pool that hold nothing, given back (a pool keeps one empty block otherwise) */
+static void pool_trim(int kind) {
+    VkcPool *P = &KC.pool[kind];
+    for (int k = P->p.nb - 1; k >= 0; k--) {
+        if (!P->p.b[k].present || P->p.b[k].live) continue;
+        VkcBlock *e = P->p.b[k].user;
+        if (e) { if (e->map) vkUnmapMemory(KC.dev, e->mem); vkFreeMemory(KC.dev, e->mem, NULL); free(e); }
+        vka_pool_drop_block(&P->p, k);
+    }
+}
+static int pool_blocks(int kind) {
+    int n = 0;
+    for (int k = 0; k < KC.pool[kind].p.nb; k++) n += KC.pool[kind].p.b[k].present;
+    return n;
+}
+/* Does a frame that waits for a host-set event really wait? A hybrid step's frame waits for
+ * the event the host sets once its experts are done, while that frame runs. The specification
+ * now asks for an event set before the frame that waits for it is submitted
+ * (VUID-vkSetEvent-event-09543), so a driver may let the frame through: the step's sum then
+ * reads the host's rows before the host wrote them, and the answers fall into loops (#2583: a
+ * Radeon RX 9060 XT on AMD's own driver; an RTX PRO 4000 made to skip the wait answered the
+ * same way). The probe, once, before any step: a frame writes 1, waits for the event, writes 2;
+ * the host sees the 1, waits 20 ms, and must still find the 1 before it sets the event. A
+ * frame that never starts in 2 s counts as a frame that does not wait. The frame also reads
+ * the host's data the way a step reads the CPU's sum (chain_ew), from two places the host
+ * writes before it sets the event: one the frame read before the wait too, one it did not.
+ * A frame must read the second as the host wrote it, which is what the steps rely on: each
+ * step's sum has a place its frame has not read (vk_dmoe.h, vkc_hyb_slot). The first may come
+ * back as it was (an RTX PRO 4000: the second step of a frame to read one place read the step
+ * before's sum about half the time), said once. 0: the steps run on the timelines instead
+ * (vkc_ev_ready 0, COLI_VK_HYBRID_EVENTS=0's frames). A frame that started only after the 2 s
+ * and then ran to its end says nothing either way: the device was busy (the tier's warm start
+ * copying its experts on the same device), so the probe runs again, up to EV_PROBE_TRIES times.
+ * An RX 6650 XT (RADV) found its frame late in 4 of 15 starts and took the timelines: 9 to 16
+ * tok/s against 17 to 25. */
+#define EV_PROBE_TRIES 4
+static int ev_probe_run(int last);
+/* the probe leaves the host-written pool as it found it: a block it made there, kept empty, was a
+ * block more than the chain had held (a device's budget under COLI_VK_DEVICE_CAP_MB counts it) */
+static int ev_probe(void) {
+    const int up = pool_blocks(VKC_UP);
+    int ok = -1;
+    for (int t = 1; t <= EV_PROBE_TRIES && ok < 0; t++) {
+        ok = ev_probe_run(t == EV_PROBE_TRIES);
+        if (ok < 0) fprintf(stderr, "[VK] chain: the event probe's frame started after 2 s (the device busy); probing again\n");
+    }
+    if (!up) pool_trim(VKC_UP);
+    return ok > 0;
+}
+/* 1 held, 0 not; -1 the frame started late and ran through (not `last`: the probe again) */
+static int ev_probe_run(int last) {
+    if (KC.cur >= 0 || KC.lost) return 0;
+    VkcBuf *b = vkc_buf(256, VKC_DOWN), *u = vkc_buf(512, VKC_UP), *o = vkc_buf(768, VKC_DOWN);
+    volatile uint32_t *v = b ? (volatile uint32_t *)vkc_ptr(b) : NULL;
+    float *uh = u ? (float *)vkc_ptr(u) : NULL, *oh = o ? (float *)vkc_ptr(o) : NULL;
+    if (!v || !uh || !oh) { vkc_free(b); vkc_free(u); vkc_free(o); return 0; }
+    v[0] = 0;
+    for (int k = 0; k < 128; k++) uh[k] = 1.f;
+    for (int k = 0; k < 192; k++) oh[k] = 0.f;
+    if (!vkc_begin()) { vkc_free(b); vkc_free(u); vkc_free(o); return 0; }
+    VkcFrame *f = open_frame();
+    VkcEw rd0 = {VKC_EW_ADD, 64, 64, 1, 0, 0, 0, 0, 0, 0, 0, 1.f};          /* o[0..63] = 2 u[0..63], before the wait */
+    VkcEw rd1 = {VKC_EW_ADD, 64, 64, 1, 0, 0, 64, 0, 0, 0, 0, 1.f};         /* after it: the place read before */
+    VkcEw rd2 = {VKC_EW_ADD, 64, 64, 1, 0, 0, 128, 64, 64, 0, 0, 1.f};      /* and the one not read before */
+    if (!vkc_ew(o, u, u, NULL, NULL, &rd0)) { vkc_submit(1); vkc_free(b); vkc_free(u); vkc_free(o); return 0; }
+    barrier_now(f->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);   /* read before the host sees the 1 */
+    VkMemoryBarrier toh = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                           .dstAccessMask = VK_ACCESS_HOST_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT};
+    VkMemoryBarrier fromh = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT,
+                             .dstAccessMask = ALL_RW};   /* the steps' own wait (vkc_ev_wait), stages and all */
+    vkCmdFillBuffer(f->cmd, b->buf, b->r.off, 4, 1);
+    vkCmdPipelineBarrier(f->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &toh, 0, NULL, 0, NULL);
+    if (!ev_nowait()) vkCmdWaitEvents(f->cmd, 1, &g_ev.h[0], VK_PIPELINE_STAGE_HOST_BIT, ALL_STAGES, 1, &fromh, 0, NULL, 0, NULL);
+    const int rd_ok = vkc_ew(o, u, u, NULL, NULL, &rd1) && vkc_ew(o, u, u, NULL, NULL, &rd2);
+    barrier_now(f->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+    vkCmdFillBuffer(f->cmd, b->buf, b->r.off, 4, 2);
+    const unsigned long long serial = KC.serial;
+    if (!vkc_submit(0)) { vkSetEvent(KC.dev, g_ev.h[0]); vkc_free(b); vkc_free(u); vkc_free(o); return 0; }
+    double t0 = vkc_now_ms();   /* spun, once: no sleep that every platform has */
+    while (v[0] == 0 && vkc_now_ms() - t0 < 2000.0) {}
+    const uint32_t started = v[0];
+    for (t0 = vkc_now_ms(); started == 1 && vkc_now_ms() - t0 < 20.0; ) {}
+    const uint32_t held = v[0];
+    for (int k = 0; k < 128; k++) uh[k] = 3.f;   /* the host's data, before the event (the steps' order) */
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_sfence();
+#endif
+    vkSetEvent(KC.dev, g_ev.h[0]);
+    const int done = vkc_wait_serial(serial);
+    const uint32_t after = v[0];
+    vkResetEvent(KC.dev, g_ev.h[0]);
+    int fresh = rd_ok, kept = 0;   /* the place not read before as written; the one read before as it was */
+    for (int k = 0; k < 64; k++) { fresh &= oh[128 + k] == 6.f; kept |= oh[64 + k] != 6.f; }
+    vkc_free(b); vkc_free(u); vkc_free(o);
+    const int ok = done && started == 1 && held == 1 && after == 2 && fresh;
+    if (!last && done && started == 0 && after == 2) return -1;
+    if (done && started == 1 && held == 1 && after == 2 && !fresh)
+        fprintf(stderr, "[VK] chain: a frame waiting for an event the host sets read the host's data from before it (%s); "
+                "the hybrid steps run on the timelines\n", rd_ok ? "a place it had not read" : "the read not recorded");
+    else if (!ok)
+        fprintf(stderr, "[VK] chain: this driver does not hold a frame at an event the host sets while it runs "
+                "(the probe: started %u, after 20 ms %u, at the end %u); the hybrid steps run on the timelines\n",
+                started, held, after);
+    else if (kept && getenv("COLI_VK_HYB_CHECK"))
+        fprintf(stderr, "[VK] chain: a frame reads host memory it read before an event the host sets as it was (each hybrid "
+                "step's CPU sum takes a place its frame has not read)\n");
+    return ok;
+}
+/* AMD's own driver (COLI_VK_TEST_AMD_OWN=1 in tests: any driver) */
+static int ev_amd_own(VkPhysicalDeviceDriverProperties *dp) {
+    const char *t = getenv("COLI_VK_TEST_AMD_OWN");
+    VkPhysicalDeviceProperties pp;
+    vkGetPhysicalDeviceProperties((VkPhysicalDevice)KC.core.phys, &pp);
+    if (pp.apiVersion < VK_API_VERSION_1_2) return t && *t == '1';
+    VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = dp};
+    vkGetPhysicalDeviceProperties2((VkPhysicalDevice)KC.core.phys, &p2);
+    return dp->driverID == VK_DRIVER_ID_AMD_PROPRIETARY || (t && *t == '1');
+}
+/* the hybrid steps' events, made and probed at the primary device's vkc_init, where no frame
+ * is open: a probe that fails leaves them off for the run (COLI_VK_HYBRID_EVENTS=0 skips both).
+ * AMD's own driver leaves them off by default, unprobed. A Radeon RX 9060 XT on it (26.10.44,
+ * Windows, Qwen3.6 with every expert resident) answered in loops with them, and soundly with
+ * COLI_VK_HYBRID_EVENTS=0, where the gate measured the timelines' steps slower than the
+ * device's own reads of the host pool and kept those (#2583). The probe checks that a frame
+ * waits, and that it reads the host's data written before the event in a place it had not
+ * read; an RTX PRO 4000 read a place it had read already as it was, which vk_dmoe.h's places
+ * for the CPU's sums now avoid. Whether the Radeon's loops were that is not known.
+ * COLI_VK_HYBRID_EVENTS=1 tries the events there, the probe still deciding. */
+static void ev_setup(void) {
+    const char *e = getenv("COLI_VK_HYBRID_EVENTS");
+    if (g_kd || (e && *e == '0')) return;
+    VkPhysicalDeviceDriverProperties dp = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    if (!(e && *e == '1') && ev_amd_own(&dp)) {
+        g_ev.tried = 1;   /* ev_init: off for the run */
+        fprintf(stderr, "[VK] chain: the hybrid steps run on the timelines on AMD's own driver (%s %s: with the host's "
+                "events a Radeon answered in loops, #2583); COLI_VK_HYBRID_EVENTS=1 tries the events\n",
+                dp.driverName[0] ? dp.driverName : "this driver", dp.driverInfo);
+        return;
+    }
+    if (!ev_init()) return;
+    if (!ev_probe()) g_ev.on = 0;
+}
 /* step g's slot, its events reset once the frame that used them last is done */
 static int ev_slot(uint64_t g) {
     int k = (int)(g % VKC_EV_RING);
@@ -2026,11 +2731,15 @@ int vkc_ev_signal(uint64_t g) {
     if (!f || KC.lost || !ev_init()) return 0;
     int k = ev_slot(g);
     if (k < 0) return 0;
-    /* everything before it done and visible to the host, then the event */
+    /* everything before it done and visible to the host, then the event. The barrier's second
+     * scope holds the device's stages too: the event's first scope (its stages) chains onto it,
+     * so the event comes after the writes are made available, and the device's work after it
+     * comes after them as well, which track_reset counts on. The event's own stages may not
+     * hold HOST (VUID-vkCmdSetEvent-stageMask-01149). */
     VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-                          .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
-    vkCmdPipelineBarrier(f->cmd, ALL_STAGES, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
-    vkCmdSetEvent(f->cmd, g_ev.g[k], ALL_STAGES | VK_PIPELINE_STAGE_HOST_BIT);
+                          .dstAccessMask = VK_ACCESS_HOST_READ_BIT | ALL_RW};
+    vkCmdPipelineBarrier(f->cmd, ALL_STAGES, ALL_STAGES | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    vkCmdSetEvent(f->cmd, g_ev.g[k], ALL_STAGES);
     KC.st.barriers++;
     track_reset();
     g_ev.serial[k] = KC.serial;
@@ -2043,10 +2752,14 @@ int vkc_ev_wait(uint64_t g) {
     if (k < 0) return 0;
     if (KC.prof) prof_mark(f, PK_EW);   /* the gap to the next mark is the wait: PK_WAIT's */
     VkMemoryBarrier hb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT, .dstAccessMask = ALL_RW};
-    vkCmdWaitEvents(f->cmd, 1, &g_ev.h[k], VK_PIPELINE_STAGE_HOST_BIT, ALL_STAGES, 1, &hb, 0, NULL, 0, NULL);
+    if (!ev_nowait()) vkCmdWaitEvents(f->cmd, 1, &g_ev.h[k], VK_PIPELINE_STAGE_HOST_BIT, ALL_STAGES, 1, &hb, 0, NULL, 0, NULL);
     if (KC.prof) prof_mark(f, PK_WAIT);
     KC.st.barriers++;
-    track_reset();
+    /* The wait orders the host's writes before what follows, not the device's own work before
+     * it (a host-set event's first scope is the host's): the tracker keeps what that work
+     * wrote, and the next op that reads it gets its barrier. Reset here, the step's sum read
+     * the experts' rows with none (the validation layer's synchronization check: a
+     * read-after-write hazard every hybrid step; #2583). */
     g_ev.serial[k] = KC.serial;
     return 1;
 }
@@ -2070,15 +2783,32 @@ int vkc_qsa(VkcBuf *src, VkcBuf *w, VkcBuf *pk, VkcBuf *cs, VkcBuf *sc, VkcBuf *
         VkcBind bd[4] = {B(src, 0), B(w, 0), B(pk, 1), B(cs, 0)};
         return record(KC.pipe[P_QSA], bd, 4, p, sizeof *p, (uint32_t)p->nb, 1, 1);
     }
+    /* A long prompt chunk's QSA scores + radix select in slices of rows, a submission each
+     * (attn_slice_rows): 64-row alignment guarantees sel's byte offset (r0 * sel_row * 4)
+     * is a multiple of 256 (Vulkan's max minStorageBufferOffsetAlignment). */
+    int S = p->S, R = p->R > 0 ? p->R : 1;
+    int rr = attn_slice_rows(S, p->pos_base, (double)p->IQ * p->ID / (R * 4.0), 64, 1);
+    if (rr < S && open_frame() && open_frame()->nops > 0 && !attn_slice_next()) return 0;
     VkcBind none = {VK_NULL_HANDLE, 0, 0, 0};
-    VkcBind scores[6] = {B(src, 0), none, B(pk, 0), none, B(sc, 1), none};
-    VkcBind select[6] = {none, none, none, none, B(sc, 0), B(sel, 1)};
-    int blocks = (p->pos_base + p->S) / p->R;   /* complete blocks in the last row */
-    VkcQsa pass = *p;
-    pass.mode = QSA_SCORES;
-    if (!record(KC.pipe[P_QSA], scores, 6, &pass, sizeof pass, (uint32_t)p->S, (uint32_t)((blocks + QSA_WG - 1) / QSA_WG), 1)) return 0;
-    pass.mode = QSA_SELECT;
-    return record(KC.pipe[P_QSA], select, 6, &pass, sizeof pass, (uint32_t)p->S, 1, 1);
+    for (int r0 = 0; r0 < S; r0 += rr) {
+        int n = S - r0 < rr ? S - r0 : rr;
+        if (r0 && !attn_slice_next()) return 0;
+        KC.kind = PK_QSA;
+        VkcBind sel_b = B(sel, 1);
+        sel_b.off = (VkDeviceSize)r0 * (VkDeviceSize)p->sel_row * 4;
+        VkcBind scores[6] = {B(src, 0), none, B(pk, 0), none, B(sc, 1), none};
+        VkcBind select[6] = {none, none, none, none, B(sc, 0), sel_b};
+        int blocks = (p->pos_base + r0 + n) / R;   /* complete blocks in this slice's last row */
+        VkcQsa pass = *p;
+        pass.S = n;
+        pass.pos_base = p->pos_base + r0;
+        pass.q_off = p->q_off + r0 * p->q_row;
+        pass.mode = QSA_SCORES;
+        if (!record(KC.pipe[P_QSA], scores, 6, &pass, sizeof pass, (uint32_t)n, (uint32_t)((blocks + QSA_WG - 1) / QSA_WG), 1)) return 0;
+        pass.mode = QSA_SELECT;
+        if (!record(KC.pipe[P_QSA], select, 6, &pass, sizeof pass, (uint32_t)n, 1, 1)) return 0;
+    }
+    return 1;
 }
 int vkc_ple(VkcBuf *keys, VkcBuf *hyp, VkcBuf *val, VkcBuf *prm, VkcBuf *gated, VkcBuf *normv,
             VkcBuf *conv, VkcBuf *ring, const VkcPle *p) {
@@ -2112,10 +2842,29 @@ static VkPipeline mdec_pipe(void) {
     if ((KC.mod_mdec = load_module(KC.core.spv_path, "chain_mla_dec.spv"))) KC.mdec = make_pipe(KC.mod_mdec, NULL);
     return KC.mdec;
 }
-static int mla_dec(VkcBuf *qabs, VkcBuf *qr, VkcBuf *lat, VkcBuf *rope, VkcBuf *sel, VkcBuf *clat, const VkcMlaCore *b) {
+/* a pipeline of mod with its LAT16 constant on (the caches in float16) */
+static VkPipeline lat16_pipe(VkShaderModule mod) {
+    VkBool32 on = VK_TRUE;
+    VkSpecializationMapEntry me = {0, 0, sizeof on};
+    VkSpecializationInfo si = {1, &me, sizeof on, &on};
+    return mod ? make_pipe(mod, &si) : VK_NULL_HANDLE;
+}
+static VkPipeline mla_pipe(int h) {
+    if (!h) return KC.mpipe[PM_MLA];
+    if (!KC.mla16 && !KC.mla16_tried && KC.mpipe[PM_MLA]) { KC.mla16_tried = 1; KC.mla16 = lat16_pipe(KC.mmod[PM_MLA]); }
+    return KC.mla16;
+}
+static VkPipeline mdec_pipe_h(int h) {
+    if (!mdec_pipe() || !h) return KC.mdec;
+    if (!KC.mdec16 && !KC.mdec16_tried) { KC.mdec16_tried = 1; KC.mdec16 = lat16_pipe(KC.mod_mdec); }
+    return KC.mdec16;
+}
+int vkc_mla_lat16_ready(void) { return vkc_ready() && KC.mla_ok && mla_pipe(1) != VK_NULL_HANDLE && vkc_kvh_ready(); }
+static int mla_dec(VkcBuf *qabs, VkcBuf *qr, VkcBuf *lat, VkcBuf *rope, VkcBuf *sel, VkcBuf *clat, const VkcMlaCore *b, int h) {
     int S = b->S, n = b->pos_base + S - b->kv_start;
     if (b->sel_row > 0 && b->sel_row - 1 > n) n = b->sel_row - 1;   /* a list holds at most its row's room */
-    if (S > 4 || n < VKC_MLA_DEC_MIN || !mdec_pipe()) return 0;
+    VkPipeline dp = S > 4 || n < VKC_MLA_DEC_MIN ? VK_NULL_HANDLE : mdec_pipe_h(h);
+    if (!dp) return 0;
     int L = 64, nb = (n + L - 1) / L;
     while (L < 256 && (int64_t)b->H * nb > 4096) { L *= 2; nb = (n + L - 1) / L; }
     VkcBuf *xs = adec_scratch((size_t)S * b->H * nb * (b->K + 2) * 4);
@@ -2123,32 +2872,38 @@ static int mla_dec(VkcBuf *qabs, VkcBuf *qr, VkcBuf *lat, VkcBuf *rope, VkcBuf *
     struct { int mode; VkcMlaCore b; int dmode, L, nb; } pc = {0, *b, 0, L, nb};
     VkcBind bd[8] = {B(qabs, 0), B(qr, 0), B(lat, 0), B(b->R > 0 ? rope : NULL, 0), B(b->sel_row > 0 ? sel : NULL, 0),
                      B(clat, 1), B(NULL, 0), B(xs, 1)};
-    int ok = record(KC.mdec, bd, 8, &pc, sizeof pc, (uint32_t)b->H, (uint32_t)nb, (uint32_t)S);
+    int ok = record(dp, bd, 8, &pc, sizeof pc, (uint32_t)b->H, (uint32_t)nb, (uint32_t)S);
     pc.dmode = 1;
     bd[7].written = 0;
-    ok = ok && record(KC.mdec, bd, 8, &pc, sizeof pc, (uint32_t)b->H, (uint32_t)S, 1);
+    ok = ok && record(dp, bd, 8, &pc, sizeof pc, (uint32_t)b->H, (uint32_t)S, 1);
     KC.st.attn_dec += ok;
     return ok;
 }
 int vkc_mla_core(VkcBuf *qabs, VkcBuf *qr, VkcBuf *lat, VkcBuf *rope, VkcBuf *sel, VkcBuf *clat, const VkcMlaCore *p) {
+    return vkc_mla_core_h(qabs, qr, lat, rope, sel, clat, p, 0);
+}
+int vkc_mla_core_h(VkcBuf *qabs, VkcBuf *qr, VkcBuf *lat, VkcBuf *rope, VkcBuf *sel, VkcBuf *clat, const VkcMlaCore *p, int h) {
     KC.kind = PK_MLA;
     if (!KC.mla_ok || p->S < 1 || p->H < 1 || p->K < 1 || p->K > 1024 || p->R < 0 || p->R > 128 ||
         (p->R > 0 && !rope) || p->pos_base < 0 || p->kv_start < 0 || p->kv_start > p->pos_base) return 0;
+    if (h && ((p->K | p->R | p->lat_off | p->lat_row | p->rope_off | p->rope_row) & 1)) return 0;   /* halves two a word */
+    VkPipeline cp = mla_pipe(h);
+    if (!cp) return 0;
     typedef struct { int mode; VkcMlaCore b; } CorePC;
     CorePC pc = {0, *p};
     if (!sel) pc.b.sel_row = 0;
-    if (mla_dec(qabs, qr, lat, rope, sel, clat, &pc.b)) return 1;   /* a decode's rows: in blocks of positions */
+    if (mla_dec(qabs, qr, lat, rope, sel, clat, &pc.b, h)) return 1;   /* a decode's rows: in blocks of positions */
     VkcBind bd[6] = {B(qabs, 0), B(qr, 0), B(lat, 0), B(p->R > 0 ? rope : NULL, 0), B(pc.b.sel_row > 0 ? sel : NULL, 0),
                      B(clat, 1)};
     /* a long prompt chunk in slices of rows, a submission each (attn_slice_rows) */
-    int S = p->S, rr = attn_slice_rows(S, p->pos_base, (double)p->H * (p->K + p->R), 1), ok = 1;
+    int S = p->S, rr = attn_slice_rows(S, p->pos_base, (double)p->H * (p->K + p->R), 1, p->H), ok = 1;
     for (int r0 = 0; ok && r0 < S; r0 += rr) {
         CorePC x = pc;
         x.b.S = S - r0 < rr ? S - r0 : rr; x.b.pos_base = p->pos_base + r0;
         x.b.qa_off += r0 * p->qa_row; x.b.qr_off += r0 * p->qr_row; x.b.o_off += r0 * p->o_row;
         if (pc.b.sel_row > 0) x.b.sel_off += r0 * pc.b.sel_row;
         if (r0 && !attn_slice_next()) return 0;
-        ok = record(KC.mpipe[PM_MLA], bd, 6, &x, sizeof x, (uint32_t)p->H, (uint32_t)x.b.S, 1);
+        ok = record(cp, bd, 6, &x, sizeof x, (uint32_t)p->H, (uint32_t)x.b.S, 1);
     }
     return ok;
 }
@@ -2190,6 +2945,13 @@ static int dsa_grid_on(void) {   /* COLI_VK_DSA_GRID=0: every row's scores in it
     static int on = -1;
     if (on < 0) { const char *e = getenv("COLI_VK_DSA_GRID"); on = !(e && *e == '0'); }
     return on;
+}
+/* COLI_VK_DSA_TILED=0: DeepSeek V4.1 Flash's and DeepSeek V4's indexer scores on mode
+ * 10's column grid instead of chain_dsv4_idx.comp's tiles. Read a call so a test can take
+ * both paths in one process. */
+static int dsa_tiled_on(void) {
+    const char *e = getenv("COLI_VK_DSA_TILED");
+    return !(e && *e == '0');
 }
 int vkc_dsa_select(VkcBuf *iq, VkcBuf *hw, VkcBuf *keys, VkcBuf *sc, VkcBuf *sel, const VkcDsa *p) {
     KC.kind = PK_DSA;
@@ -2377,6 +3139,7 @@ static VkPipeline moe_pipe_f(int bd, int n, int fmt, int tg, int td) {
     VkSpecializationInfo si = {5, me, sizeof v, v};
     double t0 = vkc_now_ms();
     *pp = make_pipe(KC.mod_moe, &si);
+    KC.st.moe_pipes++;
     double dt = vkc_now_ms() - t0;
     if (dt > 5000.0) fprintf(stderr, "[VK] chain: chain_moe.spv%s took %.1f s to build\n", bd ? " (block formats)" : "", dt / 1e3);
     return *pp;
@@ -2513,7 +3276,13 @@ int vkc_prewarm(const VkcPrewarm *pw) {
     int npr = 0;
     for (int g = 0; g < 64 && pw->moe == 2; g++) for (int d = 0; d < 64; d++) npr += (pw->ex_gu >> g & 1) && (pw->ex_dn >> d & 1);
     if (npr > 16) npr = 0;
-    if (ok && (pw->moe == 1 || pw->moe == 2) && (npr || moe_pipe(pw->moe == 2, mn))) {
+    /* our formats': the pipeline of each format the experts take, that of every format only
+     * for another one or when they are not known (a compile each: on a Radeon RX 580, AMD's
+     * driver took 20 minutes a pipeline, and the four held a qwen36 start for 80 minutes;
+     * an RTX 5090's took 73 s for the one of every format at a staging of 256 floats) */
+    unsigned fm = pw->moe == 1 && pw->moe_fmts ? pw->moe_fmts : ~0u;
+    int every = (fm & ~(1u << 1 | 1u << 2 | 1u << 4)) != 0;
+    if (ok && (pw->moe == 1 || pw->moe == 2) && (npr || (every ? moe_pipe(pw->moe == 2, mn) != VK_NULL_HANDLE : moe_build()))) {
         VkcMoe p = {.S = 1, .K = 1, .D = 64, .I = 64, .x_row = 64, .i_row = 1, .w_row = 1, .y_row = 64, .blocks = pw->moe == 2,
                     .stage_n = mn};
         for (int g = 0; g < 64 && npr && ok; g++) for (int d = 0; d < 64 && ok; d++) {
@@ -2522,10 +3291,12 @@ int vkc_prewarm(const VkcPrewarm *pw) {
             ok = vkc_moe(x, ids, rw, tab, hid, y, &p); n += ok;
         }
         p.gfmt = p.dfmt = 0;
-        if (!npr) { ok = ok && vkc_moe(x, ids, rw, tab, hid, y, &p); n += ok; }
+        if (!npr && every) { ok = ok && vkc_moe(x, ids, rw, tab, hid, y, &p); n += ok; }
         /* our formats' pipelines of one format each (1, 2 and 4: what a container's experts are) */
         for (int f = 1; f <= 4 && ok && pw->moe == 1; f++) {
-            if (!moe_fi(f)) continue;
+            /* without the pipeline of every format, one the device refuses is skipped: the
+             * prewarms after this one still run */
+            if (!moe_fi(f) || !(fm >> f & 1) || (!every && !moe_pipe_f(0, mn, f, 0, 0))) continue;
             p.gfmt = p.dfmt = f;
             ok = vkc_moe(x, ids, rw, tab, hid, y, &p); n += ok;
             /* and chain_moe_gv.comp's at the layer's widths (its staging sized by them) */
@@ -2552,7 +3323,7 @@ int vkc_prewarm(const VkcPrewarm *pw) {
         uint32_t et[16] = {0};
         et[14] = (uint32_t)ta; et[15] = (uint32_t)(ta >> 32);
         ok = ok && vkc_zero(w, 0, 4) && vkc_write(tab, 0, et, sizeof et);
-        struct { int I, O; float limit; int ibase, kgat, rpw; } gp = {0, 1, 0.f, 0, 0, 0};
+        struct { int I, O; float limit; int ibase, kgat, rpw; int act; float a, b; } gp = {0, 1, 0.f, 0, 0, 0, 0, 1.f, 1.f};   /* a prewarm: no rows, any activation */
         VkcBind gb[5] = {B(x, 0), B(w, 0), B(tab, 0), B(hid, 1), B(ids, 0)};
         for (int t = 0; t < 64 && ok; t++)
             for (int v = 0; v < 2 && ok; v++) {
@@ -2571,8 +3342,9 @@ int vkc_prewarm(const VkcPrewarm *pw) {
         }
     }
     /* a prompt chunk's attention on the matrix units (chain_attn_flash), launched on one row */
-    if (ok && KC.mod_fa && pw->attn_hd > 0 && pw->attn_hd <= 256 && pw->attn_hd % 64 == 0 && pw->attn_gq > 0 && 16 % pw->attn_gq == 0) {
-        VkPipeline fp = fa_pipe(pw->attn_hd, pw->attn_gq);
+    int wsub = 1, wgq = pw->attn_gq > 0 ? fa_group(pw->attn_gq, &wsub) : 0;
+    if (ok && KC.mod_fa && pw->attn_hd > 0 && pw->attn_hd <= 256 && pw->attn_hd % 64 == 0 && pw->attn_gq > 0 && pw->attn_gq <= 16) {
+        VkPipeline fp = fa_pipe(pw->attn_hd, wgq, wsub);
         if (fp) fo = vkc_buf((size_t)16 * 256 * 4, VKC_DEV);
         if (fo) {
             int hd = pw->attn_hd, G = pw->attn_gq;
@@ -2581,7 +3353,7 @@ int vkc_prewarm(const VkcPrewarm *pw) {
             a.vd = hd;
             VkcBind ab[7] = {B(x, 0), B(x, 0), B(x, 0), B(fo, 1), B(NULL, 0), B(NULL, 0), B(NULL, 0)};
             KC.kind = PK_ATTN;
-            ok = record(fp, ab, 7, &a, sizeof a, 1, 1, 1); n += ok;
+            ok = record(fp, ab, 7, &a, sizeof a, 1, (uint32_t)wsub, 1); n += ok;
         }
     }
     /* a decode's attention over its positions' blocks (chain_attn_dec), its join launched on
@@ -2622,17 +3394,19 @@ int vkc_moe(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcBuf *hid, VkcBu
     VkPipeline mp = p->blocks && moe_i8_type(p->gfmt) && moe_i8_type(p->dfmt) && p->D % 32 == 0 && p->I % 32 == 0
                     ? moe_i8_pipe(sn, tg, td) : VK_NULL_HANDLE;
     if (mp) KC.st.moe_i8++;
-    else mp = moe_pipe_f(p->blocks != 0, sn, 0, tg, td);
+    else if (p->blocks) mp = moe_pipe_f(1, sn, 0, tg, td);
     /* our formats: each pass on the pipeline of its matrices' format (chain_moe.comp's FMTC),
-     * where the layer's is known and one of 1, 2, 4 */
+     * where the layer's is known and one of 1, 2, 4; the pipeline of every format made only
+     * for a pass without one (each is a compile of its own: vkc_prewarm) */
     VkPipeline mg = mp, md = mp;
     if (!p->blocks) {
-        VkPipeline g = moe_fi(p->gfmt) ? moe_pipe_f(0, sn, p->gfmt, 0, 0) : VK_NULL_HANDLE;
-        VkPipeline d = moe_fi(p->dfmt) ? moe_pipe_f(0, sn, p->dfmt, 0, 0) : VK_NULL_HANDLE;
-        if (g) mg = g;
-        if (d) md = d;
+        mg = moe_fi(p->gfmt) ? moe_pipe_f(0, sn, p->gfmt, 0, 0) : VK_NULL_HANDLE;
+        md = moe_fi(p->dfmt) ? moe_pipe_f(0, sn, p->dfmt, 0, 0) : VK_NULL_HANDLE;
+        if (!mg || !md) mp = moe_pipe_f(0, sn, 0, 0, 0);
+        if (!mg) mg = mp;
+        if (!md) md = mp;
     }
-    if (!mp || p->S < 1 || p->K < 1 || p->K > VKC_ROUTE_KMAX || p->D < 1 || p->I < 1 || p->act < 0 || p->act > 1 ||
+    if (!mg || !md || p->S < 1 || p->K < 1 || p->K > VKC_ROUTE_KMAX || p->D < 1 || p->I < 1 || p->act < 0 || p->act > 1 ||
         (p->act == 1 && !(p->a > 0.0f && p->b > 0.0f)) || p->t_off < 0 || !x || !ids || !w || !table || !hid || !y ||
         hid == x || hid == y || y == x) return 0;
     if ((size_t)p->S * p->K * ((size_t)p->I + p->D) * sizeof(float) > hid->bytes) return 0;
@@ -2708,7 +3482,7 @@ int vkc_moe(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcBuf *hid, VkcBu
 /* ---- a prompt chunk's routed experts (chain_moe_rows.comp, qmatmul_grp*_bd.comp) ------ */
 /* the ggml types bdstep.glsl decodes */
 static int bd_type(int t) { return t == 8 || t == 10 || t == 11 || t == 12 || t == 13 || t == 14 || t == 16 || t == 17 || t == 18 ||
-                                                    t == 19 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42; }
+                                                    t == 19 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 40 || t == 42; }
 /* the grouped GEMM's pipeline for pass v (1 gate+up, 0 down) and ggml type t: on the matrix
  * units (coop, qmatmul_grp*_bdc.comp, where the device has cooperative matrices at subgroups
  * of 64 or 32, unless COLI_VK_GRP_COOP=0) or in floats (qmatmul_grp*_bd.comp) */
@@ -2807,7 +3581,7 @@ static int record_indirect(VkPipeline pipe, const VkcBind *bd, int n, const void
     KC.st.barriers++;
     /* record's own work with an empty grid, then the indirect dispatch in its place */
     VkDescriptorSet set = alloc_set(f);
-    if (!set) { fprintf(stderr, "[VK] chain: out of descriptor sets\n"); return 0; }
+    if (!set) { fprintf(stderr, "[VK] chain: out of descriptor sets\n"); kc_refused("a descriptor set (the frame's pools are full)", 0); return 0; }
     VkBuffer rd[VKC_BIND], wr[VKC_BIND]; int nr = 0, nw = 0;
     VkDescriptorBufferInfo bi[VKC_BIND];
     VkWriteDescriptorSet w[VKC_BIND];
@@ -2859,7 +3633,8 @@ void vkc_moe_rows_free(VkcMoeRows *r) {
 int vkc_moe_rows(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcMoeRows *r, VkcBuf *y, const VkcMoe *p) {
     KC.kind = PK_MOE;
     int E = p->E;
-    if (p->S < 1 || p->K < 1 || p->K > VKC_ROUTE_KMAX || E < 1 || E > VKC_ROUTE_EMAX || p->act != 0 || p->D % 64 ||
+    /* act 0 SwiGLU, 1 SiTU-GLU (Inkling-2's; the experts' scales outside their blocks from the table's words 19, 20) */
+    if (p->S < 1 || p->K < 1 || p->K > VKC_ROUTE_KMAX || E < 1 || E > VKC_ROUTE_EMAX || p->act < 0 || p->act > 1 || p->D % 64 ||
         p->I % 64 || p->t_off < 0 || p->x_off || !x || !ids || !w || !table || !y || !r || !vkc_moe_rows_ready(p->gfmt, p->dfmt)) return 0;
     size_t pairs = (size_t)p->S * p->K;
     /* the wider item when the experts' rows fill it, both passes on the matrix units */
@@ -2871,9 +3646,16 @@ int vkc_moe_rows(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcMoeRows *r
     /* a pass's items at most: every expert's partial tile and the pairs' whole ones */
     size_t imax = ((pairs + tm - 1) / tm + (size_t)E) * (size_t)(nob1 > nob0 ? nob1 : nob0);
     if (imax > 65535 * 16) return 0;
+    /* the items' buffer for the narrower item's count, the most either makes: grown in a frame, the one the frame had
+     * read was freed and that submitted the frame (vkc_free), so the chunk's next ops found none. Flint UD-Q4_K_XL's
+     * 2525-row chunk on an RTX PRO 4000: its first seven layers staged whole took the wider item, the eighth (its host
+     * pool's experts past the staging) the narrower, and the frame failed there (a 2525-token prompt at 66 tok/s) */
+    const size_t nn1 = (size_t)(p->I + 31) / 32, nn0 = (size_t)(p->D + 63) / 64;
+    size_t imx = ((pairs + 31) / 32 + (size_t)E) * (nn1 > nn0 ? nn1 : nn0);
+    if (imx < imax) imx = imax;
     uint64_t ta = coli_vk_block_table_addr(g_kd);
     if (!vkc_reserve(&r->cnt, (size_t)3 * E * 4, VKC_DEV) || !vkc_reserve(&r->amap, pairs * 4, VKC_DEV) ||
-        !vkc_reserve(&r->items, 2 * imax * 16, VKC_DEV) || !vkc_reserve(&r->etab, (size_t)32 * E * 4, VKC_DEV) ||
+        !vkc_reserve(&r->items, 2 * imx * 16, VKC_DEV) || !vkc_reserve(&r->etab, (size_t)32 * E * 4, VKC_DEV) ||
         !vkc_reserve(&r->aux, 32, VKC_DEV) || !vkc_reserve(&r->hid, pairs * p->I * 4, VKC_DEV) ||
         !vkc_reserve(&r->yk, pairs * p->D * 4, VKC_DEV)) return 0;
     struct { int mode, S, K, E, D, I, t_off, imax, i_off, i_row, w_off, w_row, y_off, y_row; uint32_t tab_lo, tab_hi; int tm, bo1, bo0; } pc =
@@ -2886,7 +3668,7 @@ int vkc_moe_rows(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcMoeRows *r
     pc.mode = 1; ok = ok && record(KC.rows, sb, 7, &pc, sizeof pc, 1, 1, 1);
     pc.mode = 2; ok = ok && record(KC.rows, sb, 7, &pc, sizeof pc, gp, 1, 1);
     /* gate+up: the tokens' rows gathered by amap into the packed hidden rows */
-    struct { int I, O; float limit; int ibase, kgat, rpw; } pg = {p->D, p->I, p->limit, 0, p->K, 0};
+    struct { int I, O; float limit; int ibase, kgat, rpw; int act; float a, b; } pg = {p->D, p->I, p->limit, 0, p->K, 0, p->act, p->a, p->b};
     size_t eb0 = (size_t)16 * E * 4;   /* the down pass's table */
     VkcBind gb[5] = {B(x, 0), B(r->items, 0), {r->etab->buf, 0, eb0, 0}, B(r->hid, 1), B(r->amap, 0)};
     r->etab->last_frame = KC.serial;
@@ -2896,7 +3678,7 @@ int vkc_moe_rows(VkcBuf *x, VkcBuf *ids, VkcBuf *w, VkcBuf *table, VkcMoeRows *r
                pdn = wide ? grpw_pipe(0, p->dfmt - 100) : rows_pipe(0, p->dfmt, !p->floats);
     ok = ok && record_indirect(pgu, gb, 5, &pg, sizeof pg, r->aux, 0);
     /* down: the packed hidden rows into the pairs' rows (amap) */
-    struct { int I, O; float limit; int ibase, kgat, rpw; } pd = {p->I, p->D, 0.f, (int)imax, p->K, 0};
+    struct { int I, O; float limit; int ibase, kgat, rpw; int act; float a, b; } pd = {p->I, p->D, 0.f, (int)imax, p->K, 0, p->act, p->a, p->b};
     VkcBind db[5] = {B(r->hid, 0), B(r->items, 0), {r->etab->buf, eb0, eb0, 0}, B(r->yk, 1), B(r->amap, 0)};
     ok = ok && record_indirect(pdn, db, 5, &pd, sizeof pd, r->aux, 16);
     if (ok) KC.st.grp_coop += wide ? 2 : rows_coop(1, p->gfmt, pgu) + rows_coop(0, p->dfmt, pdn);
@@ -2928,135 +3710,115 @@ int vkc_situ(VkcBuf *g, VkcBuf *u, VkcBuf *y, const VkcSitu *p) {
     return record(KC.mpipe[PM_ARES], bd, 4, pc, sizeof pc, gx, gy, 1);
 }
 
-int vkc_mla_scratch(VkcMlaScratch *s, const VkcMla *m, int rows) {
-    if (s->rows >= rows && s->q) return 1;
-    size_t r = (size_t)rows, H = (size_t)m->H;
-    int ok = vkc_reserve(&s->qa, (m->q_lora > 0 ? r * m->q_lora : 1) * 4, VKC_DEV) &&
-             vkc_reserve(&s->q, r * H * (m->Q + m->R) * 4, VKC_DEV) &&
-             vkc_reserve(&s->kv, r * (m->K + m->R) * 4, VKC_DEV) &&
-             vkc_reserve(&s->qabs, r * H * m->K * 4, VKC_DEV) &&
-             vkc_reserve(&s->clat, r * H * m->K * 4, VKC_DEV) &&
-             vkc_reserve(&s->ctx, r * H * m->V * 4, VKC_DEV);
-    s->rows = ok ? rows : 0;
-    return ok;
-}
-void vkc_mla_scratch_free(VkcMlaScratch *s) {
-    vkc_free(s->qa); vkc_free(s->q); vkc_free(s->kv); vkc_free(s->qabs); vkc_free(s->clat); vkc_free(s->ctx);
-    memset(s, 0, sizeof *s);
-}
-/* the tensor is there and has the shape [O x I] */
-static int mla_shape(ColiVkTensor *t, int O, int I) {
-    ColiVkTensorInfo ti;
-    return t && vkc_tensor_info(t, &ti) && ti.I == I && ti.O == O;
-}
-int vkc_mla_qkv(const VkcMla *m, VkcMlaScratch *s, VkcBuf *x, size_t x_off, int S, int pos_base,
-                VkcBuf *cs, VkcMlaCache *c, VkcBuf *down, size_t down_off) {
-    int H = m->H, QR = m->Q + m->R, KR = m->K + m->R;
-    if (!KC.mla_ok || S < 1 || S > s->rows || pos_base < 0 || (int64_t)pos_base + S > c->cap || m->R < 0 ||
-        (m->R & 1) || m->R > 128 || m->K < 1 || m->K > 1024 || (m->R > 0 && (!cs || !c->rope)) ||
-        !mla_shape(m->q_b, H * QR, m->q_lora > 0 ? m->q_lora : m->D) || !mla_shape(m->kv_a, KR, m->D) ||
-        (m->q_lora > 0 && !mla_shape(m->q_a, m->q_lora, m->D))) return 0;
-    int ok;
-    if (m->q_lora > 0) {
-        VkcNorm qn = {S, m->q_lora, 1, 0, m->q_lora, m->q_lora, 0, m->q_lora, m->q_lora, (int)m->q_norm, 0, 0, m->eps, 1.f};
-        ok = vkc_matmul(m->q_a, x, x_off, s->qa, 0, S) && vkc_norm(s->qa, m->prm, s->qa, &qn) &&
-             vkc_matmul(m->q_b, s->qa, 0, s->q, 0, S);
-    } else ok = vkc_matmul(m->q_b, x, x_off, s->q, 0, S);
-    ok = ok && vkc_matmul(m->kv_a, x, x_off, s->kv, 0, S);
-    VkcNorm ln = {S, m->K, 1, 0, KR, KR, pos_base * m->K, m->K, m->K, (int)m->kv_norm, 0, 0, m->eps, 1.f};
-    ok = ok && vkc_norm(s->kv, m->prm, c->lat, &ln);
-    if (ok && m->R > 0) {
-        VkcMlaRow rq = {S * H, H, m->R, m->R, m->rope_style, m->Q, H * QR, QR, m->Q, H * QR, QR, 0, m->R, 0, 0, 0, 0.f};
-        VkcMlaRow rk = {S, 1, m->R, m->R, m->rope_style, m->K, KR, 0, pos_base * m->R, m->R, 0, 0, m->R, 0, 0, 0, 0.f};
-        ok = vkc_mla_rope(s->q, cs, s->q, &rq) && vkc_mla_rope(s->kv, cs, c->rope, &rk);
-    }
-    if (ok && m->kv16) {   /* the rows as the host's float16 cache holds them, before anything reads them */
-        VkcEw rl = {VKC_EW_F16, S * m->K, m->K, 0, 0, 0, pos_base * m->K, pos_base * m->K, 0, 0, 0, 1.f};
-        VkcEw rr = {VKC_EW_F16, S * m->R, m->R, 0, 0, 0, pos_base * m->R, pos_base * m->R, 0, 0, 0, 1.f};
-        ok = vkc_ew(c->lat, c->lat, NULL, NULL, NULL, &rl) && (m->R == 0 || vkc_ew(c->rope, c->rope, NULL, NULL, NULL, &rr));
-    }
-    if (ok && down)
-        ok = vkc_copy(down, down_off, c->lat, (size_t)pos_base * m->K, (size_t)S * m->K) &&
-             (m->R == 0 || vkc_copy(down, down_off + (size_t)S * m->K, c->rope, (size_t)pos_base * m->R, (size_t)S * m->R));
-    return ok;
-}
-int vkc_mla_attn(const VkcMla *m, VkcMlaScratch *s, int S, int pos_base, int kv_start, VkcMlaCache *c,
-                 VkcBuf *sel, size_t sel_off, int sel_row, VkcBuf *gate, size_t gate_off, VkcBuf *out, size_t out_off) {
-    int H = m->H, QR = m->Q + m->R, HK = H * m->K, HV = H * m->V;
-    if (!KC.mla_ok || S < 1 || S > s->rows || (int64_t)pos_base + S > c->cap) return 0;
-    if (m->kv_b ? !mla_shape(m->kv_b, H * (m->Q + m->V), m->K)
-                : !(mla_shape(m->k_abs, HK, m->Q) && mla_shape(m->v_abs, HV, m->K))) return 0;
-    if (m->o && out && !mla_shape(m->o, m->D, HV)) return 0;
-    int ok;
-    if (m->kv_b) {   /* qa[s][h][i] = sum_d kv_b[h*(Q+V) + d][i] q[s][h][d], d < Q */
-        VkcHgemv a = {1, S, H, m->Q, m->Q + m->V, 0, 0, H * QR, QR, 0, HK, m->K, 0, 0, 0};
-        ok = vkc_mla_hgemv(m->kv_b, s->q, s->qabs, NULL, &a);
-    } else {         /* qa[s][h][i] = k_abs[h*K + i] . q[s][h][0..Q) */
-        VkcHgemv a = {0, S, H, m->K, m->K, 0, 0, H * QR, QR, 0, HK, m->K, 0, 0, 0};
-        ok = vkc_mla_hgemv(m->k_abs, s->q, s->qabs, NULL, &a);
-    }
-    VkcMlaCore cp = {S, H, m->K, m->R, pos_base, kv_start, 0, HK, m->K, m->Q, H * QR, QR, 0, m->K, 0, m->R,
-                     (int)sel_off, sel ? sel_row : 0, 0, HK, m->K, m->scale};
-    ok = ok && vkc_mla_core(s->qabs, s->q, c->lat, c->rope, sel, s->clat, &cp);
-    VkcHgemv v = {0, S, H, m->V, m->kv_b ? m->Q + m->V : m->V, m->kv_b ? m->Q : 0, 0, HK, m->K, 0, HV, m->V,
-                  (int)gate_off, HV, gate != NULL};
-    ok = ok && vkc_mla_hgemv(m->kv_b ? m->kv_b : m->v_abs, s->clat, s->ctx, gate, &v);
-    if (ok && m->o && out) ok = vkc_matmul(m->o, s->ctx, 0, out, out_off, S);
-    return ok;
-}
-/* vkc_mla_attn for rows of different sequences: row s attends its own cache c[s] over
- * positions 0..pos[s] (or sel's list at sel_off + s*sel_row); the absorption, the values
- * and o_proj take every row at once, the core one row at a time. */
-int vkc_mla_attn_rows(const VkcMla *m, VkcMlaScratch *s, int S, const int *pos, VkcMlaCache *const *c,
-                      VkcBuf *sel, size_t sel_off, int sel_row, VkcBuf *out, size_t out_off) {
-    int H = m->H, QR = m->Q + m->R, HK = H * m->K, HV = H * m->V;
-    if (!KC.mla_ok || S < 1 || S > s->rows) return 0;
-    for (int r = 0; r < S; r++) if (!c[r] || pos[r] < 0 || (int64_t)pos[r] + 1 > c[r]->cap) return 0;
-    if (m->kv_b ? !mla_shape(m->kv_b, H * (m->Q + m->V), m->K)
-                : !(mla_shape(m->k_abs, HK, m->Q) && mla_shape(m->v_abs, HV, m->K))) return 0;
-    if (m->o && out && !mla_shape(m->o, m->D, HV)) return 0;
-    int ok;
-    if (m->kv_b) {
-        VkcHgemv a = {1, S, H, m->Q, m->Q + m->V, 0, 0, H * QR, QR, 0, HK, m->K, 0, 0, 0};
-        ok = vkc_mla_hgemv(m->kv_b, s->q, s->qabs, NULL, &a);
-    } else {
-        VkcHgemv a = {0, S, H, m->K, m->K, 0, 0, H * QR, QR, 0, HK, m->K, 0, 0, 0};
-        ok = vkc_mla_hgemv(m->k_abs, s->q, s->qabs, NULL, &a);
-    }
-    for (int r = 0; ok && r < S; r++) {
-        VkcMlaCore cp = {1, H, m->K, m->R, pos[r], 0, r * HK, HK, m->K, m->Q + r * H * QR, H * QR, QR, 0, m->K, 0, m->R,
-                         (int)sel_off + (sel ? r * sel_row : 0), sel ? sel_row : 0, r * HK, HK, m->K, m->scale};
-        ok = vkc_mla_core(s->qabs, s->q, c[r]->lat, c[r]->rope, sel, s->clat, &cp);
-    }
-    VkcHgemv v = {0, S, H, m->V, m->kv_b ? m->Q + m->V : m->V, m->kv_b ? m->Q : 0, 0, HK, m->K, 0, HV, m->V, 0, HV, 0};
-    ok = ok && vkc_mla_hgemv(m->kv_b ? m->kv_b : m->v_abs, s->clat, s->ctx, NULL, &v);
-    if (ok && m->o && out) ok = vkc_matmul(m->o, s->ctx, 0, out, out_off, S);
-    return ok;
-}
-int vkc_mla(const VkcMla *m, VkcMlaScratch *s, VkcBuf *x, size_t x_off, int S, int pos_base, int kv_start,
-            VkcBuf *cs, VkcMlaCache *c, VkcBuf *out, size_t out_off) {
-    return vkc_mla_qkv(m, s, x, x_off, S, pos_base, cs, c, NULL, 0) &&
-           vkc_mla_attn(m, s, S, pos_base, kv_start, c, NULL, 0, 0, NULL, 0, out, out_off);
-}
-/* ---- inkling's ops: chain_sconv.comp and chain_relattn.comp, made on first use ---- */
-static struct { VkShaderModule mod[2]; VkPipeline pipe[2]; int tried[2]; } g_kx[2];
+#define VKC_MLA_OK() (KC.mla_ok)
+#define VKC_MLA_TENSOR_INFO(t, ti) vkc_tensor_info((t), (ti))   /* the current device's: the second device's chain too */
+#include "vk_mla_layer.h"
+/* ---- inkling's ops: chain_sconv.comp, chain_relattn.comp and Inkling-2's chain_ink2.comp,
+ * made on first use ---- */
+static struct { VkShaderModule mod[3]; VkPipeline pipe[3]; int tried[3]; } g_kx[2];
 #define KX (g_kx[g_kd])
 static VkPipeline kx_pipe(int k) {
-    static const char *const file[2] = {"chain_sconv.spv", "chain_relattn.spv"};
+    static const char *const file[3] = {"chain_sconv.spv", "chain_relattn.spv", "chain_ink2.spv"};
     if (KX.pipe[k] || KX.tried[k] || !vkc_ready()) return KX.pipe[k];
     KX.tried[k] = 1;
     if ((KX.mod[k] = load_module(KC.core.spv_path, file[k]))) KX.pipe[k] = make_pipe(KX.mod[k], NULL);
     return KX.pipe[k];
 }
+/* chain_relattn_tile.comp (a prompt chunk's rows, vkc_relattn below): a pipeline per (G, ND), its
+ * specialization constants, G = H / KVH from 1 to 4, ND 1 for hd <= 128 and 2 for hd <= 256 */
+static struct { VkShaderModule mod; VkPipeline pipe[4][2][2][2]; int tried, ptried[4][2][2][2]; VkPipeline rel16; int rel16_tried; } g_kt[2];
+static int g_relattn_kv16;   /* vkc_relattn_kv16: the rings' K and V float16 */
+#define KRT (g_kt[g_kd])
+#define RELATTN_TILE_SHARED ((4096 + 24 * 16 + 24 * 128 + 4 * 24) * 4)   /* the shader's shared arrays */
+static VkPipeline kt_pipe(int G, int nd, int split) {
+    const int h = g_relattn_kv16 ? 1 : 0;
+    if (G < 1 || G > 4 || nd < 1 || nd > 2 || split < 0 || split > 1 || !vkc_ready()) return VK_NULL_HANDLE;
+    if (KRT.pipe[G - 1][nd - 1][split][h] || KRT.ptried[G - 1][nd - 1][split][h]) return KRT.pipe[G - 1][nd - 1][split][h];
+    KRT.ptried[G - 1][nd - 1][split][h] = 1;
+    if (!KRT.tried) { KRT.tried = 1; KRT.mod = load_module(KC.core.spv_path, "chain_relattn_tile.spv"); }
+    if (!KRT.mod || kc_shared_limit() < RELATTN_TILE_SHARED) return VK_NULL_HANDLE;
+    int32_t v[4] = {G, nd, split, h};
+    VkSpecializationMapEntry me[4] = {{0, 0, 4}, {1, 4, 4}, {2, 8, 4}, {3, 12, 4}};
+    VkSpecializationInfo si = {4, me, sizeof v, v};
+    return KRT.pipe[G - 1][nd - 1][split][h] = make_pipe(KRT.mod, &si);
+}
+/* chain_relattn.comp itself: its float32 pipeline (kx_pipe), or KV16's */
+static VkPipeline rel_pipe(void) {
+    if (!g_relattn_kv16) return kx_pipe(1);
+    if (KRT.rel16 || KRT.rel16_tried || !kx_pipe(1)) return KRT.rel16;
+    KRT.rel16_tried = 1;
+    VkBool32 on = VK_TRUE;
+    VkSpecializationMapEntry me = {0, 0, sizeof on};
+    VkSpecializationInfo si = {1, &me, sizeof on, &on};
+    return KRT.rel16 = make_pipe(KX.mod[1], &si);
+}
+int vkc_relattn_kv16(int on) {
+    int was = g_relattn_kv16;
+    if (on >= 0) g_relattn_kv16 = on != 0;
+    return was;
+}
+int vkc_relattn_kv16_ready(void) {
+    int was = vkc_relattn_kv16(1);
+    VkPipeline p = rel_pipe();
+    vkc_relattn_kv16(was);
+    return p != VK_NULL_HANDLE && vkc_kvh_ready();
+}
+/* rb and jc for chain_relattn_tile.comp: rb rows a block (24 / G at most), jc V rows a pass, (jc + rb - 1) * hd
+ * within its 4096 floats */
+static void kt_block(int G, int hd, int *rb, int *jc) {
+    int b = 24 / G;
+    while (b > 1 && 4096 / hd - b + 1 < 4) b--;
+    int j = 4096 / hd - b + 1;
+    *rb = b; *jc = j > 32 ? 32 : j;
+}
 static void kx_shutdown(void) {
-    for (int k = 0; k < 2; k++) {
+    for (int k = 0; k < 3; k++) {
         if (KX.pipe[k]) vkDestroyPipeline(KC.dev, KX.pipe[k], NULL);
         if (KX.mod[k]) vkDestroyShaderModule(KC.dev, KX.mod[k], NULL);
     }
     memset(&KX, 0, sizeof KX);
+    for (int g = 0; g < 4; g++) for (int n = 0; n < 2; n++) for (int t = 0; t < 2; t++) for (int h = 0; h < 2; h++)
+        if (KRT.pipe[g][n][t][h]) vkDestroyPipeline(KC.dev, KRT.pipe[g][n][t][h], NULL);
+    if (KRT.rel16) vkDestroyPipeline(KC.dev, KRT.rel16, NULL);
+    if (KRT.mod) vkDestroyShaderModule(KC.dev, KRT.mod, NULL);
+    memset(&KRT, 0, sizeof KRT);
 }
 int vkc_sconv_ready(void) { return kx_pipe(0) != VK_NULL_HANDLE; }
 int vkc_relattn_ready(void) { return kx_pipe(1) != VK_NULL_HANDLE; }
+int vkc_ink2_ready(void) { return kx_pipe(2) != VK_NULL_HANDLE; }
+int vkc_ink2_mix(VkcBuf *x, VkcBuf *blk, VkcBuf *prm, VkcBuf *y, const VkcInk2Mix *p) {
+    VkPipeline pipe = kx_pipe(2);
+    KC.kind = PK_ARES;
+    if (!pipe || p->S < 0 || p->D < 1 || p->nb < 0 || p->nb > 15 || (p->nb > 0 && !blk) || y == x || y == blk) return 0;
+    if (p->S == 0) return open_frame() && !KC.lost;
+    int32_t pc[13] = {0, p->S, p->D, p->nb, p->x_off, p->x_row, p->b_off, p->b_row, p->w_off, p->y_off, p->y_row, 0, 0};
+    memcpy(&pc[11], &p->eps, 4); memcpy(&pc[12], &p->scale, 4);
+    VkcBind bd[4] = {B(x, 0), B(p->nb > 0 ? blk : NULL, 0), B(prm, 0), B(y, 1)};
+    uint32_t gx, gy; grid((uint64_t)p->S, &gx, &gy);
+    return record(pipe, bd, 4, pc, sizeof pc, gx, gy, 1);
+}
+int vkc_ink2_clip(VkcBuf *x, VkcBuf *prm, const VkcInk2Clip *p) {
+    VkPipeline pipe = kx_pipe(2);
+    KC.kind = PK_NORM;
+    if (!pipe || p->nseg < 0 || p->n < 1 || p->per_row < 1 || (p->has_w && !prm)) return 0;
+    if (p->nseg == 0) return open_frame() && !KC.lost;
+    int32_t pc[12] = {1, p->nseg, p->n, p->per_row, p->x_off, p->x_row, p->has_w, 0, p->w_off, 0, 0, 0};
+    memcpy(&pc[11], &p->thr, 4);
+    VkcBind bd[4] = {B(x, 1), B(NULL, 0), B(p->has_w ? prm : NULL, 0), B(NULL, 0)};
+    uint32_t gx, gy; grid((uint64_t)p->nseg, &gx, &gy);
+    return record(pipe, bd, 4, pc, sizeof pc, gx, gy, 1);
+}
+int vkc_ink2_dconv(VkcBuf *x, VkcBuf *dyn, VkcBuf *prm, VkcBuf *ring, const VkcInk2Dconv *p) {
+    VkPipeline pipe = kx_pipe(2);
+    KC.kind = PK_DNCONV;
+    if (!pipe || p->S < 0 || p->C < 1 || p->K < 1 || p->K > 9 || p->hd < 1 || p->C % p->hd) return 0;
+    if (p->S == 0) return open_frame() && !KC.lost;
+    int32_t pc[13] = {2, p->S, p->C, p->K, p->x_off, p->x_row, p->d_off, p->d_row, p->st_off, p->ring_off, p->hd, 0, p->snap};
+    memcpy(&pc[11], &p->fc, 4);
+    VkcBind bd[4] = {B(x, 1), B(dyn, 0), B(prm, 0), B(ring, 1)};
+    uint32_t gx, gy; grid(((uint64_t)p->C + 255) / 256, &gx, &gy);
+    return record(pipe, bd, 4, pc, sizeof pc, gx, gy, 1);
+}
 int vkc_sconv(VkcBuf *x, VkcBuf *w, VkcBuf *ring, const VkcSconv *p) {
     VkPipeline pipe = kx_pipe(0);
     if (!pipe || (p->mode == 0 && (p->CK < 1 || p->CK > 9))) return 0;
@@ -3071,19 +3833,90 @@ int vkc_sconv(VkcBuf *x, VkcBuf *w, VkcBuf *ring, const VkcSconv *p) {
     grid(((uint64_t)p->n + 63) / 64, &gx, &gy);
     return record(pipe, bd, 1, p, sizeof *p, gx, gy, 1);
 }
+/* the split decode's partials (chain_relattn.comp modes 1 and 2), the engine's buffer: sized by it
+ * for its most rows and positions, so no call grows it inside a frame; NULL: no split */
+static VkcBuf *g_relattn_part;
+void vkc_relattn_part(VkcBuf *part) { g_relattn_part = part; }
+static int relattn_split_wanted(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_VK_RELATTN_SPLIT"); on = !(e && *e == '0'); }
+    return on;
+}
+/* COLI_VK_RELATTN_TILE: the rows from which a step's attention runs chain_relattn_tile.comp (9, past the
+ * split decode's 8; 0 never), the same arithmetic as chain_relattn's mode 0 */
+static int g_relattn_tile = -1;
+int vkc_relattn_tile_rows(int rows) {
+    if (g_relattn_tile < 0) { const char *e = getenv("COLI_VK_RELATTN_TILE"); g_relattn_tile = e && *e ? atoi(e) : 9; }
+    int was = g_relattn_tile;
+    if (rows >= 0) g_relattn_tile = rows;
+    return was;
+}
+/* COLI_VK_RELATTN_TILE_DEC=1: the split decode on chain_relattn_tile.comp's SPLIT (a workgroup a KV head and tile,
+ * its query heads at once) instead of chain_relattn.comp's mode 1 (a workgroup a (head, row, tile)). Off: Inkling-2-Mini
+ * UD-Q3_K_XL on an RTX PRO 4000 decoded 37.0 tok/s at 10K positions on mode 1 and 36.6 on it */
+static int g_relattn_tile_dec = -1;
+int vkc_relattn_tile_dec(int on) {
+    if (g_relattn_tile_dec < 0) { const char *e = getenv("COLI_VK_RELATTN_TILE_DEC"); g_relattn_tile_dec = e && *e == '1'; }
+    int was = g_relattn_tile_dec;
+    if (on >= 0) g_relattn_tile_dec = on;
+    return was;
+}
 int vkc_relattn(VkcBuf *q, VkcBuf *kc, VkcBuf *vc, VkcBuf *o, VkcBuf *kvs, VkcBuf *r, VkcBuf *relp, VkcBuf *tau,
                 const VkcRelAttn *p) {
-    VkPipeline pipe = kx_pipe(1);
+    VkPipeline pipe = rel_pipe();
     if (!pipe || p->hd > 256 || p->d_rel > 64 || p->d_rel < 0 || p->KVH < 1 || p->H % p->KVH || p->cap < 1) return 0;
     KC.kind = PK_ATTN;
+    /* a decode step over many positions: its positions over workgroups, then their combine */
+    {
+        int nmax = p->pos_base + p->S;
+        if (p->window > 0 && nmax > p->window) nmax = p->window;
+        const int nc = (nmax + 127) / 128;
+        const size_t need = (size_t)p->S * p->H * nc * (p->hd + 2) * sizeof(float);
+        if (p->S <= 8 && nc >= 2 && g_relattn_part && need <= g_relattn_part->bytes && relattn_split_wanted()) {
+            struct { VkcRelAttn a; int s0, mode, nc; } x = {*p, 0, 1, nc};
+            VkcBind b1[8] = {B(q, 0), B(kc, 0), B(vc, 0), B(g_relattn_part, 1), B(kvs, 0), B(r, 0), B(relp, 0), B(tau, 0)};
+            VkcBind b2[8] = {B(q, 0), B(kc, 0), B(vc, 0), B(o, 1), B(g_relattn_part, 0), B(r, 0), B(relp, 0), B(tau, 0)};
+            /* the tiles: a workgroup a KV head and tile with its query heads (chain_relattn_tile.comp SPLIT),
+             * the same partials as mode 1's */
+            const int G = p->H / p->KVH;
+            VkPipeline sp = G <= 4 && vkc_relattn_tile_dec(-1) ? kt_pipe(G, p->hd > 128 ? 2 : 1, 1) : VK_NULL_HANDLE;
+            if (sp) {
+                int rb, jc;
+                kt_block(G, p->hd, &rb, &jc);
+                struct { VkcRelAttn a; int s0, rb, jc, nc; } xs = {*p, 0, rb, jc, nc};
+                if (!record(sp, b1, 8, &xs, sizeof xs, (uint32_t)p->KVH, (uint32_t)((p->S + rb - 1) / rb), (uint32_t)nc)) return 0;
+                KC.st.relattn_tile++;
+            } else if (!record(pipe, b1, 8, &x, sizeof x, (uint32_t)p->H, (uint32_t)p->S, (uint32_t)nc)) return 0;
+            x.mode = 2;
+            return record(pipe, b2, 8, &x, sizeof x, (uint32_t)p->H, (uint32_t)p->S, 1);
+        }
+    }
     VkcBind bd[8] = {B(q, 0), B(kc, 0), B(vc, 0), B(o, 1), B(kvs, 0), B(r, 0), B(relp, 0), B(tau, 0)};
     /* a long prompt chunk in slices of rows, a submission each (attn_slice_rows): the
      * shader's s0 is the slice's first row, pos_base stays the step's */
-    int S = p->S, rr = attn_slice_rows(S, p->pos_base, (double)p->H * p->hd, 1), ok = 1;
+    int S = p->S, rr = attn_slice_rows(S, p->pos_base, (double)p->H * p->hd, 1, p->H), ok = 1;
+    /* a prompt chunk's rows: chain_relattn_tile.comp, rb rows of a KV head's G heads a workgroup */
+    const int G = p->H / p->KVH, tile_rows = vkc_relattn_tile_rows(-1);
+    VkPipeline tp = tile_rows > 0 && S >= tile_rows && G <= 4 ? kt_pipe(G, p->hd > 128 ? 2 : 1, 0) : VK_NULL_HANDLE;
+    if (tp) {
+        int rb, jc;
+        kt_block(G, p->hd, &rb, &jc);
+        for (int r0 = 0; ok && r0 < S; r0 += rr) {
+            struct { VkcRelAttn a; int s0, rb, jc, nc; } x = {*p, r0, rb, jc, 0};
+            x.a.S = S - r0 < rr ? S - r0 : rr;
+            x.a.q_off += r0 * p->q_row; x.a.o_off += r0 * p->o_row; x.a.r_off += r0 * p->r_row; x.a.tau_off += r0;
+            if (p->has_sink) x.a.sink_off += r0 * p->H;
+            if (r0 && !attn_slice_next()) return 0;
+            ok = record(tp, bd, 8, &x, sizeof x, (uint32_t)p->KVH, (uint32_t)((x.a.S + rb - 1) / rb), 1);
+            KC.st.relattn_tile += ok;
+        }
+        return ok;
+    }
     for (int r0 = 0; ok && r0 < S; r0 += rr) {
-        struct { VkcRelAttn a; int s0; } x = {*p, r0};
+        struct { VkcRelAttn a; int s0, mode, nc; } x = {*p, r0, 0, 0};
         x.a.S = S - r0 < rr ? S - r0 : rr;
         x.a.q_off += r0 * p->q_row; x.a.o_off += r0 * p->o_row; x.a.r_off += r0 * p->r_row; x.a.tau_off += r0;
+        if (p->has_sink) x.a.sink_off += r0 * p->H;
         if (r0 && !attn_slice_next()) return 0;
         ok = record(pipe, bd, 8, &x, sizeof x, (uint32_t)p->H, (uint32_t)x.a.S, 1);
     }
@@ -3155,7 +3988,7 @@ static VkPipeline kf_coop_pipe(int hd) {
                   .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = KF.cmod, .pName = "main",
                   .pSpecializationInfo = &si}, .layout = KC.pl};
     host_first();
-    if (vkCreateComputePipelines(KC.dev, VK_NULL_HANDLE, 1, &ci, NULL, &KF.cpipe[k]) != VK_SUCCESS) KF.cpipe[k] = VK_NULL_HANDLE;
+    if (chain_pipe(&ci, &KF.cpipe[k]) != VK_SUCCESS) KF.cpipe[k] = VK_NULL_HANDLE;
     return KF.cpipe[k];
 }
 int vkc_attn_full_coop(VkcBuf *qkv, VkcBuf *o, const VkcAttnFull *p) {
@@ -3278,6 +4111,8 @@ int vkc_chunk_auto(void) {
     const char *e = getenv("COLI_VK_CHAIN_ROWS");
     return !(e && *e) || !strcmp(e, "auto");
 }
+static size_t g_places_room;   /* vkc_set_places_room */
+void vkc_set_places_room(size_t bytes) { g_places_room = bytes; }
 int vkc_chunk_rows(const char *engine, size_t row_bytes) {
     const char *e = getenv("COLI_VK_CHAIN_ROWS");
     if (e && *e && strcmp(e, "auto") != 0) {
@@ -3300,6 +4135,13 @@ int vkc_chunk_rows(const char *engine, size_t row_bytes) {
     /* the room the tier's budget left for a chunk's host pool experts (vk_dmoe.h), not
      * for rows: Qwen3.8's chunks took it and every prompt after the first read the pool */
     if (g_kd == 0) free_b -= (double)vkt_stage_room();
+    /* and the places the engine's plan kept out of the tier: DeepSeek V4.1's chunks took the
+     * 450 MiB left for three of them, and three of four conversations handed one place over */
+    if (g_kd == 0) free_b -= (double)g_places_room;
+    /* With places planned, also what the tier's budget has still to take: V4.1's warm start
+     * fills part of it, the rest arrives as the experts pass, and the chunks sized from the
+     * memory free before that left a third place 0.20 GiB where it wanted 0.21 */
+    if (g_kd == 0 && g_places_room) free_b -= (double)vkt_budget_unfilled();
     if (free_b < 0) free_b = 0;
     double fit = row_bytes ? free_b / 2 / (double)row_bytes : cap;
     int rows = fit >= cap ? cap : (int)fit;
@@ -3493,6 +4335,7 @@ void vkc_shutdown(void) {
         free(f->pools);
         if (f->fence) vkDestroyFence(KC.dev, f->fence, NULL);
         if (f->qp) vkDestroyQueryPool(KC.dev, f->qp, NULL);
+        if (f->gq) vkDestroyQueryPool(KC.dev, f->gq, NULL);
     }
     if (KC.tsem_g) p_vkDestroySemaphore(KC.dev, KC.tsem_g, NULL);
     if (KC.tsem_h) p_vkDestroySemaphore(KC.dev, KC.tsem_h, NULL);
@@ -3513,6 +4356,7 @@ void vkc_shutdown(void) {
     kx_shutdown();
     kab_shutdown();
     cp2_shutdown();
+    hdm_shutdown();
     ke_shutdown();
     kf_shutdown();
     kva_shutdown();
@@ -3547,6 +4391,8 @@ void vkc_shutdown(void) {
     if (KC.gemv4xn) vkDestroyPipeline(KC.dev, KC.gemv4xn, NULL);
     if (KC.adec) vkDestroyPipeline(KC.dev, KC.adec, NULL);
     if (KC.mdec) vkDestroyPipeline(KC.dev, KC.mdec, NULL);
+    if (KC.mla16) vkDestroyPipeline(KC.dev, KC.mla16, NULL);
+    if (KC.mdec16) vkDestroyPipeline(KC.dev, KC.mdec16, NULL);
     if (KC.mod_mdec) vkDestroyShaderModule(KC.dev, KC.mod_mdec, NULL);
     if (KC.mod_adec) vkDestroyShaderModule(KC.dev, KC.mod_adec, NULL);
     if (KC.mod_gemv4) vkDestroyShaderModule(KC.dev, KC.mod_gemv4, NULL);
@@ -3603,6 +4449,7 @@ void vkc_shutdown(void) {
     if (KC.pl) vkDestroyPipelineLayout(KC.dev, KC.pl, NULL);
     if (KC.dsl) vkDestroyDescriptorSetLayout(KC.dev, KC.dsl, NULL);
     dsv4_shutdown();
+    hy4_shutdown();
     kvs_shutdown();
     memset(&KC, 0, sizeof KC);
     KC.cur = -1; KC.gemm_rows = -1;
@@ -3610,39 +4457,117 @@ void vkc_shutdown(void) {
 
 /* ---- DeepSeek V4.1 Flash and DeepSeek V4 attention (chain_dsv4.comp) ------------------
  * Its own optional pipeline: without the shader only these ops decline. */
-static struct { VkShaderModule mod; VkPipeline pipe; } g_d4[2];
+static struct { VkShaderModule mod, pamod; VkPipeline pipe, pa; } g_d4[2];
 #define D4 (g_d4[g_kd])
-static void dsv4_init(void) {
+/* And the indexer's tiles (chain_dsv4_idx.comp, mode 11) on a pipeline of their own: a
+ * workgroup's shared memory is sized a module, and its 32 KB would leave every mode of
+ * chain_dsv4.spv two workgroups a compute unit. Optional as D4 is: without it, mode 10. */
+static struct { VkShaderModule mod; VkPipeline pipe; } g_d4i[2];
+#define D4I (g_d4i[g_kd])
+#define DSV4_IDX_SHARED 32768u   /* its key tile (32 x 128 floats) and query pair (2 x 16 x 128) */
+static int spv_there(const char *file) {
     char path[1200];
     size_t pre = dir_prefix(KC.core.spv_path);
-    const char *file = "chain_dsv4.spv";
-    if (pre + strlen(file) + 1 >= sizeof path) return;
+    if (pre + strlen(file) + 1 >= sizeof path) return 0;
     memcpy(path, KC.core.spv_path, pre); strcpy(path + pre, file);
     FILE *f = fopen(path, "rb");
-    if (!f) return;
+    if (!f) return 0;
     fclose(f);
-    if ((D4.mod = load_module(KC.core.spv_path, file))) D4.pipe = make_pipe(D4.mod, NULL);
+    return 1;
+}
+static void dsv4_init(void) {
+    if (spv_there("chain_dsv4.spv") && (D4.mod = load_module(KC.core.spv_path, "chain_dsv4.spv"))) D4.pipe = make_pipe(D4.mod, NULL);
+    /* a prompt chunk's attention in three passes (chain_dsv4_pa.comp): optional, mode 0 without it */
+    if (spv_there("chain_dsv4_pa.spv") && (D4.pamod = load_module(KC.core.spv_path, "chain_dsv4_pa.spv"))) D4.pa = make_pipe(D4.pamod, NULL);
+    if (kc_shared_limit() >= DSV4_IDX_SHARED &&
+        (D4I.mod = load_module(KC.core.spv_path, "chain_dsv4_idx.spv")))
+        D4I.pipe = make_pipe(D4I.mod, NULL);
 }
 static void dsv4_shutdown(void) {
+    if (D4I.pipe) vkDestroyPipeline(KC.dev, D4I.pipe, NULL);
+    if (D4I.mod) vkDestroyShaderModule(KC.dev, D4I.mod, NULL);
+    memset(&D4I, 0, sizeof D4I);
     if (D4.pipe) vkDestroyPipeline(KC.dev, D4.pipe, NULL);
     if (D4.mod) vkDestroyShaderModule(KC.dev, D4.mod, NULL);
+    if (D4.pa) vkDestroyPipeline(KC.dev, D4.pa, NULL);
+    if (D4.pamod) vkDestroyShaderModule(KC.dev, D4.pamod, NULL);
     memset(&D4, 0, sizeof D4);
 }
 int vkc_dsv4_ready(void) { return vkc_ready() && D4.pipe; }
 
 /* the shader reads one block of 32 words: the mode, then the op's fields */
 typedef struct { int mode; int w[31]; } Dsv4PC;
-static int dsv4_rec(int kind, int mode, const void *b, size_t bytes, VkcBind *bd, int nb, uint32_t gx, uint32_t gy) {
-    if (!D4.pipe || !open_frame() || KC.lost || bytes > sizeof(int) * 31) return 0;
+static int dsv4_rec_on(VkPipeline pipe, int kind, int mode, const void *b, size_t bytes, VkcBind *bd, int nb,
+                       uint32_t gx, uint32_t gy) {
+    if (!pipe || !open_frame() || KC.lost || bytes > sizeof(int) * 31) return 0;
     Dsv4PC pc; memset(&pc, 0, sizeof pc);
     pc.mode = mode; memcpy(pc.w, b, bytes);
     KC.kind = kind;
-    return record(D4.pipe, bd, nb, &pc, sizeof pc, gx, gy, 1);
+    return record(pipe, bd, nb, &pc, sizeof pc, gx, gy, 1);
+}
+static int dsv4_rec(int kind, int mode, const void *b, size_t bytes, VkcBind *bd, int nb, uint32_t gx, uint32_t gy) {
+    return dsv4_rec_on(D4.pipe, kind, mode, b, bytes, bd, nb, gx, gy);
+}
+/* A scratch of the device's that grows: the one it replaces lives as long as the frame. */
+static VkcBuf *grow_scratch(VkcBuf **slot, size_t bytes) {
+    if (*slot && (*slot)->bytes >= bytes) return *slot;
+    VkcFrame *f = open_frame();
+    if (!f) return NULL;
+    VkcBuf *nb = vkc_buf(bytes + bytes / 4, VKC_DEV);
+    if (!nb) return NULL;
+    if (*slot) {
+        if (f->ntmp == f->ctmp) {
+            int c = f->ctmp ? 2 * f->ctmp : 8;
+            VkcBuf **t = realloc(f->tmp, (size_t)c * sizeof *t);
+            if (!t) { buf_release(nb); return NULL; }
+            f->tmp = t; f->ctmp = c;
+        }
+        f->tmp[f->ntmp++] = *slot;
+    }
+    return *slot = nb;
+}
+/* A prompt chunk's rows from VKC_DSV4_PA_MIN on (chain_dsv4_pa.comp, mode 0's bits): the
+ * scores of a row's heads on the tiles of its listed rows, the weights and denominators, the
+ * output; in slices of rows whose scores fit VKC_DSV4_PA_MB. Mode 0 gives each (head, row) a
+ * workgroup that reads every listed row from memory: a 4104-token prompt of V4.1-Flash
+ * (UD-IQ1_S) spent 28.4 s of an RTX PRO 4000's time there. COLI_VK_DSV4_PA=0: mode 0. */
+#define VKC_DSV4_PA_MIN 8
+#define VKC_DSV4_PA_MB 64
+static int dsv4_pa(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *list, VkcBuf *prm, VkcBuf *out, const VkcDsAttn *p) {
+    const char *e = getenv("COLI_VK_DSV4_PA");
+    if ((e && *e == '0') || !D4.pa || p->S < VKC_DSV4_PA_MIN || p->hd % 64 || p->H > 65535 * 64) return 0;
+    const size_t per = (size_t)p->H * p->cnt * sizeof(float);
+    int R = (int)(((size_t)VKC_DSV4_PA_MB << 20) / per);
+    if (R < 1) R = 1;
+    if (R > p->S) R = p->S;
+    VkcBuf *sc = grow_scratch(&KC.dpa_sc, (size_t)R * per), *dn = grow_scratch(&KC.dpa_den, (size_t)R * p->H * sizeof(float));
+    if (!sc || !dn || !open_frame() || KC.lost) return 0;
+    KC.kind = PK_ATTN;
+    int ok = 1;
+    for (int r0 = 0; ok && r0 < p->S; r0 += R) {
+        VkcDsAttn x = *p;
+        x.S = p->S - r0 < R ? p->S - r0 : R;
+        x.l_off += r0 * p->l_row; x.q_off += r0 * p->q_row; x.o_off += r0 * p->o_row;
+        Dsv4PC pc; memset(&pc, 0, sizeof pc);
+        memcpy(pc.w, &x, sizeof x);   /* v[1..16]; v[17] the scores' offset, v[18] the denominators' */
+        const uint32_t hg = (uint32_t)((p->H + 63) / 64);
+        pc.mode = 0;
+        VkcBind b0[8] = {B(q, 0), B(win, 0), B(cmp ? cmp : win, 0), B(list, 0), B(NULL, 0), B(NULL, 0), B(sc, 1), B(NULL, 0)};
+        ok = record(D4.pa, b0, 8, &pc, sizeof pc, (uint32_t)x.S, hg, 1);
+        pc.mode = 1;
+        VkcBind b1[8] = {B(NULL, 0), B(NULL, 0), B(NULL, 0), B(list, 0), B(prm, 0), B(NULL, 0), B(sc, 1), B(dn, 1)};
+        ok = ok && record(D4.pa, b1, 8, &pc, sizeof pc, (uint32_t)x.S, (uint32_t)p->H, 1);
+        pc.mode = 2;
+        VkcBind b2[8] = {B(NULL, 0), B(win, 0), B(cmp ? cmp : win, 0), B(list, 0), B(NULL, 0), B(out, 1), B(sc, 0), B(dn, 0)};
+        ok = ok && record(D4.pa, b2, 8, &pc, sizeof pc, (uint32_t)x.S, (uint32_t)(p->hd / 64), hg);
+    }
+    return ok;
 }
 int vkc_dsv4_attn(VkcBuf *q, VkcBuf *win, VkcBuf *cmp, VkcBuf *list, VkcBuf *prm, VkcBuf *out, const VkcDsAttn *p) {
     if (p->S < 1 || p->S > 65535 || p->H < 1 || p->H > 65535 || p->hd < 1 || p->hd > 1024 || p->cnt < 0 || p->cnt > 3072)
         return 0;
     if (p->cnt == 0) return 0;
+    if (dsv4_pa(q, win, cmp, list, prm, out, p)) return 1;
     VkcBind bd[6] = {B(q, 0), B(win, 0), B(cmp ? cmp : win, 0), B(list, 0), B(prm, 0), B(out, 1)};
     return dsv4_rec(PK_ATTN, 0, p, sizeof *p, bd, 6, (uint32_t)p->H, (uint32_t)p->S);
 }
@@ -3667,6 +4592,15 @@ int vkc_dsv4_score(VkcBuf *iq, VkcBuf *hw, VkcBuf *keys, VkcBuf *mask, VkcBuf *s
         p->width < 0 || p->sc_row < p->width || (p->mask_row > 0 && !mask)) return 0;
     if (p->width == 0) return open_frame() && !KC.lost;
     VkcBind bd[6] = {B(iq, 0), B(hw, 0), B(keys, 0), B(p->mask_row > 0 ? mask : NULL, 0), B(NULL, 0), B(sc, 1)};
+    /* rows to make a tile: the scores in tiles of 16 rows x 32 candidates (mode 11, the
+     * same bits as mode 10's grid), the keys staged once a tile instead of once a row */
+    if (dsa_grid_on() && dsa_tiled_on() && D4I.pipe && p->ID == 128 && !(p->IH & 1) && p->S >= 16 &&
+        p->width >= VKC_DSA_GRID) {
+        int ok = dsv4_rec_on(D4I.pipe, PK_DSA, 11, p, sizeof *p, bd, 6, (uint32_t)((p->width + 31) / 32),
+                             (uint32_t)((p->S + 15) / 16));
+        if (ok) KC.st.dsa_tiled++;
+        return ok;
+    }
     /* many columns: on a grid of 256 / IH columns a workgroup (mode 10, the same bits) */
     if (dsa_grid_on() && p->IH <= 256 && p->width >= VKC_DSA_GRID) {
         int P = 256 / p->IH;
@@ -3715,6 +4649,92 @@ int vkc_dsv4_swiglu(VkcBuf *a, VkcBuf *b, VkcBuf *y, const VkcDsSwiglu *p) {
     uint32_t gx, gy; grid(((uint64_t)p->n + 255) / 256, &gx, &gy);
     VkcBind bd[6] = {B(a, 0), B(b, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(y, 1)};
     return dsv4_rec(PK_EW, 8, p, sizeof *p, bd, 6, gx, gy);
+}
+
+/* ---- Hy4-Flash's layer ops (chain_hy4.comp) -------------------------------------------
+ * Their own optional pipeline, as DeepSeek's: without the shader only these ops decline. */
+static struct { VkShaderModule mod; VkPipeline pipe; } g_h4[2];
+#define H4 (g_h4[g_kd])
+static void hy4_init(void) {
+    if (spv_there("chain_hy4.spv") && (H4.mod = load_module(KC.core.spv_path, "chain_hy4.spv"))) H4.pipe = make_pipe(H4.mod, NULL);
+}
+static void hy4_shutdown(void) {
+    if (H4.pipe) vkDestroyPipeline(KC.dev, H4.pipe, NULL);
+    if (H4.mod) vkDestroyShaderModule(KC.dev, H4.mod, NULL);
+    memset(&H4, 0, sizeof H4);
+}
+int vkc_hy4_ready(void) { return vkc_ready() && H4.pipe; }
+static int hy4_rec(int kind, int mode, const void *b, size_t bytes, VkcBind *bd, int nb, uint32_t gx, uint32_t gy, uint32_t gz) {
+    if (!H4.pipe || !open_frame() || KC.lost || bytes > sizeof(int) * 31) return 0;
+    Dsv4PC pc; memset(&pc, 0, sizeof pc);
+    pc.mode = mode; memcpy(pc.w, b, bytes);
+    KC.kind = kind;
+    return record(H4.pipe, bd, nb, &pc, sizeof pc, gx, gy, gz);
+}
+int vkc_hy4_hc(VkcBuf *x, VkcBuf *prm, VkcBuf *y, VkcBuf *w, VkcBuf *part, const VkcHy4Hc *p) {
+    if (!x || !prm || !y || !part || (!p->mode && !w) || p->S < 1 || p->S > 65535 || p->H < 1 || p->H > 16 || p->D < 1 ||
+        vkc_hy4_hc_floats(p->S, p->H, p->D) * sizeof(float) > part->bytes) return 0;
+    const uint32_t nb = (uint32_t)((p->H * p->D + 1535) / 1536);
+    VkcBind b0[6] = {B(x, 0), B(prm, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(part, 1)};
+    VkcBind b1[8] = {B(x, 0), B(prm, 0), B(part, 0), B(NULL, 0), B(NULL, 0), B(y, 1), B(NULL, 0), B(p->mode ? NULL : w, 1)};
+    return hy4_rec(PK_EW, 15, p, sizeof *p, b0, 6, (uint32_t)p->S, nb, 1) && hy4_rec(PK_EW, 0, p, sizeof *p, b1, 8, (uint32_t)p->S, 1, 1);
+}
+int vkc_hy4_engram(VkcBuf *kv, VkcBuf *prm, VkcBuf *st, VkcBuf *x, const VkcHy4Engram *p) {
+    if (!kv || !prm || !st || !x || p->S < 1 || p->S > 65535 || p->H < 1 || p->D < 1 || p->D > 4608) return 0;
+    VkcBind bd[6] = {B(kv, 0), B(prm, 0), B(NULL, 0), B(st, 0), B(NULL, 0), B(x, 1)};
+    return hy4_rec(PK_EW, 1, p, sizeof *p, bd, 6, (uint32_t)p->S, 1, 1);
+}
+int vkc_hy4_rope(VkcBuf *x, VkcBuf *prm, VkcBuf *st, const VkcHy4Rope *p) {
+    if (!x || !prm || !st || p->S < 1 || p->S > 65535 || p->nseg < 1 || p->nseg > 65535 || p->R < 2 || (p->R & 1)) return 0;
+    VkcBind bd[6] = {B(NULL, 0), B(prm, 0), B(NULL, 0), B(st, 0), B(NULL, 0), B(x, 1)};
+    return hy4_rec(PK_ROPE, 2, p, sizeof *p, bd, 6, (uint32_t)p->nseg, (uint32_t)p->S, 1);
+}
+int vkc_hy4_kv(VkcBuf *x, VkcBuf *prm, VkcBuf *st, VkcBuf *kv, VkcBuf *down, const VkcHy4Kv *p) {
+    if (!x || !prm || !st || !kv || (p->d_row > 0 && !down) || p->S < 1 || p->S > 65535 || p->K < 1 || p->R < 0 || (p->R & 1)) return 0;
+    VkcBind bd[8] = {B(x, 0), B(prm, 0), B(NULL, 0), B(st, 0), B(NULL, 0), B(kv, 1), B(NULL, 0), B(p->d_row > 0 ? down : NULL, 1)};
+    return hy4_rec(PK_ROPE, 3, p, sizeof *p, bd, 8, (uint32_t)p->S, 1, 1);
+}
+int vkc_hy4_put(VkcBuf *x, VkcBuf *st, VkcBuf *y, const VkcHy4Put *p, int ints) {
+    if (!st || !y || (!ints && !x) || p->S < 1 || p->S > 65535 || p->W < 1) return 0;
+    VkcBind bd[7] = {B(ints ? NULL : x, 0), B(NULL, 0), B(NULL, 0), B(st, 0), B(NULL, 0), B(ints ? NULL : y, 1), B(ints ? y : NULL, 1)};
+    return hy4_rec(PK_EW, ints ? 5 : 4, p, sizeof *p, bd, 7, (uint32_t)p->S, 1, 1);
+}
+int vkc_hy4_pool(VkcBuf *vg, VkcBuf *prm, VkcBuf *st, VkcBuf *rp, VkcBuf *pk, const VkcHy4Pool *p) {
+    if (!vg || !prm || !st || !rp || !pk || p->maxg < 1 || p->maxg > 65535 || p->ID < 2 || p->ID > 4608 || p->kpool < 1 ||
+        p->kpool > 16 || p->R > p->ID) return 0;
+    VkcBind bd[6] = {B(vg, 0), B(prm, 0), B(NULL, 0), B(st, 0), B(rp, 0), B(pk, 1)};
+    return hy4_rec(PK_DSA, 6, p, sizeof *p, bd, 6, (uint32_t)p->maxg, 1, 1);
+}
+int vkc_hy4_sel(VkcBuf *q, VkcBuf *w, VkcBuf *pk, VkcBuf *st, VkcBuf *sc, VkcBuf *list, const VkcHy4Sel *p) {
+    if (!q || !w || !pk || !st || !sc || !list || p->S < 1 || p->S > 65535 || p->IH < 1 || p->ID < 1 ||
+        p->IH * p->ID + p->IH > 4608 || p->kpool < 1 || p->keep < 0 || p->gmax < 1 || p->sc_row < p->gmax) return 0;
+    VkcBind b0[8] = {B(q, 0), B(w, 0), B(pk, 0), B(st, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(sc, 1)};
+    VkcBind b1[8] = {B(NULL, 0), B(NULL, 0), B(NULL, 0), B(st, 0), B(NULL, 0), B(NULL, 0), B(list, 1), B(sc, 0)};
+    return hy4_rec(PK_DSA, 7, p, sizeof *p, b0, 8, (uint32_t)((p->gmax + 63) / 64), (uint32_t)p->S, 1) &&
+           hy4_rec(PK_DSA, 8, p, sizeof *p, b1, 8, (uint32_t)p->S, 1, 1);
+}
+int vkc_hy4_attn(VkcBuf *q, VkcBuf *w, VkcBuf *kv, VkcBuf *prm, VkcBuf *st, VkcBuf *list, VkcBuf *scr, VkcBuf *o, const VkcHy4Attn *p) {
+    if (!q || !w || !kv || !prm || !st || !scr || !o || (!p->win && !list) || p->S < 1 || p->S > 65535 || p->G < 1 || p->H < 1 ||
+        p->H > 65535 || p->K < 1 || p->K > 4608 || p->Q < 1 || p->V < 1 || p->R < 0 || p->lcap < 1 ||
+        8 * (p->K + p->R) > 4608 || vkc_hy4_attn_floats(p) * sizeof(float) > scr->bytes) return 0;
+    const int nz = (p->lcap + 255) / 256;
+    int ok = 1;
+    for (int r0 = 0; ok && r0 < p->S; r0 += p->G) {
+        const int gn = p->S - r0 < p->G ? p->S - r0 : p->G;
+        int v[19];
+        memcpy(v, p, 17 * sizeof(int));
+        v[17] = r0; v[18] = gn;
+        VkcBind ba[8] = {B(q, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(w, 0), B(scr, 1)};
+        VkcBind bs[8] = {B(NULL, 0), B(prm, 0), B(kv, 0), B(st, 0), B(p->win ? NULL : list, 0), B(NULL, 0), B(NULL, 0), B(scr, 1)};
+        VkcBind bo[8] = {B(NULL, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(NULL, 0), B(o, 1), B(w, 0), B(scr, 0)};
+        ok = hy4_rec(PK_ATTN, 9, v, sizeof v, ba, 8, (uint32_t)p->H, (uint32_t)gn, (uint32_t)((p->K + 255) / 256)) &&
+             hy4_rec(PK_ATTN, 10, v, sizeof v, bs, 8, (uint32_t)((p->lcap + 7) / 8), (uint32_t)gn, (uint32_t)((p->H + 7) / 8)) &&
+             hy4_rec(PK_ATTN, 11, v, sizeof v, bs, 8, (uint32_t)p->H, (uint32_t)gn, 1) &&
+             hy4_rec(PK_ATTN, 12, v, sizeof v, bs, 8, (uint32_t)((p->K + 63) / 64), (uint32_t)gn, (uint32_t)nz) &&
+             hy4_rec(PK_ATTN, 13, v, sizeof v, bs, 8, (uint32_t)((p->H * p->K + 255) / 256), (uint32_t)gn, 1) &&
+             hy4_rec(PK_ATTN, 14, v, sizeof v, bo, 8, (uint32_t)p->H, (uint32_t)gn, (uint32_t)((p->V + 255) / 256));
+    }
+    return ok;
 }
 
 /* ---- a KV cache split between the device and the host (chain_kvs.comp) ------------

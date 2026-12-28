@@ -28,6 +28,7 @@ import platform
 import posixpath
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -61,27 +62,34 @@ def memory_from_windows_status(total_phys, avail_phys, avail_pagefile=None):
     """GlobalMemoryStatusEx figures. Available is the smaller of free physical
     memory and the commit Windows can still grant (resource_plan's rule, #1375)."""
     available = avail_phys
-    if avail_pagefile and 0 < avail_pagefile < avail_phys:
+    if avail_pagefile is not None and 0 <= avail_pagefile < avail_phys:
         available = avail_pagefile
     return {"total": int(total_phys) if total_phys else None,
-            "available": int(available) if available else None}
+            "available": int(available) if available is not None else None}
 
 
 def memory_from_darwin(memsize_text, vm_stat_text=""):
-    """hw.memsize plus the reclaimable pages of vm_stat (free, inactive,
-    speculative, purgeable), the engine's own definition of available."""
+    """hw.memsize plus what vm_stat says macOS can take back without compressing
+    or swapping (resource_plan.darwin_available_bytes, the planner's own rule)."""
+    from resource_plan import darwin_available_bytes
     try:
         total = int((memsize_text or "").strip())
     except ValueError:
         total = None
-    page_match = re.search(r"page size of (\d+) bytes", vm_stat_text or "")
-    page = int(page_match.group(1)) if page_match else 16384
-    pages = 0
-    for key in ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"):
-        match = re.search(rf"{key}:\s+(\d+)\.", vm_stat_text or "")
-        if match:
-            pages += int(match.group(1))
-    return {"total": total, "available": pages * page if pages else None}
+    return {"total": total, "available": darwin_available_bytes(vm_stat_text)}
+
+
+def memory_from_freebsd(sysctl_text):
+    """``sysctl -n hw.physmem vm.stats.vm.v_free_count vm.stats.vm.v_inactive_count
+    vm.stats.vm.v_page_size``: the total, then free + inactive pages, the engine's
+    own definition of available on FreeBSD (resource_plan.freebsd_available_bytes)."""
+    from resource_plan import freebsd_available_bytes
+    values = (sysctl_text or "").split()
+    try:
+        total = int(values[0])
+    except (IndexError, ValueError):
+        total = None
+    return {"total": total, "available": freebsd_available_bytes(" ".join(values[1:]))}
 
 
 def _windows_memory():
@@ -109,18 +117,26 @@ def detect_memory():
         return _windows_memory()
     if sys.platform == "darwin":
         return memory_from_darwin(_run(["sysctl", "-n", "hw.memsize"]), _run(["vm_stat"]))
+    if sys.platform.startswith("freebsd"):
+        # No /proc/meminfo there (linprocfs is optional and rarely mounted).
+        return memory_from_freebsd(_run(["sysctl", "-n", "hw.physmem", "vm.stats.vm.v_free_count",
+                                         "vm.stats.vm.v_inactive_count", "vm.stats.vm.v_page_size"]))
     try:
         with open("/proc/meminfo", encoding="ascii", errors="replace") as handle:
             mem = memory_from_meminfo(handle.read(256 * 1024))
     except OSError:
         mem = {"total": None, "available": None}
-    # A container limit is what kills the process, whatever the host has free:
-    # resource_plan already knows how to read it.
+    # A container limit is what kills the process, whatever the host has: resource_plan
+    # already knows how to read it. It bounds the total too, which is what the model
+    # choice is sized by: 16 GB of a 256 GB host is a 16 GB machine.
     try:
-        from resource_plan import memory_available
+        from resource_plan import memory_available, memory_limit
         budget = memory_available()
         if budget is not None:
             mem["available"] = budget if mem["available"] is None else min(mem["available"], budget)
+        limit = memory_limit()
+        if limit is not None:
+            mem["total"] = limit if mem["total"] is None else min(mem["total"], limit)
     except Exception:  # a malformed cgroup is reported by `coli plan`, not here
         pass
     return mem
@@ -170,13 +186,16 @@ def missing_for_prebuilt(cpu):
     return [feature for feature in PREBUILT_X86_NEEDS if feature not in features]
 
 
-#: IsProcessorFeaturePresent codes (winnt.h).
-WINDOWS_PF = {"avx2": 40, "avx512f": 41, "asimd": 43}
+#: IsProcessorFeaturePresent codes (winnt.h); 43 is PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE.
+WINDOWS_PF = {"avx2": 40, "avx512f": 41, "asimddp": 43}
 
 
-def cpu_features_from_windows(is_present):
+def cpu_features_from_windows(is_present, arch=None):
     """`is_present(code) -> bool` is kernel32.IsProcessorFeaturePresent."""
-    return [name for name, code in WINDOWS_PF.items() if is_present(code)]
+    flags = {name for name, code in WINDOWS_PF.items() if is_present(code)}
+    if (arch or "").lower() in ("arm64", "aarch64"):
+        flags.add("asimd")      # NEON is baseline on Arm64 and has no PF_ code of its own
+    return [f for f in CPU_FEATURES_OF_INTEREST if f in flags]
 
 
 def _windows_cpu():
@@ -192,7 +211,8 @@ def _windows_cpu():
         k32 = ctypes.windll.kernel32
         k32.IsProcessorFeaturePresent.argtypes = [ctypes.c_uint]
         k32.IsProcessorFeaturePresent.restype = ctypes.c_int
-        features = cpu_features_from_windows(lambda code: bool(k32.IsProcessorFeaturePresent(code)))
+        features = cpu_features_from_windows(lambda code: bool(k32.IsProcessorFeaturePresent(code)),
+                                             platform.machine())
     except (OSError, AttributeError):
         pass
     return {"name": name, "features": features}
@@ -213,7 +233,9 @@ def detect_cpu():
             with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as handle:
                 cpu = cpu_from_cpuinfo(handle.read(1 << 20))
         except OSError:
-            cpu = {"name": None, "features": []}
+            # Systems without /proc/cpuinfo (the BSDs): failure to read the features, is not
+            # the same as a processor that reports none of them.
+            cpu = {"name": None, "features": [], "features_known": False}
     cpu["arch"] = platform.machine().lower() or None
     cpu["logical_cores"] = os.cpu_count()
     try:
@@ -257,13 +279,18 @@ def os_release(text=None):
     return out
 
 
+def windows_name(release, build):
+    """platform.release() says "10" on Windows 11 too: build 22000 is where 11 starts."""
+    return f"Windows {'11' if release == '10' and build >= 22000 else release} (build {build})"
+
+
 def detect_os():
     info = {"platform": sys.platform, "machine": platform.machine().lower(),
             "wsl": sys.platform.startswith("linux") and is_wsl()}
     if sys.platform.startswith("linux"):
         info.update({k.lower(): v for k, v in os_release().items()})
     elif sys.platform == "win32":
-        info["pretty_name"] = f"Windows {platform.release()}"
+        info["pretty_name"] = windows_name(platform.release(), sys.getwindowsversion().build)
     elif sys.platform == "darwin":
         info["pretty_name"] = f"macOS {platform.mac_ver()[0]}"
     return info
@@ -456,6 +483,25 @@ def detect_nvidia():
         probe = _probe_cuda_child()
         if probe:
             fill_compute_caps(gpus, probe.get("devices"))
+    if gpus and sys.platform == "win32":
+        fill_driver_models(gpus, _run([exe, "--query-gpu=index,driver_model.current",
+                                       "--format=csv,noheader"], timeout=10))
+    return gpus
+
+
+def fill_driver_models(gpus, text):
+    """Windows only: each card's driver model from `nvidia-smi --query-gpu=index,
+    driver_model.current --format=csv,noheader`. A data-center card runs in TCC (or MCDM)
+    mode, where Windows offers no Vulkan device, so the setup can say why Vulkan found
+    none. A separate query: a driver that refused the field would otherwise drop the
+    card's whole row. Unreadable rows leave driver_model None."""
+    models = {}
+    for line in (text or "").splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) == 2 and parts[0].isdigit() and parts[1] and not parts[1].startswith("["):
+            models[int(parts[0])] = parts[1].upper()
+    for gpu in gpus:
+        gpu["driver_model"] = models.get(gpu.get("index"))
     return gpus
 
 
@@ -490,20 +536,28 @@ def _cuda_probe_inprocess():
         # CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR = 75, _MINOR = 76 (cuda.h)
         lib.cuDeviceGetAttribute(ctypes.byref(major), 75, device)
         lib.cuDeviceGetAttribute(ctypes.byref(minor), 76, device)
+        # CU_DEVICE_ATTRIBUTE_MEMORY_CLOCK_RATE = 36 (kHz), _GLOBAL_MEMORY_BUS_WIDTH = 37 (bits):
+        # the card's peak memory bandwidth, for the model choice (model_fit.driver_gbs)
+        clock, bits = c_int(0), c_int(0)
+        if lib.cuDeviceGetAttribute(ctypes.byref(clock), 36, device) != 0:
+            clock.value = 0
+        if lib.cuDeviceGetAttribute(ctypes.byref(bits), 37, device) != 0:
+            bits.value = 0
         bus = ctypes.create_string_buffer(64)
         name = ctypes.create_string_buffer(256)
         lib.cuDeviceGetPCIBusId(bus, 64, device)
         lib.cuDeviceGetName(name, 256, device)
         devices.append({"name": name.value.decode("utf-8", "replace"),
                         "pci_bus_id": bus.value.decode("ascii", "replace"),
-                        "compute_cap": f"{major.value}.{minor.value}" if major.value else None})
+                        "compute_cap": f"{major.value}.{minor.value}" if major.value else None,
+                        "memory_clock_khz": clock.value or None, "memory_bus_bits": bits.value or None})
     return {"driver": True, "devices": devices}
 
 
 def _probe_cuda_child(timeout=25):
     try:
         result = subprocess.run([sys.executable, os.path.join(HERE, "setup_hw.py"), "--cuda-probe"],
-                                capture_output=True, text=True, timeout=timeout)
+                                capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return None
     for line in reversed(result.stdout.splitlines()):
@@ -755,6 +809,19 @@ def best_vulkan_device(devices):
     return best
 
 
+def engine_vulkan_device(devices, env=None):
+    """The device the engine opens (backend_vulkan.c coli_vk_init): COLI_VK_DEV=<index>
+    takes that entry of the enumeration, of the first eight it reads; unset, not a
+    number, or out of range, the ranking of best_vulkan_device."""
+    env = os.environ if env is None else env
+    devices = list(devices)[:8]
+    value = env.get("COLI_VK_DEV") or ""
+    # strtol(value, &end, 10) with nothing left after the number
+    if re.fullmatch(r"[ \t\n\v\f\r]*[+-]?[0-9]+", value) and 0 <= int(value) < len(devices):
+        return devices[int(value)]
+    return best_vulkan_device(devices)
+
+
 def find_user_icds(home=None):
     """Vulkan driver manifests installed under the home directory.
 
@@ -781,7 +848,7 @@ def _probe_vulkan_child(extra_env=None, timeout=25):
         env.update(extra_env)
     try:
         result = subprocess.run([sys.executable, os.path.join(HERE, "setup_hw.py"), "--vulkan-probe"],
-                                capture_output=True, text=True, timeout=timeout, env=env)
+                                capture_output=True, text=True, timeout=timeout, env=env, stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return None
     for line in reversed(result.stdout.splitlines()):
@@ -824,6 +891,149 @@ def detect_vulkan(wsl=None, home=None):
     return result
 
 
+# ---------------------------------------------------------------- Intel (the SYCL backend's cards)
+
+INTEL_VENDOR = 0x8086
+#: Data Center GPU Max (Ponte Vecchio): the ids of Intel's i915 driver (0x0b69, 0x0b6e, 0x0bd0-0x0bdb),
+#: the same set c/coli's PVC_DEVICE_IDS keeps
+INTEL_PVC_IDS = frozenset({0x0b69, 0x0b6e} | set(range(0x0bd0, 0x0bdc)))
+#: The names a card goes by when lspci (and its pci.ids) is not there to say, from c/sycl/README.md's
+#: device ids; lspci's name wins
+INTEL_NAMES = {0xe211: "Arc Pro B60", 0xe223: "Arc Pro B70", 0xe20b: "Arc B580", 0xe20c: "Arc B570",
+               0x0bda: "Data Center GPU Max 1100", 0x0bd5: "Data Center GPU Max 1550"}
+#: A card's memory (bytes) where nothing on the machine says it before oneAPI is there (the kernel's
+#: sysfs has no figure for an xe card): the speed estimates of the model menu read it. The B60's is what
+#: its driver reports (24,480 MiB, c/sycl/README.md); the others are the parts' nominal sizes.
+INTEL_MEMORY = {0xe211: 24480 * 2**20, 0xe223: 32 * 2**30, 0x0bda: 48 * 2**30, 0x0bd5: 128 * 2**30}
+#: How the families read in a sentence
+INTEL_FAMILY_NAMES = {"bmg": "Battlemage", "pvc": "Data Center GPU Max"}
+
+
+def intel_family(device_id):
+    """The family the SYCL build compiles a card's kernels ahead of time for (the Makefile's
+    SYCL_DEVICES, ocloc's device names): "bmg" for Battlemage, the 0xe2xx block of ids (the Arc
+    B-series and Arc Pro B50, B60, B70), "pvc" for a Data Center GPU Max, None for any other Intel GPU
+    (the build then carries SPIR-V, which the driver compiles at first use). The engine itself decides
+    nothing from this: the device profile is read from the card when it is opened."""
+    if device_id is None:
+        return None
+    if 0xe200 <= device_id <= 0xe2ff:
+        return "bmg"
+    if device_id in INTEL_PVC_IDS:
+        return "pvc"
+    return None
+
+
+def _hex(value):
+    try:
+        return int(str(value).strip(), 16)
+    except (TypeError, ValueError):
+        return None
+
+
+def parse_lspci_names(text):
+    """{PCI address: name} from `lspci -D -nn -mm -d 8086:`: the device field without its id, the
+    marketing name where pci.ids gives one in brackets ("Battlemage G21 [Arc Pro B60] [e211]" is
+    "Arc Pro B60")."""
+    names = {}
+    for line in (text or "").splitlines():
+        parts = line.strip().split(" ", 1)
+        if len(parts) != 2:
+            continue
+        fields = re.findall(r'"([^"]*)"', parts[1])
+        if len(fields) < 3:
+            continue
+        device = re.sub(r"\s*\[[0-9a-fA-F]{4}\]\s*$", "", fields[2]).strip()
+        bracket = re.search(r"\[([^\]]+)\]\s*$", device)
+        names[parts[0].lower()] = (bracket.group(1) if bracket else device) or None
+    return names
+
+
+def intel_gpus_from_pci(devices, names=None, access=None):
+    """The Intel GPUs among `devices` (read_pci_devices' records: vendor 0x8086, a display class
+    0x03xxxx), in PCI address order, which is the order the SYCL backend numbers the cards in when the
+    runtime sees them all (its coli-sycl-list). Each: address, device id, name, family (intel_family),
+    the kernel driver bound (xe, i915, or None), the render node and whether this user can open it
+    (`access(node)`: {"access": bool, "group": name}), and the memory where INTEL_MEMORY knows it."""
+    names = names or {}
+    access = access or render_access
+    cards = []
+    for entry in sorted(devices or [], key=lambda e: e.get("address") or ""):
+        vendor, device, klass = _hex(entry.get("vendor")), _hex(entry.get("device")), _hex(entry.get("class"))
+        if vendor != INTEL_VENDOR or klass is None or (klass >> 16) != 0x03:
+            continue
+        render = next((n for n in entry.get("drm") or [] if re.fullmatch(r"renderD\d+", n)), None)
+        node = f"/dev/dri/{render}" if render else None
+        state = access(node) if node else {"access": False, "group": None}
+        address = (entry.get("address") or "").lower()
+        cards.append({
+            "index": len(cards), "pci_address": address,
+            "device_id": f"0x{device:04x}" if device is not None else None,
+            "name": names.get(address) or INTEL_NAMES.get(device) or
+                    (f"Intel GPU 0x{device:04x}" if device is not None else "Intel GPU"),
+            "family": intel_family(device),
+            "driver": entry.get("driver") or None,
+            "render_node": node, "render_access": bool(state.get("access")),
+            "render_group": state.get("group"),
+            "integrated": address.startswith("0000:00:"),
+            "total_bytes": INTEL_MEMORY.get(device),
+        })
+    return cards
+
+
+def render_access(node):
+    """Whether this user can open the render node (the device the SYCL runtime opens) and the group
+    that owns it (render, or video on older systems)."""
+    group = None
+    try:
+        import grp
+        group = grp.getgrgid(os.stat(node).st_gid).gr_name
+    except (ImportError, KeyError, OSError):
+        pass
+    return {"access": os.access(node, os.R_OK | os.W_OK), "group": group}
+
+
+def read_pci_devices(root="/sys/bus/pci/devices"):
+    """Every PCI device's vendor, device and class ids, the kernel driver bound to it and its DRM
+    nodes, as sysfs writes them (strings): no tool needed, nothing opened."""
+    out = []
+    try:
+        addresses = sorted(os.listdir(root))
+    except OSError:
+        return out
+    for address in addresses:
+        path = os.path.join(root, address)
+
+        def read(name):
+            try:
+                with open(os.path.join(path, name), encoding="ascii", errors="replace") as handle:
+                    return handle.read(64).strip()
+            except OSError:
+                return None
+        driver = os.path.join(path, "driver")
+        try:
+            drm = sorted(os.listdir(os.path.join(path, "drm")))
+        except OSError:
+            drm = []
+        out.append({"address": address, "vendor": read("vendor"), "device": read("device"),
+                    "class": read("class"),
+                    "driver": os.path.basename(os.path.realpath(driver)) if os.path.exists(driver) else None,
+                    "drm": drm})
+    return out
+
+
+def detect_intel():
+    """The Intel GPUs, from the PCI list in sysfs (Linux only: the SYCL build is Linux only). Needs no
+    oneAPI and opens no device; lspci, when it is installed, names them."""
+    if not host_os().startswith("linux"):
+        return []
+    devices = read_pci_devices()
+    if not any(_hex(d.get("vendor")) == INTEL_VENDOR for d in devices):
+        return []
+    names = parse_lspci_names(_run(["lspci", "-D", "-nn", "-mm", "-d", "8086:"])) if shutil.which("lspci") else {}
+    return intel_gpus_from_pci(devices, names)
+
+
 # ---------------------------------------------------------------- Windows video (informational)
 
 
@@ -860,19 +1070,20 @@ def _run(cmd, timeout=10):
         # errors="replace": a GPU name in the console code page must not turn
         # into a UnicodeDecodeError that throws the whole probe away.
         return subprocess.run(cmd, capture_output=True, text=True, errors="replace",
-                              timeout=timeout).stdout
+                              timeout=timeout, stdin=subprocess.DEVNULL).stdout
     except (OSError, subprocess.SubprocessError, ValueError):
         return ""
 
 
-def gpu_summary(vulkan, nvidia):
+def gpu_summary(vulkan, nvidia, intel=None):
     """What the setup acts on: the Vulkan device the engine would pick (when it
-    is a usable GPU) and the NVIDIA cards."""
+    is a usable GPU), the NVIDIA cards and the Intel cards (the SYCL backend's)."""
     devices = vulkan.get("devices", []) if vulkan else []
     best = best_vulkan_device(devices)
     usable = best if best is not None and vulkan_usable(best) else None
+    intel = list(intel or [])
     return {"vulkan": usable, "vulkan_icd": vulkan.get("icd") if vulkan else None,
-            "nvidia": nvidia, "has_gpu": bool(usable or nvidia)}
+            "nvidia": nvidia, "intel": intel, "has_gpu": bool(usable or nvidia or intel)}
 
 
 def detect(target_dir=None, probe_gpu=True):
@@ -886,6 +1097,7 @@ def detect(target_dir=None, probe_gpu=True):
         "disk": None,
         "vulkan": {"devices": [], "icd": None, "source": None},
         "nvidia": [],
+        "intel": [],
         "windows_video": [],
     }
     if target:
@@ -894,9 +1106,10 @@ def detect(target_dir=None, probe_gpu=True):
     if probe_gpu:
         report["vulkan"] = detect_vulkan(wsl=os_info.get("wsl"))
         report["nvidia"] = detect_nvidia()
+        report["intel"] = detect_intel()
         if not report["vulkan"]["devices"]:
             report["windows_video"] = detect_windows_video()
-    report["gpu"] = gpu_summary(report["vulkan"], report["nvidia"])
+    report["gpu"] = gpu_summary(report["vulkan"], report["nvidia"], report["intel"])
     return report
 
 
@@ -913,11 +1126,17 @@ def format_report(report):
     threads = cpu.get("logical_cores")
     core_text = f"{cores} cores ({threads} threads)" if cores and threads and cores != threads \
         else f"{threads or cores or '?'} cores"
+    apple = osi.get("platform") == "darwin" and osi.get("machine") in ("arm64", "aarch64")
+    if apple and cores and threads and cores != threads:
+        # Apple Silicon has no SMT: physical_cpu_count() gives the performance cores, the threads' count
+        core_text = f"{threads} cores ({cores} performance)"
     features = ", ".join(f.upper() for f in cpu.get("features", []) if f in
                          ("avx2", "avx_vnni", "avx512f", "avx512_vnni", "avx512_bf16", "asimddp", "sve"))
     lines.append(f"  CPU     {cpu.get('name') or cpu.get('arch') or '?'}, {core_text}"
                  + (f", {features}" if features else ""))
-    missing = missing_for_prebuilt(cpu)
+    # When features are unknown (features_known False), do not report the "no AVX2"
+    # message because the processor could have the feature.
+    missing = missing_for_prebuilt(cpu) if cpu.get("features_known", True) else []
     if missing:
         lines.append(f"          note: no {', '.join(f.upper() for f in missing)}: the prebuilt "
                      "engines need it, so the engine is built for this processor (a compiler "
@@ -943,9 +1162,20 @@ def format_report(report):
             lines.append(f"          driver manifest: {gpu['vulkan_icd']}")
         shown = True
     for card in gpu.get("nvidia", []):
-        lines.append(f"  GPU     {card['name']} (NVIDIA, {fmt_gb(card.get('total_bytes'))} VRAM"
+        # a card with no memory of its own reports none (a GB10: nvidia-smi says [N/A]): it shares the RAM
+        memory = f"{fmt_gb(card.get('total_bytes'))} VRAM" if card.get("total_bytes") else "shares RAM"
+        lines.append(f"  GPU     {card['name']} (NVIDIA, {memory}"
                      + (f", compute {card['compute_cap']}" if card.get("compute_cap") else "")
                      + (f", driver {card['driver']}" if card.get("driver") else "") + ")")
+        shown = True
+    for card in gpu.get("intel") or []:
+        family = INTEL_FAMILY_NAMES.get(card.get("family"), "a family the build does not name")
+        driver = f"driver {card['driver']}" if card.get("driver") else "no kernel driver bound"
+        memory = f", {fmt_gb(card['total_bytes'])}" if card.get("total_bytes") else ""
+        lines.append(f"  GPU     Intel {card['name']} (Intel, {family}{memory}, {driver}, {card['pci_address']})")
+        if card.get("render_node") and not card.get("render_access"):
+            group = card.get("render_group") or "render"
+            lines.append(f"          note: {card['render_node']} is not open to this user (group {group})")
         shown = True
     if not shown:
         cpu_only = [d for d in report.get("vulkan", {}).get("devices", []) if d.get("type") == "cpu"]
@@ -955,6 +1185,9 @@ def format_report(report):
             lines.append(f"  GPU     {names} (no Vulkan driver answered; the engine will use the CPU)")
         elif cpu_only:
             lines.append(f"  GPU     none usable (Vulkan sees only {cpu_only[0]['name']}, a CPU rasterizer)")
+        elif apple:
+            lines.append(f"  GPU     {(cpu.get('name') or 'Apple')} GPU (Metal, unified memory: qwen38 runs on it, "
+                         "the other engines on the CPU)")
         else:
             lines.append("  GPU     none found (the engine runs on the CPU)")
     system = osi.get("pretty_name") or osi.get("platform")
@@ -962,6 +1195,141 @@ def format_report(report):
         system = f"{system} under WSL2"
     lines.append(f"  System  {system}")
     return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- network interfaces
+
+
+def _normalize_interfaces(items):
+    """Deduplicate by IPv4 address, drop 0.0.0.0 and link-local 169.254.x.x,
+    and guarantee 127.0.0.1 (loopback) is first."""
+    seen = {"127.0.0.1"}
+    out = [{"name": "loopback", "ip": "127.0.0.1", "loopback": True}]
+    for item in items or ():
+        ip = (item.get("ip") or "").strip()
+        if not ip or ip in seen or ip == "0.0.0.0" or ip.startswith(("127.", "169.254.")):
+            continue
+        seen.add(ip)
+        out.append({"name": (item.get("name") or ip).strip(), "ip": ip, "loopback": False})
+    return out
+
+
+def interfaces_from_ip_json(text):
+    """Parse `ip -j -4 addr show` output into [{"name": ..., "ip": ...}]."""
+    try:
+        data = json.loads(text or "[]")
+    except (ValueError, TypeError):
+        return []
+    if not isinstance(data, list):
+        return []
+    items = []
+    for iface in data:
+        if not isinstance(iface, dict):
+            continue
+        ifname = iface.get("ifname") or ""
+        flags = iface.get("flags") or []
+        if "LOOPBACK" in flags:
+            continue
+        if iface.get("operstate") == "DOWN":
+            continue
+        for info in iface.get("addr_info") or ():
+            if not isinstance(info, dict) or info.get("family") != "inet":
+                continue
+            local = info.get("local")
+            if local:
+                items.append({"name": ifname or local, "ip": local})
+    return items
+
+
+def interfaces_from_ip_text(text):
+    """Parse `ip -4 addr show` text output into [{"name": ..., "ip": ...}]."""
+    items = []
+    current = None
+    skip = False
+    for raw in (text or "").splitlines():
+        head = re.match(r"^\d+:\s+([^:@\s]+)[^:]*:\s+<([^>]*)>", raw)
+        if head:
+            current = head.group(1)
+            flags = head.group(2).split(",")
+            skip = "LOOPBACK" in flags or "state DOWN" in raw
+            continue
+        if skip or not current:
+            continue
+        addr = re.match(r"^\s+inet\s+(\d+\.\d+\.\d+\.\d+)(?:/\d+)?\b", raw)
+        if addr:
+            items.append({"name": current, "ip": addr.group(1)})
+    return items
+
+
+def interfaces_from_ifconfig(text):
+    """Parse `ifconfig` output (macOS/BSD/Linux fallback) into [{"name": ..., "ip": ...}]."""
+    items = []
+    current = None
+    skip = False
+    for raw in (text or "").splitlines():
+        head = re.match(r"^([A-Za-z0-9._-]+):\s+(?:flags=\d+<([^>]*)>)?", raw)
+        if head and not raw.startswith((" ", "\t")):
+            current = head.group(1)
+            flags = (head.group(2) or "").split(",")
+            skip = "LOOPBACK" in flags
+            continue
+        if skip or not current:
+            continue
+        addr = re.match(r"^\s+inet\s+(?:addr:)?(\d+\.\d+\.\d+\.\d+)\b", raw)
+        if addr:
+            items.append({"name": current, "ip": addr.group(1)})
+    return items
+
+
+def interfaces_from_ipconfig(text):
+    """Parse Windows `ipconfig` output into [{"name": ..., "ip": ...}]."""
+    items = []
+    current = None
+    for raw in (text or "").splitlines():
+        line = raw.rstrip()
+        if line and not line[0].isspace() and line.endswith(":"):
+            name = line[:-1].strip()
+            name = re.sub(r"^.*?adapter\s+", "", name, flags=re.I)
+            current = name or None
+            continue
+        if not current:
+            continue
+        addr = re.match(r"^\s*IPv4 Address[.\s]*:\s*(\d+\.\d+\.\d+\.\d+)\b", line, re.I)
+        if addr:
+            items.append({"name": current, "ip": addr.group(1)})
+    return items
+
+
+def interfaces_from_socket():
+    """Universal last-resort IPv4 lookup using the standard library socket module."""
+    items = []
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip:
+                items.append({"name": ip, "ip": ip})
+    except OSError:
+        pass
+    return items
+
+
+def detect_interfaces():
+    """Return available IPv4 listen addresses on this machine, loopback first.
+    Always contains at least 127.0.0.1."""
+    items = []
+    platform_name = host_os()
+    if platform_name == "win32":
+        items = interfaces_from_ipconfig(_run(["ipconfig"], timeout=10))
+    elif platform_name.startswith("linux"):
+        out = _run(["ip", "-j", "-4", "addr", "show"], timeout=10)
+        items = interfaces_from_ip_json(out) if out else []
+        if not items:
+            items = interfaces_from_ip_text(_run(["ip", "-4", "addr", "show"], timeout=10))
+    else:
+        items = interfaces_from_ifconfig(_run(["ifconfig"], timeout=10))
+    if not items:
+        items = interfaces_from_socket()
+    return _normalize_interfaces(items)
 
 
 def main(argv=None):

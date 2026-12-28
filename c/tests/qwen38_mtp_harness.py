@@ -41,7 +41,9 @@ sys.path.insert(0, str(HERE / "tools"))
 FAILS = []
 # Q38_MTP_DRAFTS=1: this harness gates the one-draft verify (S=2) and counts its loop;
 # deeper verifies and prompt lookup are tests/spec_drafts_harness.py's
-BASE_ENV = {"OMP_NUM_THREADS": "2", "COLI_NO_OMP_TUNE": "1", "COLI_CUDA": "0",
+# SEED: both arms of a comparison sample the same draws (#2949: an unset SEED seeds the sampler
+# from the clock and the pid)
+BASE_ENV = {"SEED": os.environ.get("SEED", "1"), "OMP_NUM_THREADS": "2", "COLI_NO_OMP_TUNE": "1", "COLI_CUDA": "0",
             "Q38_TRUNK_GPU": "0", "NOSTREAM": "1", "USAGE_SAVE": "0", "Q38_MTP_DRAFTS": "1",
             # the comparisons are against plain decoding, and the MTP head and prompt lookup
             # are on by default since 1.13.0: a run is plain unless it sets Q38_MTP=1 itself
@@ -166,6 +168,7 @@ def check_lossless(engine, model, ref_name, extra=None):
     extra = dict(extra or {})
     data = json.loads((model / ref_name).read_text(encoding="utf-8"))
     n_new = len(data["full_ids"]) - len(data["prompt_ids"])
+    row = 4 * len(data["final_logits"])   # one logits row of DUMP, float32
     print(f"lossless: {model} ({ref_name}{', ' + ' '.join(f'{k}={v}' for k, v in extra.items()) if extra else ''})")
     configs, failed_before = 0, len(FAILS)
     with tempfile.TemporaryDirectory() as tmp:
@@ -185,7 +188,11 @@ def check_lossless(engine, model, ref_name, extra=None):
                         on = run(engine, model, [cap, 8, model / ref_name],
                                  dict(env, DUMP=str(dump), Q38_MTP="1", Q38_MTP_FORCE=mode))
                         name = f"{tag} {mode or 'normal'}"
-                        same = on.returncode == 0 and on.stdout == off.stdout and dump.read_bytes() == base_logits
+                        # DUMP holds every sampled row (#2950); MTP's verify computes its rows in a batch, so
+                        # the gate stays what it was: the same tokens and the same last logits, as many rows
+                        on_logits = dump.read_bytes()
+                        same = (on.returncode == 0 and on.stdout == off.stdout and len(on_logits) == len(base_logits)
+                                and on_logits[-row:] == base_logits[-row:])
                         counts = spec_counts(on.stderr)
                         if mode:
                             want = expected_counts(n_new, mode)
@@ -273,10 +280,10 @@ def serve_session(engine, model, extra, turns=SERVE_TURNS):
                 p.stdin.flush()
                 while True:
                     fields, line = frame()
-                    if not fields or fields[0] in (b"STAT", b"PROF", b"EMAP", b"HITS", b"CAPS"):
-                        continue    # timings, and the expert residency the draft rows change
-                    if fields[0] == b"DONE":    # tokens/s and RSS vary: keep the count and the reason
-                        line = b" ".join(fields[:4] + fields[-2:])
+                    if not fields or fields[0] in (b"STAT", b"PROF", b"EMAP", b"HITS", b"HITL", b"CAPS"):
+                        continue    # timings, and the expert residency and routes (HITL) the draft rows change
+                    if fields[0] == b"DONE":    # tokens/s and RSS vary: keep the count, prompt, reason and cached count
+                        line = b" ".join(fields[:4] + fields[7:])
                     frames.append(line)
                     if fields[0] in (b"DONE", b"ERROR"):
                         break

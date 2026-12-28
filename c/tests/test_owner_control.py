@@ -10,7 +10,7 @@ import threading
 import unittest
 from unittest.mock import patch
 from owner_control import OwnerControl, _Server
-from openai_server import APIError, Engine, GenerationScheduler
+from openai_server import APIError, Engine, GenerationScheduler, _Pending
 
 LEASE = "a" * 64
 OTHER = "b" * 64
@@ -20,7 +20,7 @@ class EngineEvidenceTest(unittest.TestCase):
         engine = Engine.__new__(Engine)
         engine.pending_lock = threading.Lock()
         engine.write_lock = threading.Lock()
-        engine.pending = {"1": object()}
+        engine.pending = {"1": _Pending()}
         engine.unconfirmed = set()
         class BrokenPipe:
             def write(self, _data): raise BrokenPipeError("fixture")
@@ -31,6 +31,29 @@ class EngineEvidenceTest(unittest.TestCase):
             engine._write_frame("1", b"STOP 1\n", "STOP")
         self.assertEqual(engine.pending, {})
         self.assertEqual(engine.unconfirmed, {"1"})
+
+    def test_failed_transcription_write_remains_unconfirmed(self):
+        engine = Engine.__new__(Engine)
+        engine.pending_lock = threading.Lock()
+        engine.write_lock = threading.Lock()
+        engine.pending = {}
+        engine.unconfirmed = set()
+        engine.transcribes = True
+        engine.kv_slots = 1
+        engine.next_request_id = 1
+        engine.closed = False
+        engine.dispatcher_error = None
+        class Process:
+            stdin = object()
+            def poll(self):
+                return None
+        engine.process = Process()
+        with patch("openai_server._write_all", side_effect=BrokenPipeError("fixture")):
+            with self.assertRaisesRegex(RuntimeError, "TRANSCRIBE"):
+                engine.transcribe(b"audio", "test.wav", {})
+        self.assertEqual(engine.pending, {})
+        self.assertEqual(engine.unconfirmed, {"1"})
+
 
 class SchedulerDrainTest(unittest.TestCase):
     def test_existing_fifo_finishes_but_new_work_is_refused(self):

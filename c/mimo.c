@@ -33,6 +33,7 @@
  * files pinned by SHA-256) on the tiny fixture of tools/make_mimo_tiny.py.
  */
 #define _GNU_SOURCE
+#define TOK_NFC   /* tok.h applies tokenizer.json's NFC normalizer, as HF does */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,6 +54,7 @@
 #include "cpu_check.h"   /* the processor runs what this build assumes, or it says so (#1979) */
 #include "cli_args.h"
 #include "compat.h"
+#include "coli_env.h"
 #include "json.h"
 #define ST_GGUF   /* a gguf_import folder reads as the checkpoint (st_gguf.h) */
 #include "st.h"
@@ -97,23 +99,15 @@ static int g_mimo_dho;
 #define MIMO_MAX_LAYERS 128
 #define MIMO_MAX_TOPK 16
 #define MIMO_MAX_CHUNKS 16
+#define MIMO_MAX_MTP 4      /* the drafts a verify checks at most */
+#define MIMO_MTP_SLACK 8    /* a window's ring rows past the window with MTP on: a verify's rows past
+                             * the tokens kept never overwrite a position the window still reads */
 
 /* ------------------------------------------------------------------ utils ---- */
 
-static double now_s(void) {
-    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec + t.tv_nsec * 1e-9;
-}
+static double now_s(void) { return compat_now_s(); }
 
-static double rss_gb(void) {
-    struct rusage usage;
-    getrusage(RUSAGE_SELF, &usage);
-#ifdef __APPLE__
-    return usage.ru_maxrss / 1e9;
-#else
-    return usage.ru_maxrss / 1e6;
-#endif
-}
+static double rss_gb(void) { return compat_rss_gb(); }
 
 static void *xmalloc(size_t bytes, const char *what) {
     void *p = malloc(bytes ? bytes : 1);
@@ -148,6 +142,7 @@ typedef struct {
     float v_scale, eps, route_scale;
     int max_positions;
     int image_token_id, vision_start_id, vision_end_id;
+    int n_mtp;           /* num_nextn_predict_layers: the checkpoint's MTP layers */
 } Cfg;
 
 static double jnum(jval *o, const char *key, double fallback) {
@@ -222,6 +217,7 @@ static void load_cfg(Cfg *c, const char *dir) {
     c->image_token_id = (int)jnum(root, "image_token_id", -1);
     c->vision_start_id = (int)jnum(root, "vision_start_token_id", -1);
     c->vision_end_id = (int)jnum(root, "vision_end_token_id", -1);
+    c->n_mtp = (int)jnum(root, "num_nextn_predict_layers", 0);
     /* the qkv pre-shard count: the release's num_key_value_heads chunks; a GGUF's qkv is one
      * (llama.cpp's converter writes [Q|K|V], gguf_import says so) */
     c->chunks = (int)jnum(root, "qkv_shards", c->kv_heads[0]);
@@ -399,6 +395,9 @@ static int dw_matmul_vk(float *y, const float *x, int S, const DW *d) {
 static void dw_reload(DW *d);   /* below, beside the loaders it re-runs */
 #endif
 
+#if defined(COLI_CUDA) && !defined(COLI_VULKAN)
+static void dw_reload(DW *d);   /* below, beside the loaders it re-runs */
+#endif
 #ifdef COLI_CUDA
 /* the format a DW goes to the CUDA device in (cu_dense.h): f32, int8 rows with a scale, a GGUF's
  * blocks; -1 for bf16 and FP8, which stay on the CPU */
@@ -414,6 +413,8 @@ static void dw_matmul(float *y, const float *x, int S, const DW *d) {
 #ifdef COLI_VULKAN
     if (dw_matmul_vk(y, x, S, d)) return;
     if (d->vk_gone) dw_reload((DW *)d);   /* the CPU needs a matrix the device held alone (a lost device) */
+#elif defined(COLI_CUDA)
+    if (d->vk_gone) dw_reload((DW *)d);   /* the CPU needs a matrix the card held alone (a lost device) */
 #endif
     switch (d->fmt) {
     case DW_F32:  matmul(y, x, (const float *)d->w, S, d->I, d->O); break;
@@ -469,7 +470,7 @@ static void dw_from_f32(DW *d, float *w, int O, int I) {
     }
 }
 
-#ifdef COLI_VULKAN
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
 enum { DWK_NONE = 0, DWK_BF16, DWK_FP8, DWK_QKV };
 /* What dw_reload needs to read the matrix back exactly as it was loaded: its name,
  * its loader, the MIMO_DENSE_BITS it was loaded under (the tower forces its own). */
@@ -575,7 +576,8 @@ static void dw_load_fp8(DW *d, shards *S, const char *name, int O, int I,
  * [Q | K | V] rows. Two scale grids are legal (vLLM accepts the same two): one
  * tiled per chunk, ceil(rows_per_chunk / 128) rows each, or one continuous grid;
  * they coincide when a chunk is a whole number of blocks. */
-static void load_qkv(DW *d, shards *S, const Cfg *c, int li) {
+/* pre: the layer's names ("model.layers.<li>." or an MTP layer's) */
+static void load_qkv_at(DW *d, shards *S, const Cfg *c, int li, const char *pre) {
     int k = c->swa[li];
     int T = c->chunks, hd = c->head_dim[k], vd = c->v_dim[k];
     int q_rows = (c->heads[k] / T) * hd, k_rows = (c->kv_heads[k] / T) * hd,
@@ -583,7 +585,7 @@ static void load_qkv(DW *d, shards *S, const Cfg *c, int li) {
     int rpc = q_rows + k_rows + v_rows, O = T * rpc;
     int per_chunk = (rpc + 127) / 128, continuous = (O + 127) / 128;
     char name[512], sname[600];
-    snprintf(name, sizeof(name), "model.layers.%d.self_attn.qkv_proj.weight", li);
+    snprintf(name, sizeof(name), "%sself_attn.qkv_proj.weight", pre);
     st_tensor *qt = st_find(S, name);
     if (qt && (qt->dtype == 0 || qt->dtype == 2 || st_is_ggml(qt->dtype))) {   /* BF16, or a GGUF's F32 or blocks: one [Q|K|V] chunk */
         if (T != 1) { fprintf(stderr, "[mimo] %s: BF16 qkv in %d pre-shard chunks -- refusing\n", name, T); exit(1); }
@@ -611,16 +613,23 @@ static void load_qkv(DW *d, shards *S, const Cfg *c, int li) {
     for (int ch = 0; ch < T; ch++) for (int r = 0; r < v_rows; r++) order[w++] = ch * rpc + q_rows + k_rows + r;
     dw_load_fp8(d, S, name, O, c->hidden, row_block, scale_rows, order);
     free(row_block); free(order);
-#ifdef COLI_VULKAN
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
     d->vk_kind = DWK_QKV; d->vk_li = li;   /* read back through this function: the de-interleave */
 #endif
 }
+static void load_qkv(DW *d, shards *S, const Cfg *c, int li) {
+    char pre[64];
+    snprintf(pre, sizeof pre, "model.layers.%d.", li);
+    load_qkv_at(d, S, c, li, pre);
+}
 
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+/* A matrix whose host copy was dropped (COLI_VK_DENSE_HOST, COLI_CUDA_DENSE_HOST) and that
+ * the CPU needs after all: read it back from the checkpoint with the loader and the
+ * MIMO_DENSE_BITS it was first read with, the same bytes, and keep it from there on. */
 #ifdef COLI_VULKAN
-/* A matrix whose host copy was dropped (COLI_VK_DENSE_HOST) and that the CPU needs
- * after all: read it back from the checkpoint with the loader and the MIMO_DENSE_BITS
- * it was first read with, the same bytes, and keep it from there on. */
 static size_t dw_bytes(const DW *d);
+#endif
 static pthread_mutex_t g_dw_dho_mx = PTHREAD_MUTEX_INITIALIZER;
 static shards *g_dw_dho_S;
 static const Cfg *g_dw_dho_c;
@@ -642,7 +651,9 @@ static void dw_reload(DW *d) {
         d->w = t.w; d->s = t.s; d->nblk = t.nblk;
         free(t.vk_name);
         d->vk_gone = 0;
+#ifdef COLI_VULKAN
         coli_vk_dense_host_reloaded(dw_bytes(d));
+#endif
     }
     pthread_mutex_unlock(&g_dw_dho_mx);
 }
@@ -650,8 +661,16 @@ static void dw_reload(DW *d) {
 
 /* ------------------------------------------------------------------ model ---- */
 
-typedef struct { int eid; uint64_t used; uint8_t *base, *buf; } Slot;
+/* pin: the Vulkan tier's holds (mimo_vk_load_batch to mimo_vk_release): the device may be reading the slot in place
+ * (COLI_VK_TIER_ATS), so it is no victim (#3429) */
+typedef struct { int eid; uint64_t used; uint8_t *base, *buf; int pin; } Slot;
 typedef struct { Slot *s; int n, cap; int *by_expert; } LCache;
+/* the slots a read may take: the layer's, less those the Vulkan tier holds (at least 1) */
+static int mimo_room(const LCache *lc) {
+    int held = 0;
+    for (int j = 0; j < lc->n; j++) held += lc->s[j].pin > 0;
+    return lc->cap - held > 1 ? lc->cap - held : 1;
+}
 typedef struct { int fd[6]; int64_t off[6]; int contig; } ERef;   /* a GGUF's: down, gate, up blocks in fd/off[0..2] */
 
 typedef struct {
@@ -708,6 +727,12 @@ typedef struct {
     /* A multiplexed decode step (forward_rows): row t is the token at mux_rows[t].pos
      * of mux_rows[t].seq; NULL in every other forward. */
     const MimoRow *mux_rows;
+    /* The MTP layer that drafts (mtp_load, a CUDA build, MIMO_MTP=1): L[n_layers] (its norms, qkv,
+     * o_proj, sinks and dense MLP, a sliding window's geometry), with the input projection
+     * eh = [enorm(embed) | hnorm(h)] -> hidden and the norm before the shared head here. */
+    int n_mtp;
+    DW mt_eh;
+    float *mt_enorm, *mt_hnorm, *mt_fnorm;
 } Model;
 
 /* A GGUF's experts of any ggml types (the MXFP4 ones of every layer keep the release's
@@ -931,7 +956,7 @@ static void experts_ensure(Model *m, int li, const int *want, int n, Slot **out)
             uint64_t oldest = UINT64_MAX, dev_oldest = UINT64_MAX;
             int dev = -1;
             for (int s = 0; s < lc->n; s++) {
-                if (lc->s[s].used >= stamp) continue;
+                if (lc->s[s].used >= stamp || lc->s[s].pin) continue;
                 if (lc->s[s].eid >= 0 && XT(ram_first)(li, lc->s[s].eid)) {
                     if (lc->s[s].used < dev_oldest) { dev_oldest = lc->s[s].used; dev = s; }
                 } else if (lc->s[s].used < oldest) { oldest = lc->s[s].used; best = s; }
@@ -962,10 +987,14 @@ static void experts_ensure(Model *m, int li, const int *want, int n, Slot **out)
 static void kv_alloc(Model *m, int ctx) {
     Cfg *c = &m->c;
     m->ctx = ctx;
+    /* with MTP drafting a window's ring holds MIMO_MTP_SLACK rows more: a verify's rejected rows land
+     * on positions older than any window reads (a ring at least the window long reads by p % rows) */
+    const int wr = c->window + (m->n_mtp ? MIMO_MTP_SLACK : 0);
+    for (int j = 0; j < m->n_mtp; j++) m->L[c->n_layers + j].rows = wr < ctx ? wr : ctx;   /* the device's rings only */
     for (int li = 0; li < c->n_layers; li++) {
         Layer *l = &m->L[li];
         int k = c->swa[li];
-        l->rows = k ? (c->window < ctx ? c->window : ctx) : ctx;
+        l->rows = k ? (wr < ctx ? wr : ctx) : ctx;
         free(l->K); free(l->V); free(l->ring_pos);
         l->K = xmalloc((size_t)l->rows * c->kv_heads[k] * c->head_dim[k] * sizeof(float), "K cache");
         l->V = xmalloc((size_t)l->rows * c->kv_heads[k] * c->v_dim[k] * sizeof(float), "V cache");
@@ -987,7 +1016,72 @@ static void model_reset_rows(Model *m, int n) {
     m->pos = 0;
     kv_prefix_clear(&m->kvp);
 }
-static void model_reset(Model *m) { model_reset_rows(m, -1); }
+
+/* The MTP layer (the first of num_nextn_predict_layers: the release's model.mtp.layers.0., a GGUF's
+ * blk.<L> from the mtp-*.gguf beside it, gguf.json "mtp"): what the CUDA chain drafts with
+ * (mimo_cuchain.h, MimoGen). A decoder layer of a sliding window's geometry with sinks and a dense
+ * MLP, fed eh_proj of [enorm(the next token's embedding) | hnorm(the hidden row before it)], its
+ * output through its own final_layernorm into the shared head; it drafts on from its own output (the
+ * release's other two layers drafting the second and third tokens kept fewer, measured). A CUDA build
+ * with MIMO_MTP=1 only: on a GB10 a verify's rows cost the routed experts as many single steps (each
+ * row reads its own), so MiMo-V2.6-Flash IQ2_XXS decoded no faster with drafts (docs/mimo.md). */
+static void mtp_load(Model *m) {
+    m->n_mtp = 0;
+#ifdef COLI_CUDA
+    Cfg *c = &m->c;
+    if (env_int("MIMO_MTP", 0) != 1 || c->n_mtp < 1 || env_int("MIMO_LAYERS", 0) > 0 || c->n_layers + 1 > MIMO_MAX_LAYERS) return;
+    const int L = c->n_layers, H = c->hidden;
+    char p[64], nm[600];
+    snprintf(p, sizeof p, "model.mtp.layers.0.");
+    snprintf(nm, sizeof nm, "%seh_proj.weight", p);
+    if (!st_find(&m->S, nm)) snprintf(p, sizeof p, "model.layers.%d.", L);
+    snprintf(nm, sizeof nm, "%seh_proj.weight", p);
+    if (!st_find(&m->S, nm)) {
+        fprintf(stderr, "[mimo] MTP: the checkpoint names %d MTP layers and holds none (the release's model_mtp.safetensors, "
+                        "a GGUF's mtp-*.gguf): decoding without drafts\n", c->n_mtp);
+        return;
+    }
+    snprintf(nm, sizeof nm, "%smlp.gate_proj.weight", p);
+    st_tensor *gt = st_find(&m->S, nm);
+    if (!gt || gt->rank != 2 || gt->shape[0] > c->dense_inter || gt->shape[0] < 1) {
+        fprintf(stderr, "[mimo] MTP: the layer's MLP is not one this engine sizes (%s); decoding without drafts\n", nm);
+        return;
+    }
+    const int k = 1, F = (int)gt->shape[0];   /* a sliding window's geometry, sinks as the windowed layers have them */
+    Layer *l = &m->L[L];
+    c->swa[L] = 1; c->moe[L] = 0;
+    snprintf(nm, sizeof nm, "%sinput_layernorm.weight", p);
+    l->ln1 = load_vec(&m->S, nm, H);
+    snprintf(nm, sizeof nm, "%spre_mlp_layernorm.weight", p);
+    if (!st_find(&m->S, nm)) snprintf(nm, sizeof nm, "%spost_attention_layernorm.weight", p);
+    l->ln2 = load_vec(&m->S, nm, H);
+    load_qkv_at(&l->qkv, &m->S, c, L, p);
+    snprintf(nm, sizeof nm, "%sself_attn.o_proj.weight", p);
+    dw_load_bf16(&l->o, &m->S, nm, H, c->heads[k] * c->v_dim[k]);
+    if (c->sink[k]) {
+        snprintf(nm, sizeof nm, "%sself_attn.attention_sink_bias", p);
+        l->sink = load_vec(&m->S, nm, c->heads[k]);
+    }
+    DW *mlp[3] = {&l->gate, &l->up, &l->down};
+    const char *mn[3] = {"gate_proj", "up_proj", "down_proj"};
+    for (int q = 0; q < 3; q++) {
+        const int O = q < 2 ? F : H, I = q < 2 ? H : F;
+        snprintf(nm, sizeof nm, "%smlp.%s.weight", p, mn[q]);
+        st_tensor *t = st_find(&m->S, nm);
+        if (t && (t->dtype == 0 || t->dtype == 2 || st_is_ggml(t->dtype))) dw_load_bf16(mlp[q], &m->S, nm, O, I);
+        else dw_load_fp8(mlp[q], &m->S, nm, O, I, NULL, 0, NULL);
+    }
+    snprintf(nm, sizeof nm, "%seh_proj.weight", p);
+    st_tensor *t = st_find(&m->S, nm);
+    if (t && (t->dtype == 0 || t->dtype == 2 || st_is_ggml(t->dtype))) dw_load_bf16(&m->mt_eh, &m->S, nm, H, 2 * H);
+    else dw_load_fp8(&m->mt_eh, &m->S, nm, H, 2 * H, NULL, 0, NULL);
+    snprintf(nm, sizeof nm, "%senorm.weight", p);           m->mt_enorm = load_vec(&m->S, nm, H);
+    snprintf(nm, sizeof nm, "%shnorm.weight", p);           m->mt_hnorm = load_vec(&m->S, nm, H);
+    snprintf(nm, sizeof nm, "%sfinal_layernorm.weight", p); m->mt_fnorm = load_vec(&m->S, nm, H);
+    m->n_mtp = 1;
+    fprintf(stderr, "[mimo] MTP: the first MTP layer read for drafts (MIMO_MTP=1)\n");
+#endif
+}
 
 static void model_load(Model *m, const char *dir, int cap) {
     Cfg *c = &m->c;
@@ -1075,6 +1169,7 @@ static void model_load(Model *m, const char *dir, int cap) {
             l->bias = load_vec(&m->S, nm, c->n_experts);
         }
     }
+    mtp_load(m);
     expert_table_init(m);
     cache_init(m, cap);
     /* coli --ctx arrives as CTX (the family's context_env); MIMO_CTX wins over it */
@@ -1353,18 +1448,24 @@ static VktExpertSrc mimo_vk_src(const Model *m, int li, const uint8_t *buf) {
  * read in parallel, up to the cache's capacity), valid until the next ensure. */
 static int mimo_vk_load_batch(void *ctx, int li, const int *e, int n, VktExpertSrc *srcs, void **h) {
     Model *m = ctx;
-    int cap = m->cache[li].cap;
-    if (n > cap) n = cap;
+    /* held until the tier's release, not only until the next ensure: the CPU's reads of the same step go to other
+     * slots (#3429), and it keeps room for a row's top-k besides */
+    const int most = mimo_room(&m->cache[li]) - m->c.topk;
+    if (n > most) n = most;
     if (n < 1 || n > 64) return 0;
     Slot *sl[64];
     experts_ensure(m, li, e, n, sl);
-    for (int i = 0; i < n; i++) { srcs[i] = mimo_vk_src(m, li, sl[i]->buf); h[i] = sl[i]; }
+    for (int i = 0; i < n; i++) { srcs[i] = mimo_vk_src(m, li, sl[i]->buf); h[i] = sl[i]; sl[i]->pin++; }
     return n;
 }
 static int mimo_vk_load(void *ctx, int li, int e, VktExpertSrc *src, void **h) {
     return mimo_vk_load_batch(ctx, li, &e, 1, src, h) == 1;
 }
-static void mimo_vk_release(void *ctx, void *h) { (void)ctx; (void)h; }
+static void mimo_vk_release(void *ctx, void *h) {
+    (void)ctx;
+    Slot *slot = h;
+    if (slot && slot->pin > 0) slot->pin--;
+}
 
 /* The CPU's experts of one MoE step: every (row, choice) pair i of sel -- or,
  * with a mask, those whose mask[i] is mval -- runs its expert, and its output
@@ -1392,7 +1493,7 @@ static int moe_cpu(Model *m, int li, const float *xn, int n, const int *sel,
     int nu = 0;
     for (int i = 0; i < n * K; i++) if (MIMO_WANT(i) && !seen[sel[i]]) { seen[sel[i]] = 1; uni[nu++] = sel[i]; }
     free(seen);
-    int cap = m->cache[li].cap;
+    int cap = mimo_room(&m->cache[li]);   /* the Vulkan tier's holds stay where they are (#3429) */
     int *row = xmalloc((size_t)n * K * sizeof(int), "expert rows index");
     int *first = xmalloc((size_t)(cap + 1) * sizeof(int), "expert row offsets");
     float *xg = xmalloc((size_t)n * K * H * sizeof(float), "expert inputs");
@@ -1513,7 +1614,8 @@ static void moe(Model *m, int li, const float *xn, int n, float *out) {
                 float v = score[e] + l->bias[e];
                 if (v > bv) { bv = v; best = e; }
             }
-            s[j] = best; w[j] = score[best];
+            /* every score NaN leaves best at -1: route_trace.h's pick, as the other engines */
+            s[j] = rt_router_pick(best, j, E, li); w[j] = score[s[j]];
         }
         float sum = 0;
         for (int j = 0; j < K; j++) sum += w[j];
@@ -1613,6 +1715,9 @@ static void head_cpu(Model *m, const float *hc, int nc, float *lc, int all_rows,
 #ifdef COLI_VULKAN
 #include "mimo_chain.h"   /* COLI_VK_CHAIN: every layer's dense chain on the device */
 #endif
+#ifdef COLI_CUDA
+#include "mimo_cuchain.h" /* COLI_CUDA_CHAIN: the same chain on the CUDA device */
+#endif
 
 /* One block of n tokens at m->pos. logits: NULL, or [n, V] (all rows) when
  * all_rows, else [V] for the last row. */
@@ -1641,8 +1746,14 @@ static void forward(Model *m, const int *ids, int n, float *logits, int all_rows
     /* The rows the CPU computes: all of them, or with the dense chain on (COLI_VK_CHAIN,
      * mimo_chain.h) the ones it did not (a lost device), from where the host's caches end. */
     int done = 0;
+#ifdef COLI_CUDA
+    if (g_mcu_on && !trace) {
+        done = mcu_forward(m, h, n, m->pos, logits, all_rows);
+        if (done < n) mcu_cpu_step(m, m->pos + done);
+    }
+#endif
 #ifdef COLI_VULKAN
-    if (g_vk_chain && !trace) {
+    if (g_vk_chain && !trace && !done) {
         done = mc_forward(m, h, n, m->pos, logits, all_rows, xn, tmp);
         if (done < n) mc_cpu_step(m, m->pos + done);
     }
@@ -1765,6 +1876,11 @@ static int prefill(Model *m, const int *ids, int n, float *logits, float *all_lo
         if (ch && !ch->failed) chunk = mc_chunk_rows(ch, m);
     }
 #endif
+#ifdef COLI_CUDA
+    /* the CUDA chain's chunk (COLI_CUDA_CHAIN_ROWS, 512; 2048 on a unified-memory card): a long prompt's MoE steps big enough for the tier
+     * to stream its cold experts to the card (not with a read-out, which holds a block's logits) */
+    if (!getenv("MIMO_CHUNK") && g_mcu_on && !g_mcu_off && !echo) chunk = mcu_rows_env();
+#endif
     if (chunk < 1) chunk = 1;
     int used = 0, V = m->c.vocab;
     float *rows = NULL;
@@ -1789,6 +1905,211 @@ static int prefill(Model *m, const int *ids, int n, float *logits, float *all_lo
     free(rows);
     if (all_logits && logits) memcpy(logits, all_logits + (size_t)(n - 1) * V, (size_t)V * sizeof(float));
     return 1;
+}
+
+/* ---- MTP drafts: a turn's tokens through MimoGen ------------------------------------------------
+ * With the CUDA chain on and the MTP layer read (mtp_load, MIMO_MTP=1), each step drafts up to
+ * MIMO_MTP_DRAFTS tokens (1) with the MTP layer on the card (mcu_mtp_frame) and the trunk verifies them
+ * in one forward of 1 + drafts rows, every row's logits kept. The tokens come out as the plain loop
+ * draws them: row r's logits draw the token after row r's, a draft is kept while it is the token
+ * drawn, and the first other one (or the one after the last draft) is fed at the next step; the
+ * rows past what was kept are dropped (m->pos back; a window's ring keeps MIMO_MTP_SLACK rows more
+ * than the window, so nothing it reads is lost). So the text is the plain loop's whatever the
+ * drafts (one forward's rows: the same model, a block's kernels): greedy decoding gives the same
+ * tokens with MIMO_MTP=0.
+ *
+ * The MTP layer keeps its own ring of K/V on the card, by the position of the token it embeds
+ * (entry x reads the trunk's row of x - 1 after its final norm and the token at x): a step first
+ * computes the entries the trunk ran since the last one (up to a window at a turn's start), the
+ * newest being the token just drawn, which gives the first draft; each further draft is the layer
+ * again at the next position, fed its own output (after its final_layernorm) and the draft before.
+ * Those entries are the drafts' own and come again from the trunk's rows at the next step. */
+typedef struct {
+    float *rows;            /* a verify's logits, [1 + MIMO_MAX_MTP][V] */
+    float *one;             /* a plain step's (the caller's buffer) */
+    float *cur;             /* the logits the next token is drawn from */
+    int d[MIMO_MAX_MTP], nd, ci, vbase;
+    int on, maxd;
+    float pmin;
+    int *toks;              /* a frame's tokens */
+    int p0;                 /* the position of the turn's first token */
+    int *oracle, n_oracle, oracle_skip, oracle_n;   /* MIMO_MTP_ORACLE: a test's drafts (below) */
+    unsigned long long verifies, drafted, accepted, plain, unsure;
+    unsigned long long at_drafted[MIMO_MAX_MTP], at_kept[MIMO_MAX_MTP];   /* by depth */
+    double t_draft, t_start;
+} MimoGen;
+
+static void mg_begin(Model *m, MimoGen *g, float *logits) {
+    float *rows = g->rows; int *toks = g->toks;
+    free(g->oracle);
+    memset(g, 0, sizeof *g);
+    g->rows = rows; g->toks = toks;
+    g->one = g->cur = logits;
+    g->t_start = now_s();
+    g->p0 = m->pos;
+#ifdef COLI_CUDA
+    McuChain *ch = g_mcu;
+    g->on = m->n_mtp > 0 && g_mcu_on && !g_mcu_off && ch && ch->ok && !ch->failed && ch->M > 0;
+    if (!g->on) return;
+    if (!g->rows) g->rows = xmalloc((size_t)(1 + MIMO_MAX_MTP) * m->c.vocab * sizeof(float), "verify logits");
+    if (!g->toks) g->toks = xmalloc((size_t)ch->mh_cap * sizeof(int), "draft tokens");
+    ch->valid = -1; ch->from = 0; ch->y_lo = ch->y_hi = 0;
+    g->maxd = env_int("MIMO_MTP_DRAFTS", 1);   /* one measured best (docs/mimo.md) */
+    if (g->maxd > MIMO_MAX_MTP) g->maxd = MIMO_MAX_MTP;
+    if (g->maxd < 1) g->on = 0;
+    const char *p = getenv("MIMO_MTP_P");
+    g->pmin = p && *p ? (float)atof(p) : 0.0f;
+    /* MIMO_MTP_ORACLE=<file>: a test's drafts, the turn's tokens as a plain run drew them (ids, the
+     * prompt's left out) in place of the MTP layer's (which still runs), every MIMO_MTP_ORACLE_SKIP-th
+     * one made wrong: the verify's paths with drafts kept, the tokens still the plain run's */
+    const char *of = getenv("MIMO_MTP_ORACLE");
+    FILE *f = of && *of ? fopen(of, "r") : NULL;
+    if (f) {
+        int cap = 0, v;
+        while (fscanf(f, "%d", &v) == 1) {
+            if (g->n_oracle == cap) {
+                cap = cap ? 2 * cap : 256;
+                int *o = realloc(g->oracle, (size_t)cap * sizeof(int));
+                if (!o) break;
+                g->oracle = o;
+            }
+            g->oracle[g->n_oracle++] = v;
+        }
+        fclose(f);
+        g->oracle_skip = env_int("MIMO_MTP_ORACLE_SKIP", 0);
+    }
+#else
+    (void)m;
+#endif
+}
+
+#ifdef COLI_CUDA
+/* the draft from the MTP frame's logits (outd): the argmax, or the test's; *unsure: its probability under pmin */
+static int mtp_pick(Model *m, MimoGen *g, int at, int *unsure) {
+    const float *lg = (const float *)cc_ptr(g_mcu->outd);
+    const int V = m->c.vocab;
+    int best = 0;
+    for (int v = 1; v < V; v++) if (lg[v] > lg[best]) best = v;
+    *unsure = 0;
+    if (g->pmin > 0) {
+        double s = 0;
+        for (int v = 0; v < V; v++) s += exp((double)lg[v] - lg[best]);
+        *unsure = 1.0 / s < g->pmin;
+    }
+    if (g->oracle && at - g->p0 < g->n_oracle) {
+        best = g->oracle[at - g->p0];
+        if (g->oracle_skip > 0 && ++g->oracle_n % g->oracle_skip == 0) best = (best + 1) % V;
+    }
+    return best;
+}
+#endif
+
+/* Up to g->maxd drafts after `token` (at m->pos, not fed yet) into g->d; how many. */
+static int mtp_draft(Model *m, MimoGen *g, int token) {
+#ifdef COLI_CUDA
+    McuChain *ch = g_mcu;
+    if (!g->on || !ch || !ch->ok || ch->failed || !ch->M) return 0;
+    const int P = m->pos, W = m->c.window, R = ch->mh_cap;
+    if (ch->mh_hi != P || ch->mh_lo >= P || m->kvp.len < P) return 0;   /* the trunk's row of P - 1 is not on the card */
+    int K = g->maxd, unsure = 0;
+    if (P + 1 + K > m->ctx) K = m->ctx - P - 1;
+    if (K < 1) return 0;
+    double t0 = now_s();
+    /* the entries the trunk ran since the layer's last, then the token just drawn */
+    int x0 = ch->valid + 1;
+    if (x0 < ch->mh_lo + 1) x0 = ch->mh_lo + 1;                 /* entry x reads the trunk's row of x - 1 */
+    if (x0 < P - (W - 1)) x0 = P - (W - 1);                     /* older ones no window of P reads */
+    if (x0 < P - R + 1) x0 = P - R + 1;
+    if (x0 < 1) x0 = 1;
+    if (x0 > ch->valid + 1) ch->from = x0;                       /* a gap: the ring's history starts again here */
+    for (int x = x0; x <= P; x++) g->toks[x - x0] = x < P ? m->kvp.fed[x] : token;
+    int k = 0;
+    if (!mcu_mtp_frame(ch, m, P - x0 + 1, x0, g->toks, ch->mh)) goto failed;
+    ch->valid = P;
+    if (x0 >= ch->y_lo && x0 <= ch->y_hi && ch->y_hi > ch->y_lo) ch->y_hi = P + 1;
+    else { ch->y_lo = x0; ch->y_hi = P + 1; }
+    if (ch->y_lo < ch->y_hi - R) ch->y_lo = ch->y_hi - R;
+    g->d[k++] = mtp_pick(m, g, P + 1, &unsure);
+    if (unsure && !g->oracle) { g->unsure++; g->t_draft += now_s() - t0; return 0; }   /* not sure enough: a plain step */
+    /* each further draft: the layer at the next position, on its own output and the draft before */
+    for (; k < K && !unsure; k++) {
+        g->toks[0] = g->d[k - 1];
+        if (!mcu_mtp_frame(ch, m, 1, P + k, g->toks, ch->my)) goto failed;
+        ch->y_hi = P + k + 1;
+        if (ch->y_lo < ch->y_hi - R) ch->y_lo = ch->y_hi - R;
+        g->d[k] = mtp_pick(m, g, P + k + 1, &unsure);
+    }
+    g->t_draft += now_s() - t0;
+    return k;
+failed:
+    fprintf(stderr, "[CUDA] mimo chain: an MTP frame failed; this turn decodes without drafts\n");
+    g->on = 0;
+    g->t_draft += now_s() - t0;
+    return k;
+#else
+    (void)m; (void)g; (void)token;
+    return 0;
+#endif
+}
+
+/* The verify's rows past the last one drawn from (g->ci) dropped: the position back; the MTP
+ * layer's entries past the token the verify started from were its drafts' and go again. */
+static void mg_settle(Model *m, MimoGen *g) {
+    if (!g->nd) return;
+    const int keep = g->vbase + g->ci + 1;
+#ifdef COLI_CUDA
+    McuChain *ch = g_mcu;
+    if (ch) {
+        if (ch->valid > g->vbase) ch->valid = g->vbase;
+        if (ch->y_hi > ch->valid + 1) ch->y_hi = ch->valid + 1;
+        if (ch->y_lo > ch->y_hi) ch->y_lo = ch->y_hi;
+        if (ch->mh_hi > keep) ch->mh_hi = keep;
+        if (ch->mh_lo > ch->mh_hi) ch->mh_lo = ch->mh_hi;
+    }
+#endif
+    m->pos = keep;
+    if (m->kvp.len > keep) m->kvp.len = keep;
+    g->nd = 0; g->ci = 0;
+}
+
+/* `token` was drawn from g->cur: feed it (a draft the verify already fed: its row's logits next). */
+static void mg_feed(Model *m, MimoGen *g, int token) {
+    const int V = m->c.vocab;
+    if (g->nd) {
+        if (g->ci < g->nd && token == g->d[g->ci]) { g->at_kept[g->ci]++; g->ci++; g->accepted++; g->cur = g->rows + (size_t)g->ci * V; return; }
+        mg_settle(m, g);
+    }
+    const int k = mtp_draft(m, g, token);
+    if (k > 0) {
+        int ids[1 + MIMO_MAX_MTP];
+        ids[0] = token;
+        memcpy(ids + 1, g->d, (size_t)k * sizeof(int));
+        g->vbase = m->pos;
+        forward(m, ids, k + 1, g->rows, 1, NULL, NULL);
+        g->nd = k; g->ci = 0; g->cur = g->rows;
+        g->verifies++; g->drafted += (unsigned long long)k;
+        for (int j = 0; j < k; j++) g->at_drafted[j]++;
+        return;
+    }
+    prefill(m, &token, 1, g->one, NULL, NULL, NULL);
+    g->cur = g->one;
+    g->plain++;
+}
+
+/* the turn's end: the state as the plain loop leaves it (every token drawn but the last fed) */
+static void mg_end(Model *m, MimoGen *g, int produced) {
+    mg_settle(m, g);
+    if (!g->on && !g->verifies) return;
+    const double wall = now_s() - g->t_start;
+    char b[256]; int o = 0;
+    b[0] = 0;
+    for (int j = 0; j < MIMO_MAX_MTP && g->at_drafted[j]; j++)
+        o += snprintf(b + o, sizeof b - (size_t)o, "%s%llu/%llu", j ? " " : "", g->at_kept[j], g->at_drafted[j]);
+    fprintf(stderr, "[mimo] MTP turn: %d tokens in %.2fs (%.2f tok/s), %llu verifies + %llu plain steps (%llu unsure), %llu of %llu "
+                    "drafts kept (%.0f%%; by depth %s), %.1f tokens a verify, drafting %.0f ms\n",
+            produced, wall, wall > 0 ? produced / wall : 0.0, g->verifies, g->plain, g->unsure, g->accepted, g->drafted,
+            g->drafted ? 100.0 * g->accepted / g->drafted : 0.0, b,
+            g->verifies ? (double)(g->verifies + g->accepted) / g->verifies : 0.0, g->t_draft * 1e3);
 }
 
 /* ----------------------------------------------------------------- vision ---- */
@@ -1910,7 +2231,7 @@ static void mc_fit_start(Model *m) {
      * n0 with that device's free memory, its pipelines up now (the head goes with it when it
      * ends at the last layer with room; the tower stays on the CPU) */
     int n0 = g_mc_fit.n;
-    if (vkc_fit_partial(&g_mc_fit) && n0 > 0 && n0 < L && mc_dev2_wanted() && getenv("COLI_VK_DEV2") &&
+    if (vkc_fit_partial(&g_mc_fit) && n0 > 0 && n0 < L && vkc_dev2_wanted() && getenv("COLI_VK_DEV2") &&
         coli_vk_dev2_open_env()) {
         vkc_device(1);
         size_t tail2 = vkc_fit_tensor(hf, m->head.I, m->head.O, hg);
@@ -2092,7 +2413,7 @@ static size_t mimo_cu_dense_bytes(const Model *m) {
 /* what the dense part still puts on the tier's device: on CUDA, cu_dense.h's budget */
 static size_t mimo_tier_dense_bytes(const Model *m) {
 #ifdef COLI_CUDA
-    if (xt_cuda()) return g_mimo_cud;
+    if (xt_cuda()) return g_mcu_dho ? 0 : g_mimo_cud;   /* placed already (mcu_dho_start) */
 #endif
 #ifdef COLI_VULKAN
     if (!xt_cuda())
@@ -2139,6 +2460,7 @@ static void vk_ram_given(void *ctx, size_t bytes) {
  * read as follows: 0 keeps the experts on the CPU (no tier), N > 0 sizes the
  * budget at N experts (COLI_VK_TIER_GB, which wins when set); unset, the tier's own
  * budget applies. */
+static size_t mimo_ps_plan(void);   /* the prefix store's budget (prefix_store.h), planned with the RAM */
 static void vk_tier_start(Model *m) {
     Cfg *c = &m->c;
     VktFmt f = {VKT_SRC_MXFP4_E8M0, 32}, fd = f, *lgu = NULL, *ldn = NULL;
@@ -2208,8 +2530,11 @@ static void vk_tier_start(Model *m) {
                     .max_rows = MIMO_VK_ROWS * c->topk,
                     .ram_reserve = (size_t)(m->e_bytes + 8192) * (size_t)cap * (size_t)nmoe,
                     .ram_floor = (size_t)(m->e_bytes + 8192) * (size_t)c->topk * (size_t)nmoe, .ram_given = vk_ram_given,
-                    .ram_later = later,
+                    .ram_later = later + mimo_ps_plan(),
                     .dense_bytes = mimo_tier_dense_bytes(m),
+#ifdef COLI_CUDA
+                    .chain_bytes = xt_cuda() && g_mcu_on ? mcu_plan_bytes(m) : 0,
+#endif
                     .in_ram = vk_in_ram, .ram_ctx = m,
                     .load = mimo_vk_load, .release = mimo_vk_release, .load_ctx = m, .load_batch = mimo_vk_load_batch};
 #ifdef COLI_VULKAN
@@ -2259,7 +2584,8 @@ static int sample_desc(const void *a, const void *b) {
     return (pb > pa) - (pa > pb);
 }
 
-static int sample(const float *logits, int vocab, float temperature, float top_p) {
+static int sample_rng(const float *logits, int vocab, float temperature, float top_p, uint64_t *rng) {
+    coli_logit_dump(logits, vocab);
     if (temperature <= 0.0f) return argmax(logits, vocab);
     SampleProb *rank = xmalloc((size_t)vocab * sizeof(SampleProb), "sampling");
     float top = logits[0];
@@ -2273,11 +2599,14 @@ static int sample(const float *logits, int vocab, float temperature, float top_p
     double cut = (top_p > 0.0f && top_p < 1.0f) ? top_p * total : total, kept = 0.0;
     int n = 0;
     while (n < vocab && kept < cut) kept += rank[n++].p;
-    double draw = ((double)rand() / RAND_MAX) * kept, acc = 0.0;
+    double draw = (rng ? coli_rng_u01(rng) : (double)rand() / RAND_MAX) * kept, acc = 0.0;
     int pick = rank[0].id;
     for (int i = 0; i < n; i++) { acc += rank[i].p; if (acc >= draw) { pick = rank[i].id; break; } }
     free(rank);
     return pick;
+}
+static int sample(const float *logits, int vocab, float temperature, float top_p) {
+    return sample_rng(logits, vocab, temperature, top_p, NULL);
 }
 
 /* ---------------------------------------------------------------- photos ---- */
@@ -2369,6 +2698,9 @@ static int pin_state_load(Model *m, const PinState *st) {
 #ifdef COLI_VULKAN
     mc_rings_rewritten(m);   /* the dense chain's copies of the rings go up again */
 #endif
+#ifdef COLI_CUDA
+    mcu_rings_rewritten(m);
+#endif
     return 1;
 }
 
@@ -2448,7 +2780,8 @@ static void serve_emap(Model *m) {
     for (int li = 0; li < c->n_layers; li++) {
         if (!c->moe[li]) continue;
         for (int e = 0; e < cols; e++) {
-            int byte = (XT(resident)(li, e) ? 2 : m->cache[li].by_expert[e] >= 0) << 6;   /* 2 = on the Vulkan device */
+            int held = XT(map_tier)(li, e);   /* 2 on the device, 1 in its host pool (RAM) */
+            int byte = (held ? held : m->cache[li].by_expert[e] >= 0) << 6;
             hex[w++] = "0123456789abcdef"[byte >> 4];
             hex[w++] = "0123456789abcdef"[byte & 15];
         }
@@ -2490,8 +2823,9 @@ static int serve_budget(int prompt, int requested, int context, int logprobs) {
     return budget < room ? budget : room;
 }
 
-/* When a request was accepted, and the counters then: DONE and PROF report its share. */
-typedef struct { double started, disk0, expert0, attn0; uint64_t hits0, miss0, fw0; int n_prompt, budget; } MimoReq;
+/* When a request was accepted, and the counters then: DONE and PROF report its share.
+ * decode0: when its decode began, DONE's tok_s being the decode rate. */
+typedef struct { double started, decode0, disk0, expert0, attn0; uint64_t hits0, miss0, fw0; int n_prompt, cached_tokens, budget; } MimoReq;
 
 /* A request's prompt into the caches the Model's layers hold: its tokens, the budget,
  * the image, the prefix reuse and the photos, ACCEPT, the prefill and its read-out.
@@ -2514,8 +2848,9 @@ static int mimo_prompt_poll(ColiPromptBreak *b) {
 }
 
 /* A short request between two turns of the conversation the lone serve holds (park.h): every
- * layer's first K and V rows (a sliding layer's ring rows) and their positions, back when the
- * next request arrives; the host's caches stay canonical, the chains' watermarks come down. */
+ * layer's first K and V rows (a sliding layer's ring rows) and their positions; the next request
+ * brings them back, keeps them parked or drops them (mimo_park_decide). The host's caches stay
+ * canonical, the chains' watermarks come down. */
 static ColiPark g_mimo_park;
 static ColiParkPart *mimo_park_parts(Model *m, int *n_out) {
     Cfg *c = &m->c; int n = 0;
@@ -2546,8 +2881,147 @@ static void mimo_unpark(Model *m) {
 #ifdef COLI_VULKAN
         mc_cpu_step(m, 0);   /* the host's rows from 0 are the conversation's again: the mirrors go up again */
 #endif
+#ifdef COLI_CUDA
+        mcu_cpu_step(m, 0);
+#endif
     } else coli_park_free(&g_mimo_park);
     free(p);
+}
+/* the next request decides a conversation the last one parked (park.h, #2703): back, kept or
+ * dropped; an image's request takes the state from its start, so it drops it */
+static void mimo_park_decide(Model *m, const int *ids, int np, int max_tok, int image) {
+    int d = image ? (g_mimo_park.on ? -1 : 0) : coli_park_decide(&g_mimo_park, &m->kvp, ids, np, max_tok, 16);
+    if (d > 0) mimo_unpark(m);
+    else if (d < 0) coli_park_free(&g_mimo_park);
+}
+
+/* ---- every prompt read, kept by content for later requests (prefix_store.h) -----------------
+ * Most layers attend a sliding window kept as a ring, which cannot be wound back: the slot resumes
+ * only from the end of what it holds, or a photo whose full layers' rows must still be in the slot.
+ * An agent's new conversation on the same system prompt read its whole prompt again; so did a
+ * conversation back after another took the slot, or on another slot. The store keeps the full
+ * layers' K/V rows and positions in blocks named by their tokens, shared by every prompt that starts
+ * with them, and checkpoints of the sliding layers' rings (their rows and positions) where a
+ * prompt's messages start (<|im_start|>) and where a turn ends. A request takes the deepest
+ * checkpoint its prompt starts with when it reaches further than the slot. COLI_PREFIX_STORE=0 or
+ * COLI_KV_PREFIX=0 off; COLI_PREFIX_STORE_MB, COLI_PREFIX_STORE_BLOCK as on qwen36. Not for a
+ * picture's prompt or a read-out (logprobs). */
+#include "prefix_store.h"
+static ColiPrefixStore g_mimo_ps;
+static int g_mimo_ps_init;
+static int mimo_ps_on(void) {
+    if (!g_mimo_ps_init) {
+        const char *e = getenv("COLI_KV_PREFIX");
+        g_mimo_ps_init = 1;
+        coli_ps_init_env(&g_mimo_ps, e && *e == '0', compat_mem_available_gb() * 1024.0);
+    }
+    return g_mimo_ps.on;
+}
+/* the store's budget, decided when the engine plans its RAM: a tier's host pool leaves it (ram_later) */
+static size_t mimo_ps_plan(void) { mimo_ps_on(); return g_mimo_ps.on ? g_mimo_ps.budget : 0; }
+/* the full layers' K and V rows and their positions */
+static int mimo_ps_parts(Model *m, ColiPsPart *parts) {
+    Cfg *c = &m->c; int n = 0;
+    for (int li = 0; li < c->n_layers; li++) {
+        Layer *l = &m->L[li]; const int k = c->swa[li];
+        if (k) continue;
+        parts[n++] = (ColiPsPart){l->K, (size_t)c->kv_heads[k] * c->head_dim[k] * sizeof(float), l->rows, 1, 0, 1};
+        parts[n++] = (ColiPsPart){l->V, (size_t)c->kv_heads[k] * c->v_dim[k] * sizeof(float), l->rows, 1, 0, 1};
+        parts[n++] = (ColiPsPart){l->ring_pos, sizeof(int), l->rows, 1, 0, 1};
+    }
+    return n;
+}
+typedef struct { float **K, **V; int **rp; int n_layers; } MimoPsState;
+static void mimo_ps_state_free(void *v) {
+    MimoPsState *x = (MimoPsState *)v;
+    if (!x) return;
+    for (int i = 0; i < x->n_layers; i++) { if (x->K) free(x->K[i]); if (x->V) free(x->V[i]); if (x->rp) free(x->rp[i]); }
+    free(x->K); free(x->V); free(x->rp); free(x);
+}
+/* every sliding layer's ring, its rows and positions */
+static MimoPsState *mimo_ps_state_save(Model *m, size_t *bytes) {
+    Cfg *c = &m->c; const int L = c->n_layers;
+    MimoPsState *x = (MimoPsState *)calloc(1, sizeof *x);
+    if (!x) return NULL;
+    x->n_layers = L;
+    int ok = (x->K = (float **)calloc((size_t)L, sizeof(float *))) && (x->V = (float **)calloc((size_t)L, sizeof(float *))) &&
+             (x->rp = (int **)calloc((size_t)L, sizeof(int *)));
+    *bytes = sizeof *x;
+    for (int li = 0; ok && li < L; li++) {
+        Layer *l = &m->L[li]; const int k = c->swa[li];
+        if (!k) continue;
+        const size_t kb = (size_t)l->rows * c->kv_heads[k] * c->head_dim[k] * sizeof(float),
+                     vb = (size_t)l->rows * c->kv_heads[k] * c->v_dim[k] * sizeof(float), rb = (size_t)l->rows * sizeof(int);
+        ok = (x->K[li] = (float *)malloc(kb)) && (x->V[li] = (float *)malloc(vb)) && (x->rp[li] = (int *)malloc(rb));
+        if (!ok) break;
+        memcpy(x->K[li], l->K, kb); memcpy(x->V[li], l->V, vb); memcpy(x->rp[li], l->ring_pos, rb);
+        *bytes += kb + vb + rb;
+    }
+    if (!ok) { mimo_ps_state_free(x); return NULL; }
+    return x;
+}
+/* ids[0, P) as the Model holds them now, with its rings (the host's caches are canonical) */
+static void mimo_ps_save(Model *m, const int *ids, int P) {
+    if (!mimo_ps_on() || P < g_mimo_ps.B || m->kvp.tainted || m->pos != P) return;
+    ColiPsPart *parts = (ColiPsPart *)malloc((size_t)3 * m->c.n_layers * sizeof *parts + 1);
+    if (!parts) return;
+    const int np = mimo_ps_parts(m, parts);
+    size_t sb = 0;
+    MimoPsState *st = mimo_ps_state_save(m, &sb);
+    if (st) coli_ps_save(&g_mimo_ps, ids, P, parts, np, st, sb, mimo_ps_state_free, compat_mem_available_gb() * 1024.0);
+    free(parts);
+}
+/* The deepest prefix the store holds of ids[0, np), when it reaches past `held` positions: its rows
+ * and rings put back, the record and the chain told. The positions now held; 0 when nothing. */
+static int mimo_ps_take(Model *m, const int *ids, int np, int held) {
+    if (!mimo_ps_on() || np < 2) return 0;
+    Cfg *c = &m->c;
+    ColiPsPart *parts = (ColiPsPart *)malloc((size_t)3 * c->n_layers * sizeof *parts + 1);
+    if (!parts) return 0;
+    const int nparts = mimo_ps_parts(m, parts);
+    if (!coli_ps_layout(&g_mimo_ps, parts, nparts)) { free(parts); return 0; }
+    ColiPsHit h;
+    const int P = coli_ps_lookup(&g_mimo_ps, ids, np, np - 1, 1, &h);
+    const MimoPsState *x = P > 0 && h.ck >= 0 ? (const MimoPsState *)g_mimo_ps.ck[h.ck].state : NULL;
+    if (P <= held + coli_ps_min_gain(&g_mimo_ps) || !x || x->n_layers != c->n_layers || !coli_ps_parts_hold(parts, nparts, P)) {
+        coli_ps_hit_free(&h); free(parts); return 0;
+    }
+    coli_ps_load(&g_mimo_ps, &h, parts, nparts);
+    free(parts);
+    for (int li = 0; li < c->n_layers; li++) {
+        Layer *l = &m->L[li]; const int k = c->swa[li];
+        if (!k || !x->K[li]) continue;
+        memcpy(l->K, x->K[li], (size_t)l->rows * c->kv_heads[k] * c->head_dim[k] * sizeof(float));
+        memcpy(l->V, x->V[li], (size_t)l->rows * c->kv_heads[k] * c->v_dim[k] * sizeof(float));
+        memcpy(l->ring_pos, x->rp[li], (size_t)l->rows * sizeof(int));
+    }
+    m->pos = P;
+    kv_prefix_clear(&m->kvp);
+    kv_prefix_record(&m->kvp, ids, 0, P);
+#ifdef COLI_VULKAN
+    mc_cpu_step(m, 0);   /* the host's rows from 0 are the conversation's: the mirrors go up again */
+#endif
+#ifdef COLI_CUDA
+    mcu_cpu_step(m, 0);
+#endif
+    if (getenv("COLI_PREFIX_LOG")) {
+        fprintf(stderr, "[PREFIX] %d of %d prompt tokens from the store (%d blocks of %d and a checkpoint; the slot held %d)\n",
+                P, np, h.depth, g_mimo_ps.B, held);
+        fflush(stderr);
+    }
+    coli_ps_hit_free(&h);
+    return P;
+}
+/* where a prompt read from `from` keeps checkpoints (coli_ps_marks): where its messages start */
+static int mimo_ps_marks(const Tok *T, const int *ids, int np, int from, int *marks) {
+    static int open = -2;
+    if (open == -2) {
+        open = -1;
+        for (int k = 0; k < T->nsp && open < 0; k++)
+            if (T->sp[k].len == 12 && !memcmp(T->sp[k].str, "<|im_start|>", 12)) open = T->sp[k].id;
+    }
+    if (open < 0 || !mimo_ps_on()) return 0;
+    return coli_ps_marks(ids, np, from, g_mimo_ps.B, &open, 1, marks);
 }
 
 static int mimo_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int *ids, float *logits,
@@ -2602,6 +3076,8 @@ static int mimo_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int
      * that would leave the first option token without its predictor.
      *
      * An image refuses both: the pad ids do not describe the picture. */
+    if (lone) mimo_park_decide(m, ids, n_prompt, cmd->max_tokens, *pending != NULL);   /* back, kept or dropped */
+    else coli_park_free(&g_mimo_park);
     int prefix_on = env_int("COLI_KV_PREFIX", 1) != 0;
     int reuse = 0;
     const float *pin_logit = NULL;
@@ -2612,6 +3088,12 @@ static int mimo_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int
             if (!reuse) reuse = pin_restore(m, ids, n_prompt, &pin_logit);
         }
     }
+    /* the prompt the store holds further than the slot does: another conversation's on the same
+     * system prompt, this one's before another took the slot (mimo_ps_take) */
+    if (!(*pending) && cmd->logprobs == 0) {
+        int got = mimo_ps_take(m, ids, n_prompt, reuse);
+        if (got) { reuse = got; pin_logit = NULL; }
+    }
     if (getenv("COLI_PREFIX_LOG"))
         fprintf(stderr, "[PREFIX] %s %d of %d prompt tokens%s\n", reuse ? "reusing" : "no reuse,", reuse,
                 n_prompt, pin_logit ? " (photo)" : "");
@@ -2620,9 +3102,10 @@ static int mimo_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int
         fflush(stderr);
     }
     if (!reuse) {
-        /* a short request keeps the conversation (mimo_unpark): only the rows it reaches start over */
+        /* a short request keeps the conversation (mimo_park_decide): only the rows it reaches start
+         * over, the rows kept apart when the conversation stays parked from the last request */
         int parked = lone && !(*pending) ? mimo_park(m, n_prompt, cmd->max_tokens) : 0;
-        model_reset_rows(m, parked ? parked : -1);
+        model_reset_rows(m, parked ? parked : g_mimo_park.on ? g_mimo_park.n : -1);
     }
     coli_serve_write_accept(stdout, cmd->id, n_prompt);
     if ((*pending)) {
@@ -2633,7 +3116,16 @@ static int mimo_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int
     Echo echo = { cmd->id, cmd->logprobs, tokenizer, pin_logit };
     ColiPromptBreak brk = { .poll = mimo_prompt_poll, .id = cmd->id };
     if (lone && cmd->logprobs == 0) g_coli_prompt_break = &brk;
-    int read = prefill(m, ids + reuse, n_prompt - reuse, logits, NULL, image ? &img : NULL,
+    int read = 1, at = reuse;
+    if (!image && cmd->logprobs == 0) {   /* in pieces where its messages start, each kept (mimo_ps_save) */
+        int marks[2], nm = mimo_ps_marks(tokenizer, ids, n_prompt, reuse, marks);
+        for (int k = 0; k < nm && read; k++) {
+            read = prefill(m, ids + at, marks[k] - at, logits, NULL, NULL, NULL);
+            if (read) { at = marks[k]; mimo_ps_save(m, ids, at); }
+        }
+    }
+    if (read)
+        read = prefill(m, ids + at, n_prompt - at, logits, NULL, image ? &img : NULL,
                        cmd->logprobs > 0 ? &echo : NULL);
     g_coli_prompt_break = NULL;
     if (image) kv_prefix_taint(&m->kvp);
@@ -2643,7 +3135,7 @@ static int mimo_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int
         if (brk.control == 1) coli_serve_write_error(stdout, cmd->id, "CANCELLED");
         else {
             ColiServeDone done = { 0, 0.0, 0.0, rss_gb(), n_prompt, 0 };
-            coli_serve_write_done(stdout, cmd->id, &done);
+            coli_serve_write_done_cached(stdout, cmd->id, &done, reuse);
         }
         fflush(stdout);
         free(image);
@@ -2656,8 +3148,8 @@ static int mimo_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int
         else pin_save(m, ids, n_prompt, logits);
     }
     free(image);
-    rq->started = started; rq->disk0 = disk0; rq->expert0 = expert0; rq->attn0 = attn0;
-    rq->hits0 = hits0; rq->miss0 = miss0; rq->fw0 = fw0; rq->n_prompt = n_prompt; rq->budget = budget;
+    rq->started = started; rq->decode0 = now_s(); rq->disk0 = disk0; rq->expert0 = expert0; rq->attn0 = attn0;
+    rq->hits0 = hits0; rq->miss0 = miss0; rq->fw0 = fw0; rq->n_prompt = n_prompt; rq->cached_tokens = reuse; rq->budget = budget;
     return 1;
 }
 
@@ -2676,6 +3168,7 @@ typedef struct {
     char id[COLI_SERVE_ID_CAP];
     float temperature, top_p;
     int logprobs, active, stop, cancel, limited, emitted;
+    int has_seed; uint64_t rng;   /* SUBMIT seed=<n>: per-request sampler state (#1698) */
     float *logits;                /* the logits the next pick reads */
     MimoReq rq;
 } MimoMuxReq;
@@ -2692,11 +3185,11 @@ static void mimo_mux_finish(Model *m, MimoMuxReq *r) {
     r->active = 0;
     if (r->cancel) { coli_serve_write_error(stdout, r->id, "CANCELLED"); return; }
     if (r->stop) r->limited = 0;
-    double wall = now_s() - r->rq.started;
+    const double now = now_s(), wall = now - r->rq.started, dec = now - r->rq.decode0;
     uint64_t th = m->hits - r->rq.hits0, tm = m->miss - r->rq.miss0;
-    ColiServeDone done = { r->emitted, wall > 0 ? r->emitted / wall : 0.0,
+    ColiServeDone done = { r->emitted, dec > 0 ? r->emitted / dec : 0.0,
                            (th + tm) ? 100.0 * th / (double)(th + tm) : 0.0, rss_gb(), r->rq.n_prompt, r->limited };
-    coli_serve_write_done(stdout, r->id, &done);
+    coli_serve_write_done_cached(stdout, r->id, &done, r->rq.cached_tokens);
     serve_line("PROF %.3f %d %d %.3f %.3f %.3f %.3f %.3f %llu\n", wall, r->rq.n_prompt, r->emitted,
                m->t_disk - r->rq.disk0, 0.0, m->t_expert - r->rq.expert0, m->t_attn - r->rq.attn0, 0.0,
                (unsigned long long)(m->forwards - r->rq.fw0));
@@ -2708,7 +3201,7 @@ static void mimo_mux_finish(Model *m, MimoMuxReq *r) {
 static int mimo_mux_pick(Model *m, Tok *tokenizer, MimoMuxReq *r, const int *eos, int n_eos, int *tk_out) {
     Cfg *c = &m->c;
     if (r->cancel || r->stop || r->emitted >= r->rq.budget) { mimo_mux_finish(m, r); return 0; }
-    int token = sample(r->logits, c->vocab, r->temperature, r->top_p);
+    int token = sample_rng(r->logits, c->vocab, r->temperature, r->top_p, r->has_seed ? &r->rng : NULL);
     for (int i = 0; i < n_eos; i++) if (token == eos[i]) { r->limited = 0; mimo_mux_finish(m, r); return 0; }
     char piece[512];
     int written = tok_decode(tokenizer, &token, 1, piece, (int)sizeof(piece));
@@ -2750,7 +3243,10 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *dir) {
             if (result == COLI_SERVE_READ_EOF || result == COLI_SERVE_READ_BAD_FRAME) input_eof = 1;
             else if (result == COLI_SERVE_READ_NOMEM) { coli_serve_write_error(stdout, command.id, "out of memory"); input_eof = 1; }
             else if (result == COLI_SERVE_READ_BAD_REQUEST) {
-                if (command.kind == COLI_SERVE_COMMAND_SUBMIT) coli_serve_write_error(stdout, command.id, "bad submit header");
+                if (command.kind == COLI_SERVE_COMMAND_SUBMIT) {
+                    coli_serve_write_error(stdout, command.id, "bad submit header");
+                    free(pending); pending = NULL;   /* the image was this request's: not the next one's (#3476) */
+                }
                 coli_serve_command_dispose(&command);
             } else if (command.kind == COLI_SERVE_COMMAND_IMAGE) {
                 /* one image waits for the SUBMIT that names it; a second replaces it */
@@ -2777,6 +3273,7 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *dir) {
                 coli_serve_command_dispose(&command);
             } else if (command.slot < 0 || command.slot >= n || rq[command.slot].active) {
                 coli_serve_write_error(stdout, command.id, command.slot < 0 || command.slot >= n ? "invalid cache slot" : "SLOT_BUSY");
+                free(pending); pending = NULL;   /* refused with it: the image goes too (#3476) */
                 coli_serve_command_dispose(&command);
             } else {
                 MimoMuxReq *t = &rq[command.slot];
@@ -2784,6 +3281,7 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *dir) {
                 memset(t, 0, sizeof *t); t->logits = keep;
                 snprintf(t->id, sizeof t->id, "%s", command.id);
                 t->temperature = command.temperature; t->top_p = command.top_p; t->logprobs = command.logprobs;
+                t->has_seed = command.has_seed; t->rng = command.has_seed ? coli_rng_seed(command.seed) : 0;
                 mimo_mux_bind(m, command.slot);
                 if (mimo_serve_start(m, tokenizer, &command, ids, t->logits, &pending, &pending_h, &pending_w, &t->rq, 0)) {
                     t->active = 1; t->limited = 1;
@@ -2820,9 +3318,9 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *dir) {
 }
 
 static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
-    if (g_mimo_mux_slots > 1) { serve_mux(m, tokenizer, dir); return; }
+    coli_serve_stdio_init();   /* before the mux too: a buffered stdin hides a second command in the pipe (#3424) */
+    if (g_mimo_mux_slots > 1) { serve_mux(m, tokenizer, dir); coli_ps_report(&g_mimo_ps); return; }
     Cfg *c = &m->c;
-    coli_serve_stdio_init();
     int eos[8];
     int n_eos = coli_load_stop_ids(dir, eos, 8, NULL);
     /* CAPS: the gateway offers pictures only when the tower actually loaded */
@@ -2834,11 +3332,17 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
     int pending_h = 0, pending_w = 0;
     for (;;) {
         ColiServeCommand command;
+#ifdef COLI_VULKAN
+        vkc_restart_if_lost("mimo");   /* a device lost for real: a fresh engine (the gateway) */
+#endif
         ColiServeReadResult result = coli_serve_read_command(stdin, &mimo_wire, &command);
         if (result == COLI_SERVE_READ_EOF || result == COLI_SERVE_READ_BAD_FRAME) break;
         if (result == COLI_SERVE_READ_NOMEM) { coli_serve_write_error(stdout, command.id, "out of memory"); break; }
         if (result == COLI_SERVE_READ_BAD_REQUEST) {
-            if (command.kind == COLI_SERVE_COMMAND_SUBMIT) coli_serve_write_error(stdout, command.id, "bad submit header");
+            if (command.kind == COLI_SERVE_COMMAND_SUBMIT) {
+                coli_serve_write_error(stdout, command.id, "bad submit header");
+                free(pending); pending = NULL;   /* the image was this request's: not the next one's (#3476) */
+            }
             coli_serve_command_dispose(&command);
             continue;
         }
@@ -2868,16 +3372,19 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
             continue;
         }
         MimoReq rq;
-        mimo_unpark(m);   /* a conversation the last request parked: back first */
         if (!mimo_serve_start(m, tokenizer, &command, ids, logits, &pending, &pending_h, &pending_w, &rq, 1)) continue;
         double started = rq.started;
         double disk0 = rq.disk0, expert0 = rq.expert0, attn0 = rq.attn0;
         uint64_t hits0 = rq.hits0, miss0 = rq.miss0, fw0 = rq.fw0;
         int n_prompt = rq.n_prompt, budget = rq.budget;
         int emitted = 0, limited = 1, cancelled = 0, done_early = 0;
+        int has_seed = command.has_seed;
+        uint64_t rng = has_seed ? coli_rng_seed(command.seed) : 0;
         char piece[512];
+        static MimoGen gen;   /* MTP drafts when the chain has MTP layers on the card */
+        mg_begin(m, &gen, logits);
         while (emitted < budget && !cancelled && !done_early) {
-            int token = sample(logits, c->vocab, command.temperature, command.top_p);
+            int token = sample_rng(gen.cur, c->vocab, command.temperature, command.top_p, has_seed ? &rng : NULL);
             int stop = 0;
             for (int i = 0; i < n_eos; i++) if (token == eos[i]) stop = 1;
             if (stop) { limited = 0; break; }
@@ -2886,7 +3393,7 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
                 if (command.logprobs > 0) {
                     /* the distribution the token was drawn from: sample() only reads it */
                     char tail[1024];
-                    coli_logprob_tail(tail, sizeof(tail), logits, c->vocab, token, command.logprobs);
+                    coli_logprob_tail(tail, sizeof(tail), gen.cur, c->vocab, token, command.logprobs);
                     coli_serve_write_data_lp(stdout, command.id, piece, (size_t)written, tail);
                 } else coli_serve_write_data(stdout, command.id, piece, (size_t)written);
             }
@@ -2901,29 +3408,41 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
                 coli_serve_command_dispose(&control);
             }
             if (cancelled || done_early || emitted >= budget) break;
-            prefill(m, &token, 1, logits, NULL, NULL, NULL);
+            mg_feed(m, &gen, token);
         }
+        mg_end(m, &gen, emitted);
         if (cancelled) {
             coli_serve_write_error(stdout, command.id, "CANCELLED");
             coli_serve_command_dispose(&command);
             continue;
         }
-        double wall = now_s() - started;
+        const double now = now_s(), wall = now - started, dec = now - rq.decode0;   /* the turn; its decode, for tok_s */
         uint64_t th = m->hits - hits0, tm = m->miss - miss0;
-        ColiServeDone done = { emitted, wall > 0 ? emitted / wall : 0.0,
+        ColiServeDone done = { emitted, dec > 0 ? emitted / dec : 0.0,
                                (th + tm) ? 100.0 * th / (double)(th + tm) : 0.0, rss_gb(), n_prompt, limited };
-        coli_serve_write_done(stdout, command.id, &done);
+        coli_serve_write_done_cached(stdout, command.id, &done, rq.cached_tokens);
         serve_line("PROF %.3f %d %d %.3f %.3f %.3f %.3f %.3f %llu\n", wall, n_prompt, emitted,
                    m->t_disk - disk0, 0.0, m->t_expert - expert0, m->t_attn - attn0, 0.0,
                    (unsigned long long)(m->forwards - fw0));
+        /* the conversation as the turn left it, for its next turn after another took the slot (one
+         * of COLI_PARK_MIN tokens at least) */
+        if (command.logprobs == 0) {
+            const char *mn = getenv("COLI_PARK_MIN");
+            const int least = mn && atoi(mn) > 0 ? atoi(mn) : 1024;
+            if (m->pos >= least && m->kvp.len == m->pos) mimo_ps_save(m, m->kvp.fed, m->pos);
+        }
         serve_hits(m);
         serve_emap(m);
         XT(report)("turn", m->hits, m->miss);   /* the Vulkan tier's line, when it runs */
 #ifdef COLI_VULKAN
         mc_report(m, "turn");
 #endif
+#ifdef COLI_CUDA
+        mcu_report("turn");
+#endif
         coli_serve_command_dispose(&command);
     }
+    coli_ps_report(&g_mimo_ps);
     free(ids); free(logits); free(pending);
 }
 
@@ -2933,7 +3452,7 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *dir) {
  * asked for Vulkan and quietly stayed on the CPU says so. */
 static void vk_report(const Model *m) {
 #ifdef COLI_CUDA
-    if (xt_cuda()) { cut_report("run", m->hits, m->miss); cud_report("mimo"); return; }
+    if (xt_cuda()) { cut_report("run", m->hits, m->miss); cud_report("mimo"); mcu_report("run"); return; }
 #endif
 #ifdef COLI_VULKAN
     if (!g_vk_ready) return;
@@ -2966,6 +3485,7 @@ static int is_dir(const char *path) {
 }
 
 int main(int argc, char **argv) {
+    coli_env_sycl_aliases();   /* a SYCL build: COLI_SYCL<x> is read as COLI_CUDA<x>; first, before the OpenMP re-exec */
 #if defined(COLI_CUDA) && defined(COLI_VULKAN)
     {   /* A build with both backends runs on Vulkan, the same card, when CUDA was asked for
          * (COLI_CUDA=1) and COLI_VULKAN was not set: the dense chain runs a layer's work on the card in one
@@ -2980,6 +3500,8 @@ int main(int argc, char **argv) {
     }
 #endif
     coli_omp_tune_threads("mimo");
+    coli_env_check(CE_MIMO, "mimo");
+    coli_env_dump(CE_MIMO, "mimo");
     /* Two ways in. The gateway: SNAP=<dir> mimo <cap>, SERVE=1. By hand and in
      * the tests: mimo <dir> [--ids "..." | --prompt "..."] [--ngen N] [--cap N]. */
     const char *dir = getenv("SNAP");
@@ -3078,6 +3600,16 @@ int main(int argc, char **argv) {
                 g_mimo_cu = 1;
                 xt_use_cuda(1);
                 g_mimo_cud = cud_open("mimo", coli_cuda_device_at(0), mimo_cu_dense_bytes(m));
+                /* the chain (mimo_cuchain.h) runs where the dense part went up whole: the tier leaves its mirrors' room */
+                if (g_mimo_cud && g_mimo_cud >= mimo_cu_dense_bytes(m)) mcu_decide(m);
+                else if (g_cud.on) fprintf(stderr, "[CUDA] mimo chain: the dense part does not fit the card whole (%.2f GB); the per-matrix path\n",
+                                           mimo_cu_dense_bytes(m) / 1e9);
+                mcu_dho_start(m);   /* the chain's matrices up now and their host copies dropped, before the tier sizes its host pool */
+                /* the CUDA tier's partial promotions (vk_tier.c): the host pool holds part of the experts, and up to 4 a
+                 * forward that the card read from it or the CPU computed move up to the card, each victim copied down into
+                 * the place left. MiMo-V2.6 Flash Q2_K_S on an RTX PRO 4000: the decode about a tenth faster, a 2832-token
+                 * prompt 107.5 -> 95.5 s. COLI_VK_TIER_PROMOTE_PARTIAL=0 keeps them off. */
+                if (!getenv("COLI_VK_TIER_PROMOTE_PARTIAL")) setenv("COLI_VK_TIER_PROMOTE_PARTIAL", "4", 1);
                 vk_tier_start(m);
                 if (!cut_ready()) { xt_use_cuda(0); g_mimo_cu = 0; g_cud.on = 0; }
             }
@@ -3127,6 +3659,10 @@ int main(int argc, char **argv) {
     int image_rows = 0;
     if (image_path) {
         if (!g_vision) { fprintf(stderr, "[mimo] --image: this container has no vision tower\n"); return 2; }
+        if (grid_h < 2 || grid_w < 2 || grid_h % 2 || grid_w % 2) {   /* vision_run merges 2x2 patches (#3487) */
+            fprintf(stderr, "[mimo] --grid %d %d: each side must be even and at least 2\n", grid_h, grid_w);
+            return 2;
+        }
         size_t want = (size_t)grid_h * grid_w * g_vision->patch_in;
         float *patches = xmalloc(want * sizeof(float), "patches");
         FILE *f = fopen(image_path, "rb");
@@ -3142,6 +3678,7 @@ int main(int argc, char **argv) {
         }
         image = vision_run(m, patches, grid_h, grid_w, &image_rows);
         free(patches);
+        if (!image) { fprintf(stderr, "[mimo] --image: the vision tower gave no rows for the %dx%d grid\n", grid_h, grid_w); return 2; }
     }
     ImageRows img = { image, image_rows };
     double tp = now_s();
@@ -3159,8 +3696,10 @@ int main(int argc, char **argv) {
     double td = now_s();
     int produced = 0;
     char piece[512];
+    static MimoGen mg;   /* MTP drafts when the chain has MTP layers on the card */
+    mg_begin(m, &mg, logits);
     for (int g = 0; g < ngen; g++) {
-        int token = sample(logits, c->vocab, temperature, 1.0f);
+        int token = sample(mg.cur, c->vocab, temperature, 1.0f);
         int stop = 0;
         for (int i = 0; i < n_eos; i++) stop |= token == eos[i];
         if (have_tok && !ids_text) {
@@ -3170,8 +3709,9 @@ int main(int argc, char **argv) {
         fflush(stdout);
         produced++;
         if (stop && have_tok && !ids_text) break;
-        if (g + 1 < ngen) prefill(m, &token, 1, logits, NULL, NULL, NULL);
+        if (g + 1 < ngen) mg_feed(m, &mg, token);
     }
+    mg_end(m, &mg, produced);
     printf("\n");
     fflush(stdout);
     double decode_s = now_s() - td;

@@ -28,6 +28,14 @@
 #include <atomic>
 #include <chrono>
 
+#ifdef _WIN32
+/* MSVC has no POSIX setenv/unsetenv */
+static int setenv(const char *name, const char *value, int overwrite) {
+    (void)overwrite; return _putenv_s(name, value);
+}
+static int unsetenv(const char *name) { return _putenv_s(name, ""); }
+#endif
+
 static int fails;
 static void ck(int ok, const char *what) { if (ok) { printf("  ok   %s\n", what); return; } printf("  FAIL %s\n", what); fails++; }
 static float frand(unsigned *s) { *s = *s * 1664525u + 1013904223u; return ((*s >> 8) & 0xFFFF) / 65535.f * 2.f - 1.f; }
@@ -126,7 +134,7 @@ static void ref_dnconv(const float *in, const float *w, float *ring, float *out,
 static float softplus(float x) { if (x > 20.f) return x; float e = expf(x); return e < 1e-4f ? e - 0.5f * e * e : logf(1.f + e); }
 static void ref_dnrec(int KD, const float *cv, const float *ab, const float *z, float *st, const float *prm, float *y, float *snap, const CcDnRec *p) {
     for (int h = 0; h < p->VH; h++) {
-        int kh = h / (p->VH / p->KH); float *S = st + p->st_off + h * KD * p->VD;
+        int kh = (p->flags & 4) ? h % p->KH : h / (p->VH / p->KH); float *S = st + p->st_off + h * KD * p->VD;
         float alog = prm[p->prm_off + h], dtb = prm[p->prm_off + p->VH + h]; const float *nw = prm + p->prm_off + 2 * p->VH;
         for (int s = 0; s < p->S; s++) {
             const float *cb = cv + p->cv_off + s * p->cv_row; float qn[256], kn[256], qa = 0.f, ka = 0.f;
@@ -134,7 +142,7 @@ static void ref_dnrec(int KD, const float *cv, const float *ab, const float *z, 
             float qsc = 1.f / sqrtf(qa + 1e-6f) * p->qscale, ksc = 1.f / sqrtf(ka + 1e-6f);
             for (int k = 0; k < KD; k++) { qn[k] *= qsc; kn[k] *= ksc; }
             float bv = ab[p->b_off + s * p->b_row + h], av = ab[p->a_off + s * p->a_row + h];
-            float beta = 1.f / (1.f + expf(-bv)), decay = expf(-expf(alog) * softplus(av + dtb));
+            float beta = 1.f / (1.f + expf(-bv)), decay = expf(((p->flags & 2) ? alog : -expf(alog)) * softplus(av + dtb));
             float o[128], ms = 0.f;
             for (int v = 0; v < p->VD; v++) {
                 float vin = cb[2 * p->Ktot + h * p->VD + v], kvs = 0.f;
@@ -165,6 +173,8 @@ static void ref_ew(float *Y, const float *A, const float *B, const float *Cc, co
         else if (p->op == 7) Y[p->y_off + i] = A[p->a_off + i] * p->fc;
         else if (p->op == 8) Y[p->y_off + i] = A[p->a_off + i] + E[p->e_off + i % p->D] * B[p->b_off + i];
         else if (p->op == 12) Y[p->y_off + i] = A[p->a_off + i] * sig(B[p->b_off + i / p->D]);
+        else if (p->op == 10) { int d = i % p->D; Y[p->y_off + i] = E[p->e_off + d] * A[p->a_off + i] + Cc[p->c_off + d] * B[p->b_off + i]; }
+        else if (p->op == 15) { float v = A[p->a_off + i]; Y[p->y_off + i] = v > 0.f ? v * v : 0.f; }
     }
 }
 
@@ -208,7 +218,6 @@ static void ref_ple(const float *keys, float *hyp, const float *val, const float
             float rk = 1.f / sqrtf(a / (float)p->H + p->eps), rq = 1.f / sqrtf(b / (float)p->H + p->eps), dt = 0.f;
             for (int d = 0; d < p->H; d++) dt += (keys[kb + d] * rk * (1.f + prm[wk + d])) * (hyp[hb + d] * rq * (1.f + prm[wq + d]));
             float dot = dt / sqrtf((float)p->H), shaped = (dot > 0.f ? 1.f : dot < 0.f ? -1.f : 0.f) * sqrtf(fmaxf(fabsf(dot), 1e-6f));
-            if (dot == 0.f) shaped = sqrtf(1e-6f);
             float gt = sig(shaped), c3 = 0.f;
             for (int d = 0; d < p->H; d++) { float u = gt * val[vb + d]; gated[s * W + k * p->H + d] = u; c3 += u * u; }
             float rc = 1.f / sqrtf(c3 / (float)p->H + p->eps);
@@ -356,6 +365,66 @@ static void prompt_rows_one_pass_long(void) {
         T->free(khb); T->free(vhb); T->free(o16);
     }
     T->free(qb); T->free(kb); T->free(vb); T->free(ob);
+}
+
+/* cc_attn_fk's 16-byte staging (cc_fa_stage16), where cc_attn_fk takes a prompt chunk: sm_70,
+ * or COLI_CUDA_CHAIN_FLASH2=0 from sm_75 (cc_attn_f2 takes it otherwise, and this says so).
+ * The same chunk as above: K and V 16-byte aligned take the staging, the same K and V one
+ * element further on take the scalar loop, and the two give the same bits, from a float32
+ * cache (four floats a load, rounded: values that are not float16 numbers, so the rounding
+ * shows) and from a float16 one (eight halves a load, copied). Four rows against the
+ * reference. (The float16 cache against the float32 one, on this path too: the test above.) */
+static void prompt_rows_16byte_staging(void) {
+#if defined(__HIP__) || defined(__HIP_PLATFORM_AMD__)
+    printf("  (16-byte staging: no cc_attn_fk on HIP)\n");
+#else
+    int dev = 0, ma = 0, mi = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev);
+    const char *f2 = getenv("COLI_CUDA_CHAIN_FLASH2");
+    if (ma < 7 || (ma * 10 + mi >= 75 && !(f2 && *f2 == '0'))) {
+        printf("  (16-byte staging: no cc_attn_fk for a prompt chunk on sm_%d%d; COLI_CUDA_CHAIN_FLASH2=0 runs it from sm_75)\n", ma, mi);
+        return;
+    }
+    const int H = 16, KV = 2, hd = 256, S = 2043, pos = 6144, cap = 8384, qdim = 2 * hd, k_off = 32;
+    const size_t nkv = (size_t)k_off + 1 + (size_t)KV * cap * hd, n = (size_t)S * H * hd;
+    std::vector<float> q = rnd((size_t)S * H * qdim, 71), kc = rnd(nkv, 72), vc = rnd(nkv, 73), kc1(nkv), vc1(nkv);
+    memcpy(kc1.data() + 1, kc.data(), (nkv - 1) * 4); memcpy(vc1.data() + 1, vc.data(), (nkv - 1) * 4);   /* one element on */
+    CcAttn p = {S, H, KV, hd, pos, cap, 0, H * qdim, qdim, hd, H * qdim, qdim, 1, 0, H * hd, 0, 0, 1.f / sqrtf((float)hd), k_off, k_off};
+    CcAttn p1 = p; p1.k_off = p1.v_off = k_off + 1;
+    auto finite = [](const std::vector<float> &v) { for (float x : v) if (!std::isfinite(x)) return false; return true; };
+    CcBuf *qb = up(q), *kb = up(kc), *vb = up(vc), *kb1 = up(kc1), *vb1 = up(vc1);
+    CcBuf *ob = T->buf(n * 4, CC_DEV), *ob1 = T->buf(n * 4, CC_DEV);
+    int ran = T->begin() && T->attn(qb, kb, vb, ob, qb, NULL, &p) && T->attn(qb, kb1, vb1, ob1, qb, NULL, &p1) && T->submit(1);
+    std::vector<float> o = down(ob, n), o1 = down(ob1, n);
+    ck(ran && finite(o) && !memcmp(o.data(), o1.data(), n * 4),
+       "16-byte staging, a float32 cache: H 16 KV 2 hd 256, 2043 rows after 6144: the scalar loop's bits");
+    double d = 0;
+    for (int r : {0, 1, 1024, 2042}) {   /* a row alone: one position more each */
+        CcAttn pr = p; pr.S = 1; pr.pos_base = pos + r; pr.q_off = r * p.q_row; pr.g_off = p.g_off + r * p.g_row; pr.o_off = 0;
+        std::vector<float> ref((size_t)H * hd);
+        ref_attn(q.data(), kc.data(), vc.data(), ref.data(), q.data(), NULL, &pr);
+        d = fmax(d, maxdiff(o.data() + (size_t)r * H * hd, ref.data(), ref.size()));
+    }
+    ck(ran && finite(o) && d < 1e-4, "and rows 0, 1, 1024 and 2042 within 1e-4 of the reference");
+    printf("  16-byte staging, rows 0, 1, 1024 and 2042: max |diff| %.2e\n", d);
+    if (T->size < offsetof(ColiCudaChainOps, copy_regions_h) + sizeof T->copy_regions_h || !T->kvh()) printf("  (no float16 cache here)\n");
+    else {
+        std::vector<uint16_t> kh(nkv), vh(nkv), kh1(nkv), vh1(nkv);
+        kv16_pack(kh.data(), kc.data(), (int64_t)nkv); kv16_pack(vh.data(), vc.data(), (int64_t)nkv);
+        kv16_pack(kh1.data(), kc1.data(), (int64_t)nkv); kv16_pack(vh1.data(), vc1.data(), (int64_t)nkv);
+        CcBuf *khb = T->buf(nkv * 2, CC_DEV), *vhb = T->buf(nkv * 2, CC_DEV), *khb1 = T->buf(nkv * 2, CC_DEV), *vhb1 = T->buf(nkv * 2, CC_DEV);
+        CcBuf *oh = T->buf(n * 4, CC_DEV), *oh1 = T->buf(n * 4, CC_DEV);
+        int ok = ran && khb && vhb && khb1 && vhb1 && oh && oh1 && T->begin() && T->write(khb, 0, kh.data(), nkv * 2) &&
+                 T->write(vhb, 0, vh.data(), nkv * 2) && T->write(khb1, 0, kh1.data(), nkv * 2) && T->write(vhb1, 0, vh1.data(), nkv * 2) &&
+                 T->attn_h(qb, khb, vhb, oh, qb, NULL, &p) && T->attn_h(qb, khb1, vhb1, oh1, qb, NULL, &p1) && T->submit(1);
+        std::vector<float> h = down(oh, n), h1 = down(oh1, n);
+        ck(ok && finite(h) && !memcmp(h.data(), h1.data(), n * 4), "16-byte staging, a float16 cache: the scalar loop's bits");
+        T->free(khb); T->free(vhb); T->free(khb1); T->free(vhb1); T->free(oh); T->free(oh1);
+    }
+    T->free(qb); T->free(kb); T->free(vb); T->free(kb1); T->free(vb1); T->free(ob); T->free(ob1);
+#endif
 }
 
 /* the router's pick (chain_route.comp's rules: the lower expert on a tie, groups by their two best) */
@@ -514,6 +583,104 @@ static void bench_route(void) {
     T->free(lb); T->free(ib); T->free(wb);
 }
 
+/* ---- two staging banks: fetch_at, fetch_wait_at, fetch_done_at -------------------------------------- */
+/* What the forty-row staging test hands over: experts 1 and 5 (k 0 and 1) as planar blocks in host memory, the table of
+ * the residents, two banks of st bytes in one DEV buffer (a weight block of mb bytes, the scales of nsc floats from wa in
+ * a bank), the rows with their routes, and the reference of the MoE on them. */
+struct StageCase {
+    uint8_t *hw[2][3]; float *hs[2][3];
+    size_t mb, nsc, wa, st;
+    CcBuf *banks;
+    std::vector<CcExpert> tab;
+    CcMoe moe;
+    CcBuf *x, *ids, *w, *hid;
+    int rows, D;
+    const std::vector<float> *ref; double scale;
+};
+/* expert k in bank `at` of the table entry xp, and the copies that put it there */
+static void stage_expert(const StageCase &c, int k, int at, CcExpert &xp, std::vector<CcFetch> &f) {
+    const char *g = (const char *)T->dev_addr(c.banks) + at * c.st;
+    xp.g = g; xp.u = g + c.mb; xp.d = g + 2 * c.mb;
+    xp.gs = (const float *)(g + c.wa); xp.us = xp.gs + c.nsc; xp.ds = xp.gs + 2 * c.nsc; xp.planar = 1;
+    for (int j = 0; j < 3; j++) {
+        f.push_back({c.hw[k][j], at * c.st + j * c.mb, c.mb});
+        f.push_back({c.hs[k][j], at * c.st + c.wa + j * c.nsc * 4, c.nsc * 4});
+    }
+}
+/* whether the n bytes at dev are those at want: the copy that writes them has landed. A stream's copies land in order, so
+ * the last block of a fetch says the whole fetch. Polled; five seconds only keep a broken run from hanging. */
+static int landed(const char *dev, const void *want, size_t n) {
+    std::vector<unsigned char> got(n);
+    auto t0 = std::chrono::steady_clock::now();
+    do {
+        cudaMemcpy(got.data(), dev, n, cudaMemcpyDeviceToHost);
+        if (!memcmp(got.data(), want, n)) return 1;
+        std::this_thread::yield();
+    } while (std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+    return 0;
+}
+struct ThreeLayers { int ok, b_landed, c_over_a; double err[3]; };
+/* Three layers on two banks: A's expert 1 in bank `first`, B's expert 5 in the other bank, C's expert 5 in bank `first`
+ * again, the MoE of each on the rows. The banks are zeroed first, so what the host sees land is this run's. The frame's
+ * compute is held at a flag the host raises, so what the copy stream does meanwhile can be seen: B's copy lands while A is
+ * still unread. With done_first, A's MoE is followed by fetch_done_at(first) as the engine does and C's copy waits for it;
+ * without it C's copy goes on to A's bank at once, and the host waits for that to land before it lets A read (the
+ * counter-proof: A must then come out wrong). */
+static ThreeLayers three_layers(StageCase &c, int first, int done_first) {
+    ThreeLayers r = {};
+    const int other = 1 - first;
+    std::vector<CcExpert> t[3] = {c.tab, c.tab, c.tab};
+    std::vector<CcFetch> f[3];
+    stage_expert(c, 0, first, t[0][2 + 1], f[0]);
+    stage_expert(c, 1, other, t[1][2 + 5], f[1]);
+    stage_expert(c, 1, first, t[2][2 + 5], f[2]);
+    CcBuf *tb[3], *yb[3], *gate = T->buf(64, CC_UP);
+    size_t yn = (size_t)c.rows * c.D;
+    int ok = gate != NULL;
+    for (int l = 0; l < 3; l++) { tb[l] = T->buf(t[l].size() * sizeof(CcExpert), CC_DEV); yb[l] = T->buf(yn * 4, CC_DEV); ok = ok && tb[l] && yb[l]; }
+    ok = ok && T->begin() && T->zero(c.banks, 0, 2 * c.st / 4);
+    for (int l = 0; l < 3 && ok; l++) ok = T->write(tb[l], 0, t[l].data(), t[l].size() * sizeof(CcExpert));
+    ok = ok && T->submit(1);
+    volatile unsigned *flag = ok ? (volatile unsigned *)T->ptr(gate) : NULL;
+    if (flag) *flag = 0;
+    ok = ok && T->begin() && T->fetch_at(c.banks, f[0].data(), (int)f[0].size(), first) && T->fetch_at(c.banks, f[1].data(), (int)f[1].size(), other) &&
+         T->wait_host(gate, 0, 1) &&
+         T->fetch_wait_at(first) && T->moe(tb[0], c.x, c.ids, c.w, c.hid, yb[0], NULL, &c.moe) && (!done_first || T->fetch_done_at(first)) &&
+         T->fetch_at(c.banks, f[2].data(), (int)f[2].size(), first) &&
+         T->fetch_wait_at(other) && T->moe(tb[1], c.x, c.ids, c.w, c.hid, yb[1], NULL, &c.moe) && T->fetch_done_at(other) &&
+         T->fetch_wait_at(first) && T->moe(tb[2], c.x, c.ids, c.w, c.hid, yb[2], NULL, &c.moe) && T->fetch_done_at(first);
+    if (flag) ok &= T->submit(0);
+    const char *base = ok ? (const char *)T->dev_addr(c.banks) : NULL;
+    size_t last = c.wa + 2 * c.nsc * 4;   /* the last block of an expert's copy: its down scales */
+    if (base) {
+        r.b_landed = landed(base + other * c.st + last, c.hs[1][2], c.nsc * 4);
+        if (!done_first) r.c_over_a = landed(base + first * c.st + last, c.hs[1][2], c.nsc * 4);
+    }
+    if (flag) { std::atomic_thread_fence(std::memory_order_seq_cst); *flag = 1; std::atomic_thread_fence(std::memory_order_seq_cst); }
+    r.ok = ok && T->finish();
+    for (int l = 0; l < 3; l++) r.err[l] = r.ok ? maxdiff(down(yb[l], yn).data(), c.ref->data(), yn) / c.scale : 1;
+    for (int l = 0; l < 3; l++) { T->free(tb[l]); T->free(yb[l]); }
+    T->free(gate);
+    return r;
+}
+/* the same test with each bank as the first and the third layer's: both banks' events gate a copy */
+static void test_two_banks(StageCase &c) {
+    char what[240];
+    for (int first = 0; first < 2; first++) {
+        ThreeLayers good = three_layers(c, first, 1);
+        if (good.err[0] >= 2e-3 || good.err[1] >= 2e-3 || good.err[2] >= 2e-3)
+            printf("  (two banks, first in %d: relative errors %.3g, %.3g, %.3g)\n", first, good.err[0], good.err[1], good.err[2]);
+        snprintf(what, sizeof what, "forty rows, three layers in two banks (the first and the third in bank %d): the other bank is copied while "
+                 "the first waits to be read, the third layer's copy waits for the first's fetch_done_at", first);
+        ck(good.ok && good.b_landed && good.err[0] < 2e-3 && good.err[1] < 2e-3 && good.err[2] < 2e-3, what);
+        ThreeLayers broken = three_layers(c, first, 0);
+        snprintf(what, sizeof what, "counter-proof: without fetch_done_at(%d) the third layer's copy lands on the first's bank before it is read "
+                 "(the check above fails)", first);
+        ck(broken.ok && broken.b_landed && broken.c_over_a && broken.err[0] >= 2e-3, what);
+    }
+    CcFetch one = {c.hw[0][0], 0, c.mb};
+    ck(!T->fetch_at(c.banks, &one, 1, 2) && !T->fetch_wait_at(2) && !T->fetch_done_at(-1), "a third bank refused");
+}
 int main(void) {
     int dev = 0;
     if (!coli_cuda_init(&dev, 1)) { printf("no CUDA device: skipped\n"); return 0; }
@@ -522,6 +689,7 @@ int main(void) {
     if (!T) return 1;
     ck(T->init(0), "a context on device 0");
     ck(T->ready() && !T->lost(), "ready, not lost");
+    ck(T->preload && T->preload() && T->ready() && !T->lost(), "the chain's and the backend's kernels loaded before their first launch");
     const char *be = getenv("COLI_CUDA_CHAIN_BENCH");
     if (be && !strcmp(be, "adec")) { bench_adec(); return 0; }
     if (be && !strcmp(be, "route")) { bench_route(); return 0; }
@@ -544,6 +712,25 @@ int main(void) {
         CcBuf *r = NULL;
         ck(T->reserve(&r, 64, CC_DEV) && T->bytes(r) >= 64 && T->reserve(&r, 32, CC_DEV) && T->bytes(r) >= 64 && T->reserve(&r, 4096, CC_DEV) && T->bytes(r) >= 4096, "reserve grows, never shrinks");
         T->free(d); T->free(u); T->free(dn); T->free(d2); T->free(r);
+    }
+    {   /* copies of up to 1 MiB by a kernel (cc_copy_k: no copy engine), past it by the engine, at
+         * offsets 16-byte aligned or not; scattered regions out of mapped memory by a kernel too */
+        const size_t N = ((size_t)1 << 18) + 1000;
+        std::vector<float> a = rnd(N, 71);
+        CcBuf *u = T->buf(N * 4, CC_UP), *d = T->buf(N * 4, CC_DEV), *dn = T->buf(N * 4, CC_DOWN), *d3 = T->buf(4096 * 4, CC_DEV);
+        int ok = u && d && dn && d3;
+        if (ok) memcpy(T->ptr(u), a.data(), N * 4);
+        ok = ok && T->begin() && T->copy(d, 0, u, 0, N) && T->copy(dn, 3, d, 5, 777) && T->copy(dn, 1000, d, 1000, (size_t)1 << 18) && T->submit(1);
+        int same = ok;
+        for (size_t i = 0; i < 777 && same; i++) same = ((const float *)T->ptr(dn))[3 + i] == a[5 + i];
+        for (size_t i = 0; i < ((size_t)1 << 18) && same; i++) same = ((const float *)T->ptr(dn))[1000 + i] == a[1000 + i];
+        ck(same, "1 MiB + 4000 bytes by the engine, 777 floats unaligned and 1 MiB by the kernel");
+        CcRegion rg[3] = {{7, 33, 5}, {200, 1, 13}, {50, 900, 3}};
+        std::vector<float> want(4096, 0.f);
+        for (auto &x : rg) memcpy(want.data() + x.dst, a.data() + x.src, x.n * 4);
+        ck(ok && T->begin() && T->zero(d3, 0, 4096) && T->copy_regions(d3, u, rg, 3) && T->submit(1) &&
+           maxdiff(down(d3, 4096).data(), want.data(), 4096) == 0, "scattered regions out of mapped memory");
+        T->free(u); T->free(d); T->free(dn); T->free(d3);
     }
     {   /* K rows into a head-major cache: a region per row and head, one kernel for the grid
          * (two regions or more, from a decode step's KV heads up to a prompt chunk); off the
@@ -590,6 +777,32 @@ int main(void) {
         ck(ok && maxdiff(down(db, n).data(), b.data(), n) == 0, "host_up: the bytes where they were sent");
         T->free(db); T->free(hb2);
     }
+    if (T->size >= offsetof(ColiCudaChainOps, host_up_n) + sizeof T->host_up_n && T->host_up_n) {
+        /* host_up_n: 96 pieces of a page-locked buffer, sizes 4 bytes to 11 KiB and apart, to places of a device
+         * buffer in another order, one call and one ticket; after a zero the frame recorded first */
+        const int np = 96; const size_t n = 1 << 18;
+        std::vector<float> b = rnd(n, 43);
+        CcBuf *db = T->buf(n * 4, CC_DEV), *hb2 = T->buf(n * 4, CC_UP);
+        int ok = db && hb2;
+        if (ok) memcpy(T->ptr(hb2), b.data(), n * 4);
+        float *dd = ok ? (float *)T->dev_addr(db) : NULL;
+        void *dst[np]; const void *src[np]; size_t by[np];
+        std::vector<float> want(n, 0.f);
+        for (int i = 0; i < np && ok; i++) {   /* piece i: floats [2730 i, +len) of the host buffer to the place of piece np-1-i */
+            const size_t len = 1 + (size_t)(i * 97) % 2730, from = (size_t)i * 2730, to = (size_t)(np - 1 - i) * 2730;
+            dst[i] = dd + to; src[i] = (const float *)T->ptr(hb2) + from; by[i] = len * 4;
+            for (size_t j = 0; j < len; j++) want[to + j] = b[from + j];
+        }
+        unsigned t = 0;
+        ok = ok && T->begin() && T->zero(db, 0, n) && T->host_up_n(dst, src, by, np, &t) && T->submit(1);
+        int landed = 0;
+        auto t0 = std::chrono::steady_clock::now();
+        while (ok && !landed && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5)) landed = T->host_up_done(t);
+        ck(ok && landed, "host_up_n: 96 copies in one call, their one ticket landed");
+        ck(ok && landed && maxdiff(down(db, n).data(), want.data(), n) == 0, "host_up_n: each piece where it was sent, after the frame's zero");
+        ck(!T->host_up_n(dst, src, by, 0, &t) && !T->host_up_n(NULL, src, by, 1, &t), "host_up_n: no copies, or none to, refused");
+        T->free(db); T->free(hb2);
+    }
     printf("matmul\n");
     {
         const int I = 96, O = 40, S = 3; unsigned s = 5;
@@ -608,6 +821,30 @@ int main(void) {
             std::vector<float> one((size_t)S * O);
             for (int r = 0; r < S; r++) { T->begin(); T->matmul(t, xb, 7 + (size_t)r * I, yb, 0, 1); T->submit(1); std::vector<float> yr = down(yb, O); memcpy(&one[(size_t)r * O], yr.data(), O * 4); }
             ck(maxdiff(y.data() + 3, one.data(), (size_t)S * O) == 0, "three rows at once are bit for bit the three one-row calls");
+        }
+        {   /* few outputs of long int8 rows (Qwen3.8's hyper-connection read, 10240 x 320): the inputs split
+             * (gemv_i8_sk), a verify's four rows each the bits of its one-row call, and the CPU's dot */
+            const int I5 = 10240, O5 = 320, S5 = 4;
+            std::vector<int8_t> q5((size_t)I5 * O5); for (auto &v : q5) v = (int8_t)(frand(&s) * 60);
+            std::vector<float> sc5(O5), x5 = rnd((size_t)S5 * I5, 19), r5((size_t)S5 * O5);
+            for (int o = 0; o < O5; o++) sc5[o] = 0.01f + 0.001f * (o % 7);
+            for (int r = 0; r < S5; r++) for (int o = 0; o < O5; o++) {
+                double a = 0; for (int i = 0; i < I5; i++) a += (double)x5[(size_t)r * I5 + i] * q5[(size_t)o * I5 + i]; r5[(size_t)r * O5 + o] = (float)(a * sc5[o]);
+            }
+            ColiCudaTensor *t5 = NULL;
+            CcBuf *x5b = up(x5), *y5b = T->buf((size_t)S5 * O5 * 4, CC_DEV), *y1b = T->buf((size_t)O5 * 4, CC_DEV);
+            int ok5 = coli_cuda_tensor_upload(&t5, q5.data(), sc5.data(), 1, I5, O5, 0) && T->begin() && T->matmul(t5, x5b, 0, y5b, 0, S5) && T->submit(1);
+            std::vector<float> all5 = ok5 ? down(y5b, (size_t)S5 * O5) : std::vector<float>();
+            double mx5 = 0; for (float v : r5) mx5 = fmax(mx5, fabs(v));
+            ck(ok5 && maxdiff(all5.data(), r5.data(), r5.size()) < 1e-4 * mx5, "few outputs of long int8 rows, four rows: the CPU's dot");
+            int same5 = ok5;
+            for (int r = 0; r < S5 && same5; r++) {
+                same5 = T->begin() && T->matmul(t5, x5b, (size_t)r * I5, y1b, 0, 1) && T->submit(1);
+                if (same5) same5 = !memcmp(down(y1b, O5).data(), all5.data() + (size_t)r * O5, (size_t)O5 * 4);
+            }
+            ck(same5, "and each row the bits of its one-row call");
+            if (t5) coli_cuda_tensor_free(t5);
+            T->free(x5b); T->free(y5b); T->free(y1b);
         }
         {   /* a width the warp GEMV does not take (not a multiple of 16): the block kernel */
             const int I2 = 100; std::vector<int8_t> q2((size_t)I2 * O); for (auto &v : q2) v = (int8_t)(frand(&s) * 60);
@@ -667,7 +904,47 @@ int main(void) {
                 same = T->begin() && T->matmul(t4, xb4, (size_t)s * I4, yb1, 0, 1) && T->submit(1) &&
                        !memcmp(T->ptr(yb1), (const float *)T->ptr(yb4) + (size_t)s * O4, (size_t)O4 * 4);
             ck(same, "and each of its three rows the one-row call's bits");
+            {   /* a prompt chunk's 100 rows of it (f32_few_k, a block a row): each row the one-row call's bits */
+                const int S8 = 100;
+                std::vector<float> x8 = rnd((size_t)S8 * I4, 16);
+                CcBuf *xb8 = T->buf((size_t)S8 * I4 * 4, CC_DEV), *yb8 = T->buf((size_t)S8 * O4 * 4, CC_DOWN);
+                int ok8 = xb8 && yb8 && T->begin() && T->write(xb8, 0, x8.data(), x8.size() * 4) && T->matmul(t4, xb8, 0, yb8, 0, S8) && T->submit(1);
+                for (int r = 0; r < S8 && ok8; r += 11)   /* ten of them */
+                    ok8 = T->begin() && T->matmul(t4, xb8, (size_t)r * I4, yb1, 0, 1) && T->submit(1) &&
+                          !memcmp(T->ptr(yb1), (const float *)T->ptr(yb8) + (size_t)r * O4, (size_t)O4 * 4);
+                ck(ok8, "f32 rows, 4 outputs of 10240, a prompt chunk's 100 rows: each the one-row call's bits");   /* 11 matmuls */
+                T->free(xb8); T->free(yb8);
+            }
             coli_cuda_tensor_free(t4); T->free(xb4); T->free(yb4); T->free(yb1);
+        }
+        {   /* BF16 rows (a GGUF's type 30, fmt 130): a decode step's and a verify's rows (bd_gemv_bf16_k, each row
+             * the one-row call's bits), and a prompt chunk's (the f16 tiles), against the CPU's dot of the same weights */
+            const int I6 = 2560, O6 = 1000, S6 = 5, S7 = 70;
+            std::vector<float> x6 = rnd((size_t)S7 * I6, 23), wf = rnd((size_t)I6 * O6, 24);
+            std::vector<uint16_t> wb16((size_t)I6 * O6);
+            for (size_t k = 0; k < wb16.size(); k++) { uint32_t u; memcpy(&u, &wf[k], 4); wb16[k] = (uint16_t)(u >> 16); u = (uint32_t)wb16[k] << 16; memcpy(&wf[k], &u, 4); }
+            std::vector<float> r6((size_t)S7 * O6);
+            for (int s = 0; s < S7; s++) for (int o = 0; o < O6; o++) {
+                double a = 0; for (int i = 0; i < I6; i++) a += (double)x6[(size_t)s * I6 + i] * wf[(size_t)o * I6 + i]; r6[(size_t)s * O6 + o] = (float)a;
+            }
+            double mx = 0; for (float v : r6) mx = fmax(mx, fabs(v));
+            ColiCudaTensor *t6 = NULL;
+            CcBuf *xb6 = T->buf((size_t)S7 * I6 * 4, CC_DEV), *yb6 = T->buf((size_t)S7 * O6 * 4, CC_DOWN), *yb7 = T->buf((size_t)O6 * 4, CC_DOWN);
+            int ok6 = xb6 && yb6 && yb7 && coli_cuda_tensor_upload(&t6, wb16.data(), NULL, 130, I6, O6, 0) && T->begin() &&
+                      T->write(xb6, 0, x6.data(), x6.size() * 4) && T->matmul(t6, xb6, 0, yb6, 0, S6) && T->submit(1);
+            ck(ok6 && maxdiff((const float *)T->ptr(yb6), r6.data(), (size_t)S6 * O6) < 1e-3, "BF16 rows, a verify's 5 rows: the CPU's dot");
+            int same = ok6;
+            std::vector<float> five((const float *)T->ptr(yb6), (const float *)T->ptr(yb6) + (size_t)S6 * O6);
+            for (int s = 0; s < S6 && same; s++)
+                same = T->begin() && T->matmul(t6, xb6, (size_t)s * I6, yb7, 0, 1) && T->submit(1) &&
+                       !memcmp(T->ptr(yb7), five.data() + (size_t)s * O6, (size_t)O6 * 4);
+            ck(same, "and each of its rows the one-row call's bits");
+            int ok7 = ok6 && T->begin() && T->matmul(t6, xb6, 0, yb6, 0, S7) && T->submit(1);
+            double e7 = ok7 ? maxdiff((const float *)T->ptr(yb6), r6.data(), r6.size()) / mx : 1;
+            if (e7 >= 2e-3) printf("  (prompt matmul BF16: relative error %.3g)\n", e7);
+            ck(ok7 && e7 < 2e-3, "BF16 rows, a prompt chunk's 70 (the f16 tiles)");
+            if (t6) coli_cuda_tensor_free(t6);
+            T->free(xb6); T->free(yb6); T->free(yb7);
         }
         for (int shape = 0; shape < 3; shape++) {   /* and quant_matmul's bits (coli_cuda_matmul still runs it) */
             static const int sI[3] = {10240, 2048, 2048}, sO[3] = {4, 256, 1};
@@ -783,10 +1060,172 @@ int main(void) {
         ck(T->begin() && T->write(sb, 0, sel.data(), sel.size() * 4) && T->attn(qb, kb, vb, ob, NULL, sb, &ps) && T->submit(1) && maxdiff(down(ob, o.size()).data(), ref.data(), o.size()) < 1e-4, "a selection list, one row causal, no gate");
         T->free(qb); T->free(kb); T->free(vb); T->free(ob); T->free(sb);
     }
+    {   /* a prompt chunk's rows with selection lists, a block per kv head (cc_attn_gk, from 32 rows): each
+         * row the bits of that row alone (cc_attn_k), Qwen3.8's QSA shape (24 / 2 heads of 256, the gate) */
+        const int H = 24, KV = 2, hd = 256, qdim = 2 * hd, cap = 1200, pos_base = 700, S = 40, NS = 400, SR = NS + 1;
+        std::vector<float> q = rnd((size_t)S * H * qdim, 61), kc = rnd((size_t)KV * cap * hd, 62), vc = rnd((size_t)KV * cap * hd, 63);
+        std::vector<int> sel((size_t)S * SR);
+        for (int r = 0; r < S; r++) {
+            const int vis = pos_base + r + 1, c = r == 3 ? -1 : r % 5 == 0 ? 97 : NS;
+            sel[(size_t)r * SR] = c;
+            for (int i = 0; i < NS; i++) sel[(size_t)r * SR + 1 + i] = (int)(((long long)r * 131 + (long long)i * 37) % vis);
+        }
+        CcAttn p = {S, H, KV, hd, pos_base, cap, 0, H * qdim, qdim, hd, H * qdim, qdim, 1, 0, H * hd, 0, SR, 1.f / sqrtf((float)hd), 0, 0};
+        std::vector<float> o((size_t)S * H * hd), ref = o;
+        ref_attn(q.data(), kc.data(), vc.data(), ref.data(), q.data(), sel.data(), &p);
+        CcBuf *qb = up(q), *kb = up(kc), *vb = up(vc), *ob = T->buf(o.size() * 4, CC_DEV), *sb = T->buf(sel.size() * 4, CC_DEV);
+        setenv("COLI_CUDA_ATTN_SEL_TC", "0", 1);   /* cc_attn_gk: these lists are in no order, with repeats */
+        int ok = T->begin() && T->write(sb, 0, sel.data(), sel.size() * 4) && T->attn(qb, kb, vb, ob, qb, sb, &p) && T->submit(1);
+        std::vector<float> all = down(ob, o.size());
+        ck(ok && maxdiff(all.data(), ref.data(), o.size()) < 1e-4, "40 rows with selection lists, a block per kv head, against the reference");
+        CcBuf *o1 = T->buf((size_t)H * hd * 4, CC_DEV);
+        int same = 1;
+        setenv("COLI_CUDA_ATTN_DEC_SEL", "0", 1);   /* a row alone through cc_attn_k */
+        for (int r = 0; r < S && same; r++) {
+            CcAttn p1 = p; p1.S = 1; p1.pos_base = pos_base + r; p1.q_off = r * p.q_row; p1.g_off = p.g_off + r * p.g_row; p1.o_off = 0; p1.sel_off = r * SR;
+            std::vector<float> one;
+            same = T->begin() && T->attn(qb, kb, vb, o1, qb, sb, &p1) && T->submit(1);
+            if (same) { one = down(o1, (size_t)H * hd); same = !memcmp(one.data(), all.data() + (size_t)r * H * hd, (size_t)H * hd * 4); }
+        }
+        unsetenv("COLI_CUDA_ATTN_DEC_SEL");
+        ck(same, "each row the bits of that row alone (a block per query head, COLI_CUDA_ATTN_DEC_SEL=0)");
+        /* a verify's rows with their lists in blocks of positions (cc_attn_dec_k): 1 to 4 rows from row 3 on
+         * (row 3 without a list: its causal positions; row 5's list 97 long, the others 400), against the reference */
+        double worst = 0;
+        int okd = 1;
+        for (int S2 = 1; S2 <= 4 && okd; S2++) {
+            CcAttn p2 = p; p2.S = S2; p2.pos_base = pos_base + 3; p2.q_off = 3 * p.q_row; p2.g_off = p.g_off + 3 * p.g_row; p2.o_off = 0;
+            p2.sel_off = 3 * SR;
+            CcBuf *o2 = T->buf((size_t)S2 * H * hd * 4, CC_DEV);
+            okd = o2 && T->begin() && T->attn(qb, kb, vb, o2, qb, sb, &p2) && T->submit(1);
+            std::vector<float> got = okd ? down(o2, (size_t)S2 * H * hd) : std::vector<float>();
+            if (okd) { double d = maxdiff(got.data(), ref.data() + (size_t)3 * H * hd, (size_t)S2 * H * hd); if (d > worst) worst = d; }
+            T->free(o2);
+        }
+        ck(okd && worst < 1e-4, "a verify's rows with selection lists in blocks of positions, against the reference");
+        unsetenv("COLI_CUDA_ATTN_SEL_TC");
+        T->free(qb); T->free(kb); T->free(vb); T->free(ob); T->free(sb); T->free(o1);
+    }
+    {   /* a prompt chunk's rows with selection lists on the tensor cores (cc_attn_f2 with them, three warps
+         * for 12 query heads a kv head): lists in ascending order as cc_qsa writes them, blocks of four
+         * positions and the row's own last ones, a row without a list, short lists, key blocks no row of a
+         * block selects, 41 rows (a block of tokens cut short); against the reference, f16's error */
+        const int H = 24, KV = 2, hd = 256, qdim = 2 * hd, cap = 1600, pos_base = 1100, S = 41, NS = 520, SR = NS + 1;
+        std::vector<float> q = rnd((size_t)S * H * qdim, 71), kc = rnd((size_t)KV * cap * hd, 72), vc = rnd((size_t)KV * cap * hd, 73);
+        std::vector<int> sel((size_t)S * SR, 0);
+        for (int r = 0; r < S; r++) {
+            const int vis = pos_base + r + 1;
+            if (r == 5) { sel[(size_t)r * SR] = -1; continue; }   /* no list: every position up to the row's */
+            std::vector<int> pos;
+            const int want = r % 7 == 0 ? 37 : NS - 8;
+            for (int b = 0; b * 4 < vis - 4 && (int)pos.size() + 4 <= want; b++)   /* blocks of 4, two in five, more near the end */
+                if ((b * 2654435761u + (unsigned)r * 40503u) % 5 < 2 || b * 4 > vis - 200)
+                    for (int i = 0; i < 4; i++) pos.push_back(b * 4 + i);
+            for (int t = (vis - 4) / 4 * 4; t < vis && (int)pos.size() < want; t++) if (pos.empty() || t > pos.back()) pos.push_back(t);
+            sel[(size_t)r * SR] = (int)pos.size();
+            for (size_t i = 0; i < pos.size(); i++) sel[(size_t)r * SR + 1 + i] = pos[i];
+        }
+        CcAttn p = {S, H, KV, hd, pos_base, cap, 0, H * qdim, qdim, hd, H * qdim, qdim, 1, 0, H * hd, 0, SR, 1.f / sqrtf((float)hd), 0, 0};
+        std::vector<float> ref((size_t)S * H * hd);
+        ref_attn(q.data(), kc.data(), vc.data(), ref.data(), q.data(), sel.data(), &p);
+        CcBuf *qb = up(q), *kb = up(kc), *vb = up(vc), *ob = T->buf(ref.size() * 4, CC_DEV), *sb = T->buf(sel.size() * 4, CC_DEV);
+        int ok = qb && kb && vb && ob && sb && T->begin() && T->write(sb, 0, sel.data(), sel.size() * 4) && T->attn(qb, kb, vb, ob, qb, sb, &p) && T->submit(1);
+        const double d = ok ? maxdiff(down(ob, ref.size()).data(), ref.data(), ref.size()) : 1;
+        char what[160]; snprintf(what, sizeof what, "41 rows with ascending selection lists on the tensor cores, against the reference (|d| %.1e)", d);
+        ck(ok && d < 4e-3, what);
+        if (T->size >= offsetof(ColiCudaChainOps, copy_regions_h) + sizeof T->copy_regions_h && T->kvh()) {
+            /* and from float16 caches (a block per (row, kv head) over the row's own list, cc_attn_sg) */
+            std::vector<uint16_t> kh(kc.size()), vh(vc.size());
+            kv16_pack(kh.data(), kc.data(), (int64_t)kc.size()); kv16_pack(vh.data(), vc.data(), (int64_t)vc.size());
+            CcBuf *khb = T->buf(kh.size() * 2, CC_DEV), *vhb = T->buf(vh.size() * 2, CC_DEV), *oh = T->buf(ref.size() * 4, CC_DEV);
+            int okh = ok && khb && vhb && oh && T->begin() && T->write(khb, 0, kh.data(), kh.size() * 2) &&
+                      T->write(vhb, 0, vh.data(), vh.size() * 2) && T->attn_h(qb, khb, vhb, oh, qb, sb, &p) && T->submit(1);
+            const double dh = okh ? maxdiff(down(oh, ref.size()).data(), ref.data(), ref.size()) : 1;
+            snprintf(what, sizeof what, "the same rows from float16 caches, against the reference (|d| %.1e)", dh);
+            ck(okh && dh < 4e-3, what);
+            T->free(khb); T->free(vhb); T->free(oh);
+        }
+        if (T->size >= offsetof(ColiCudaChainOps, attn_q) + sizeof T->attn_q && T->attn_q && T->kvq) {
+            /* and over a kvq cache's codes as they are (attn_q): the bits of its float16 copies (mode 2) through attn_h */
+            setenv("COLI_CUDA_ATTN_SG", "2", 1);   /* attn_h's float16 copies through cc_attn_sg too */
+            const int bits[3][2] = {{4, 4}, {8, 4}, {8, 8}};
+            for (int bi = 0; bi < 3; bi++) {
+                const int kbits = bits[bi][0], vbits = bits[bi][1];
+                CcAttn pq = p; pq.has_gate = 0;
+                CcBuf *ka = T->buf(cc_kvq_bytes(KV, cap, hd, kbits), CC_DEV), *va = T->buf(cc_kvq_bytes(KV, cap, hd, vbits), CC_DEV);
+                CcBuf *kh = T->buf((size_t)KV * cap * hd * 2, CC_DEV), *vh = T->buf((size_t)KV * cap * hd * 2, CC_DEV);
+                CcBuf *oa = T->buf(ref.size() * 4, CC_DEV), *ob2 = T->buf(ref.size() * 4, CC_DEV);
+                const CcKvq put = {0, hd, KV, cap, cap, 0, 0, 0, 0, 0, hd, cap * hd, 0, 0, kbits, vbits};
+                const CcKvq rng = {2, hd, KV, cap, cap, 0, 0, 0, 0, cap, 0, 0, 0, 0, kbits, vbits};
+                int okq = ka && va && kh && vh && oa && ob2 && T->begin() && T->kvq(kb, vb, ka, va, NULL, NULL, NULL, NULL, &put) &&
+                          T->kvq(NULL, NULL, ka, va, kh, vh, NULL, NULL, &rng) && T->attn_h(qb, kh, vh, oa, NULL, sb, &pq);
+                /* attn_q: 1 launched, 0 failed, -1 not taken. Where attn_q_rows says 0 (a card before sm_80) it never takes
+                 * these rows and the caller reads the float16 copies: nothing to compare. Elsewhere -1 is a failure */
+                const int rq = okq ? T->attn_q(qb, ka, va, ob2, sb, &pq, kbits, vbits) : 0;
+                const int none = rq < 0 && T->size >= offsetof(ColiCudaChainOps, attn_q_rows) + sizeof T->attn_q_rows &&
+                                 T->attn_q_rows && !T->attn_q_rows();
+                okq = okq && (rq == 1 || none) && T->submit(1);
+                if (okq && none) {
+                    printf("  (attn_q not taken on this device: the %d-bit keys' and %d-bit values' codes check skipped)\n", kbits, vbits);
+                } else {
+                    const std::vector<float> A = okq ? down(oa, ref.size()) : std::vector<float>(), B = okq ? down(ob2, ref.size()) : std::vector<float>();
+                    snprintf(what, sizeof what, "the same rows over %d-bit keys and %d-bit values' codes: their float16 copies' bits", kbits, vbits);
+                    ck(okq && !memcmp(A.data(), B.data(), A.size() * 4), what);
+                }
+                T->free(ka); T->free(va); T->free(kh); T->free(vh); T->free(oa); T->free(ob2);
+            }
+            unsetenv("COLI_CUDA_ATTN_SG");
+        }
+        T->free(qb); T->free(kb); T->free(vb); T->free(ob); T->free(sb);
+    }
+    for (int over = 0; over < 2; over++) {   /* the same on Qwen4's shape (8 query heads a kv head): each block's union of
+        * selected positions packed (cc_sel_pack_k, cc_attn_f2_pk, COLI_CUDA_ATTN_SEL_PACK); over 1: short lists and every
+        * other row without one, so a block's union passes its room and that block walks the aligned keys instead */
+        const int H = 16, KV = 2, hd = 256, qdim = 2 * hd, cap = 1600, pos_base = 1100, S = 41, NS = over ? 40 : 520, SR = NS + 1;
+        std::vector<float> q = rnd((size_t)S * H * qdim, 81 + over), kc = rnd((size_t)KV * cap * hd, 83), vc = rnd((size_t)KV * cap * hd, 84);
+        std::vector<int> sel((size_t)S * SR, 0);
+        for (int r = 0; r < S; r++) {
+            const int vis = pos_base + r + 1;
+            if (r == 5 || (over && r % 2)) { sel[(size_t)r * SR] = -1; continue; }
+            std::vector<int> pos;
+            const int want = over ? NS : r % 7 == 0 ? 37 : NS - 8;
+            for (int b = 0; b * 4 < vis - 4 && (int)pos.size() + 4 <= want; b++)
+                if ((b * 2654435761u + (unsigned)r * 40503u) % 5 < 2 || b * 4 > vis - 200)
+                    for (int i = 0; i < 4; i++) pos.push_back(b * 4 + i);
+            for (int t = (vis - 4) / 4 * 4; t < vis && (int)pos.size() < want; t++) if (pos.empty() || t > pos.back()) pos.push_back(t);
+            sel[(size_t)r * SR] = (int)pos.size();
+            for (size_t i = 0; i < pos.size(); i++) sel[(size_t)r * SR + 1 + i] = pos[i];
+        }
+        CcAttn p = {S, H, KV, hd, pos_base, cap, 0, H * qdim, qdim, hd, H * qdim, qdim, 1, 0, H * hd, 0, SR, 1.f / sqrtf((float)hd), 0, 0};
+        std::vector<float> ref((size_t)S * H * hd);
+        ref_attn(q.data(), kc.data(), vc.data(), ref.data(), q.data(), sel.data(), &p);
+        CcBuf *qb = up(q), *kb = up(kc), *vb = up(vc), *ob = T->buf(ref.size() * 4, CC_DEV), *sb = T->buf(sel.size() * 4, CC_DEV);
+        int ok = qb && kb && vb && ob && sb && T->begin() && T->write(sb, 0, sel.data(), sel.size() * 4) && T->attn(qb, kb, vb, ob, qb, sb, &p) && T->submit(1);
+        const double d = ok ? maxdiff(down(ob, ref.size()).data(), ref.data(), ref.size()) : 1;
+        char what[200];
+        snprintf(what, sizeof what, "41 rows with selection lists at 8 query heads a kv head, the union packed%s, against the reference (|d| %.1e)",
+                 over ? " (a block past its room walks the aligned keys)" : "", d);
+        ck(ok && d < 4e-3, what);
+        if (ok && T->kvh()) {   /* a float16 cache of the same values (cc_attn_f2_pkp, the tiles pipelined): the float32 cache's bits */
+            std::vector<uint16_t> kh(kc.size()), vh(vc.size());
+            kv16_pack(kh.data(), kc.data(), (int64_t)kc.size()); kv16_pack(vh.data(), vc.data(), (int64_t)vc.size());
+            std::vector<float> o32 = down(ob, ref.size());
+            CcBuf *khb = T->buf(kh.size() * 2, CC_DEV), *vhb = T->buf(vh.size() * 2, CC_DEV), *o16 = T->buf(ref.size() * 4, CC_DEV);
+            const int ok16 = khb && vhb && o16 && T->begin() && T->write(khb, 0, kh.data(), kh.size() * 2) && T->write(vhb, 0, vh.data(), vh.size() * 2) &&
+                             T->attn_h(qb, khb, vhb, o16, qb, sb, &p) && T->submit(1);
+            ck(ok16 && !memcmp(o32.data(), down(o16, ref.size()).data(), ref.size() * 4), "  and from a float16 cache of the same values, the float32 cache's bits");
+            T->free(khb); T->free(vhb); T->free(o16);
+        }
+        T->free(qb); T->free(kb); T->free(vb); T->free(ob); T->free(sb);
+    }
     {   /* a decode's or a verify's rows over many positions: in blocks of positions (cc_attn_dec_k) */
         struct { int H, KV, hd, S, pos_base, cap, gate; } cs[] = {{16, 2, 256, 3, 2500, 3000, 1}, {4, 2, 32, 1, 140, 300, 1},
                                                                    {8, 8, 128, 4, 700, 800, 0}, {16, 2, 256, 6, 700, 800, 1},
-                                                                   {16, 2, 128, 6, 125, 300, 1}, {16, 2, 128, 6, 4093, 4200, 0}};
+                                                                   {16, 2, 128, 6, 125, 300, 1}, {16, 2, 128, 6, 4093, 4200, 0},
+                                                                   /* six and twelve query heads a kv head (Qwen3.8-27B): in
+                                                                    * blocks too, a kv head's heads a block */
+                                                                   {24, 4, 256, 1, 3000, 3100, 1}, {24, 4, 256, 4, 700, 800, 1},
+                                                                   {48, 4, 256, 3, 1500, 1600, 0}};
         for (auto &k : cs) {
             const int qdim = 2 * k.hd, k_off = 32;
             std::vector<float> q = rnd((size_t)k.S * k.H * qdim, 51), kc = rnd((size_t)k_off + (size_t)k.KV * k.cap * k.hd, 52),
@@ -821,7 +1260,12 @@ int main(void) {
     {   /* a prompt chunk's rows (COLI_CUDA_CHAIN_FLASH, 16 rows): the tensor cores where the device has them
          * (f16 Q, K and V: within 4e-3 of the reference), cc_attn_k elsewhere */
         struct { int H, KV, hd, S, pos_base, gate; } cs[] = {{4, 2, 64, 40, 0, 1}, {16, 2, 256, 70, 33, 1}, {8, 8, 128, 17, 200, 0},
-                                                              {16, 4, 128, 64, 0, 0}};
+                                                              {16, 4, 128, 64, 0, 0},
+                                                              /* six and twelve query heads a kv head (Qwen3.8-27B, Qwen3.8
+                                                               * without a selection list): three or six warps a block */
+                                                              {24, 4, 256, 70, 33, 1}, {24, 4, 256, 100, 0, 0}, {48, 4, 256, 37, 5, 1},
+                                                              /* MiMo-V2.6's full layers: 192-wide heads, 16 query heads a kv head */
+                                                              {64, 4, 192, 40, 300, 0}};
         for (auto &k : cs) {
             const int qdim = 2 * k.hd, cap = k.pos_base + k.S + 9, k_off = 32;
             std::vector<float> q = rnd((size_t)k.S * k.H * qdim, 51), kc = rnd((size_t)k_off + (size_t)k.KV * cap * k.hd, 52),
@@ -844,7 +1288,9 @@ int main(void) {
          * ring: the tensor cores where the device has them (within 4e-3 of the reference) */
         struct { int H, KV, hd, S, pos_base, win, ring; } cs[] = {{32, 4, 128, 300, 700, 129, 0}, {32, 4, 128, 90, 900, 129, 230},
                                                                   {16, 2, 256, 70, 300, 100, 0}, {8, 8, 64, 33, 0, 20, 0},
-                                                                  {32, 4, 128, 200, 0, 513, 0}};
+                                                                  {32, 4, 128, 200, 0, 513, 0},
+                                                                  /* MiMo-V2.6's windowed layers: 192-wide heads, a window of 128 */
+                                                                  {64, 8, 192, 70, 300, 128, 0}, {64, 8, 192, 40, 100, 128, 250}};
         for (auto &k : cs) {
             const int cap = k.ring ? k.ring : k.pos_base + k.S + 9, k_off = 32, so = 3;
             std::vector<float> q = rnd((size_t)k.S * k.H * k.hd, 71), kc = rnd((size_t)k_off + (size_t)k.KV * cap * k.hd, 72),
@@ -909,6 +1355,7 @@ int main(void) {
         }
     }
     prompt_rows_one_pass_long();
+    prompt_rows_16byte_staging();
     {   /* a float16 KV cache (kvh: attn_h, attn_wh, copy_regions_h): K and V of float16 values give
          * attn's bits from a float32 cache of the same values on every path: a decode's blocks by KV
          * head and by head, a prompt chunk on the tensor cores, a window with sinks, linear and in a ring */
@@ -972,6 +1419,17 @@ int main(void) {
         ck(T->begin() && T->dnconv(ib, wb, rb, ob, NULL, &p1) && T->submit(1) && maxdiff(down(ob, out.size()).data(), ro.data(), out.size()) < 1e-5 && maxdiff(down(rb, ring.size()).data(), rr.data(), ring.size()) == 0, "the other order, from the carried ring");
         T->free(ib); T->free(wb); T->free(rb); T->free(ob); T->free(sb);
     }
+    for (int order = 0; order < 2; order++) {   /* a prompt's rows (cc_dnconv_run_k: runs of 32, the last one short) */
+        const int CD = 512, CK = 4, S = 100, PD = CD + 16;
+        std::vector<float> in = rnd((size_t)S * PD, 57 + order), w = rnd((size_t)CD * CK, 59), ring = rnd((size_t)CD * (CK - 1), 60), out((size_t)S * CD), snap(4);
+        std::vector<float> rr = ring, ro = out, rs = snap;
+        CcDnConv p = {S, CD, CK, 0, PD, 0, CD, -1, order, 0, 0, 0};
+        ref_dnconv(in.data(), w.data(), rr.data(), ro.data(), rs.data(), &p);
+        CcBuf *ib = up(in), *wb = up(w), *rb = up(ring), *ob = T->buf(out.size() * 4, CC_DEV);
+        ck(T->begin() && T->dnconv(ib, wb, rb, ob, NULL, &p) && T->submit(1) && maxdiff(down(ob, out.size()).data(), ro.data(), out.size()) < 1e-5 &&
+           maxdiff(down(rb, ring.size()).data(), rr.data(), ring.size()) == 0, order ? "100 rows, the other order: outputs and the ring" : "100 rows: outputs and the ring");
+        T->free(ib); T->free(wb); T->free(rb); T->free(ob);
+    }
     if (T->size >= offsetof(ColiCudaChainOps, lfm3) + sizeof T->lfm3 && T->lfm3 && T->lfm3()) {   /* LFM3's gated convolution */
         const int CD = 200, CK = 7, S = 5;
         std::vector<float> in = rnd((size_t)S * 3 * CD, 54), w = rnd((size_t)CD * CK, 55), ring = rnd((size_t)CD * (CK - 1), 56), out((size_t)S * CD), snap((size_t)CD * (CK - 1));
@@ -1005,6 +1463,103 @@ int main(void) {
         ck(T->begin() && T->dnrec(KD, cb, bb, zb, sb, pb, yb, NULL, &p2) && T->submit(1) && maxdiff(down(yb, y.size()).data(), ry.data(), y.size()) < 1e-4 && maxdiff(down(sb, st.size()).data(), rst.data(), st.size()) < 1e-4, "the sigmoid gate, from the carried state");
         T->free(cb); T->free(bb); T->free(zb); T->free(sb); T->free(pb); T->free(yb); T->free(nb);
     }
+    /* a prompt chunk's rows in chunks of 32 on the tensor cores (cc_dntc_run, KD 128, no snapshot): a part chunk at the
+     * end, value heads in runs and tiled, A itself, two super-blocks of 2048 */
+    for (int it = 0; it < 3; it++) {
+        const int KD = 128, S = it == 0 ? 77 : it == 1 ? 300 : 2100, flags = it == 0 ? 0 : it == 1 ? 5 : 6;
+        const int VH = 8, KH = it == 1 ? 2 : 4, VD = 128, Ktot = KH * KD, CD = 2 * Ktot + VH * VD, vd = VH * VD;   /* 4 and 2 value heads a key head */
+        std::vector<float> cv = rnd((size_t)S * CD, 71 + it), ab = rnd((size_t)S * 2 * VH, 74 + it), z = rnd((size_t)S * vd, 77 + it),
+                           st = rnd((size_t)VH * KD * VD, 80 + it, 0.1f);
+        std::vector<float> prm(2 * VH + VD); unsigned s = 83 + it;
+        for (int h = 0; h < VH; h++) { prm[h] = -1.f + 0.5f * frand(&s); prm[VH + h] = 0.2f * frand(&s); }
+        for (int v = 0; v < VD; v++) prm[2 * VH + v] = 1.f + 0.2f * frand(&s);
+        std::vector<float> y((size_t)S * vd), rst = st, ry = y;
+        CcDnRec p = {S, VH, KH, VD, Ktot, 0, CD, 0, 2 * VH, VH, 2 * VH, 0, vd, 0, vd, -1, flags, 1e-6f, 1.f / sqrtf((float)KD), 0, 0, 0};
+        ref_dnrec(KD, cv.data(), ab.data(), z.data(), rst.data(), prm.data(), ry.data(), NULL, &p);
+        CcBuf *cb = up(cv), *bb = up(ab), *zb = up(z), *sb = up(st), *pb = up(prm), *yb = T->buf(y.size() * 4, CC_DEV);
+        char what[96];
+        snprintf(what, sizeof what, "KD 128: %d rows in chunks of 32, flags %d, %d value heads a key head, the state carried", S, flags, VH / KH);
+        const bool ok = T->begin() && T->dnrec(KD, cb, bb, zb, sb, pb, yb, NULL, &p) && T->submit(1);
+        const double dy = ok ? maxdiff(down(yb, y.size()).data(), ry.data(), y.size()) : 1e9, ds = ok ? maxdiff(down(sb, st.size()).data(), rst.data(), st.size()) : 1e9;
+        if (dy >= 1e-4 || ds >= 1e-4 || getenv("COLI_TEST_DNTC_DIFF")) printf("  outputs %.3g, state %.3g apart\n", dy, ds);
+        ck(ok && dy < 1e-4 && ds < 1e-4, what);
+        T->free(cb); T->free(bb); T->free(zb); T->free(sb); T->free(pb); T->free(yb);
+    }
+    /* a verify's rows with a copy after each (snap_n, the copies' addresses in a mapped table): one
+     * dispatch of the convolution and one of the recurrence give the bits of a dispatch a row (each
+     * ending on its row, snap_row 0), outputs, the carried state and ring, and every copy */
+    if (T->size >= offsetof(ColiCudaChainOps, dev_addr) + sizeof T->dev_addr && T->dev_addr) {
+        printf("dnconv and dnrec: a verify's copies in one dispatch\n");
+        const int KD = 128, S = 8, NS = 7, VH = 4, KH = 2, VD = 128, Ktot = KH * KD, CD = 2 * Ktot + VH * VD, vd = VH * VD, CK = 4, nh = CK - 1;
+        std::vector<float> in = rnd((size_t)S * CD, 91), w = rnd((size_t)CD * CK, 92), ring = rnd((size_t)CD * nh, 93);
+        std::vector<float> ab = rnd((size_t)S * 2 * VH, 94), z = rnd((size_t)S * vd, 95), st = rnd((size_t)VH * KD * VD, 96, 0.1f);
+        std::vector<float> prm(2 * VH + VD); unsigned sd = 97; for (int h = 0; h < VH; h++) { prm[h] = -1.f + 0.5f * frand(&sd); prm[VH + h] = 0.2f * frand(&sd); } for (int v = 0; v < VD; v++) prm[2 * VH + v] = 1.f + 0.2f * frand(&sd);
+        std::vector<float> out[2], ys[2], sts[2], rings[2], rs[2][NS], cs[2][NS];
+        for (int one = 0; one < 2; one++) {
+            CcBuf *ib = up(in), *wb = up(w), *rb = up(ring), *ob = T->buf((size_t)S * CD * 4, CC_DEV), *bb = up(ab), *zb = up(z), *sb = up(st), *pb = up(prm);
+            CcBuf *yb = T->buf((size_t)S * vd * 4, CC_DEV), *rsb[NS], *csb[NS], *tab = T->buf((size_t)2 * NS * 8 + 16, CC_UP);
+            for (int r = 0; r < NS; r++) { rsb[r] = T->buf((size_t)VH * KD * VD * 4, CC_DEV); csb[r] = T->buf((size_t)CD * nh * 4, CC_DEV); }
+            int ok = tab != NULL && T->begin();
+            if (one) {
+                unsigned long long *t = (unsigned long long *)T->ptr(tab) + 1;   /* at float 2: an offset into the table */
+                for (int r = 0; r < NS; r++) { t[r] = (unsigned long long)(uintptr_t)T->dev_addr(rsb[r]); t[NS + r] = (unsigned long long)(uintptr_t)T->dev_addr(csb[r]); }
+                CcDnConv cp = {S, CD, CK, 0, CD, 0, CD, -1, 0, 0, 0, 2 + 2 * NS, NS};
+                CcDnRec rp = {S, VH, KH, VD, Ktot, 0, CD, 0, 2 * VH, VH, 2 * VH, 0, vd, 0, vd, -1, 0, 1e-6f, 1.f / sqrtf((float)KD), 0, 2, 0, NS};
+                ok = ok && T->dnconv(ib, wb, rb, ob, tab, &cp) && T->dnrec(KD, ob, bb, zb, sb, pb, yb, tab, &rp);
+            } else
+                for (int r = 0; r < NS && ok; r++) {   /* the engines' segments: a row each, the last the rest */
+                    int s0 = r, len = r < NS - 1 ? 1 : S - s0;
+                    CcDnConv cp = {len, CD, CK, s0 * CD, CD, s0 * CD, CD, 0, 0, 0, 0, 0};
+                    CcDnRec rp = {len, VH, KH, VD, Ktot, s0 * CD, CD, s0 * 2 * VH, 2 * VH, VH + s0 * 2 * VH, 2 * VH, s0 * vd, vd, s0 * vd, vd, 0, 0, 1e-6f, 1.f / sqrtf((float)KD), 0, 0, 0};
+                    ok = T->dnconv(ib, wb, rb, ob, csb[r], &cp) && T->dnrec(KD, ob, bb, zb, sb, pb, yb, rsb[r], &rp);
+                }
+            ck(ok && T->submit(1), one ? "one dispatch each, seven copies" : "a dispatch a copy");
+            out[one] = down(ob, (size_t)S * CD); ys[one] = down(yb, (size_t)S * vd); sts[one] = down(sb, st.size()); rings[one] = down(rb, ring.size());
+            for (int r = 0; r < NS; r++) { rs[one][r] = down(rsb[r], (size_t)VH * KD * VD); cs[one][r] = down(csb[r], (size_t)CD * nh); }
+            T->free(ib); T->free(wb); T->free(rb); T->free(ob); T->free(bb); T->free(zb); T->free(sb); T->free(pb); T->free(yb); T->free(tab);
+            for (int r = 0; r < NS; r++) { T->free(rsb[r]); T->free(csb[r]); }
+        }
+        int same = out[0] == out[1] && ys[0] == ys[1] && sts[0] == sts[1] && rings[0] == rings[1];
+        for (int r = 0; r < NS; r++) same = same && rs[0][r] == rs[1][r] && cs[0][r] == cs[1][r];
+        ck(same, "the same bits: outputs, the state and the ring carried, the seven states and rings copied");
+    }
+#if !(defined(__HIP__) || defined(__HIP_PLATFORM_AMD__))
+    /* sm 7.0: cc_dnrec_dec_k's rows are the prompt path's (cc_dnprep_k, cc_dnrec_split_k, cc_dnnorm_k) bit for bit:
+     * eight rows in one call (the prompt path) against eight calls of one row (the decode kernel) */
+    {
+        int dev = 0, ma = 0, mi = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev);
+        const char *de = getenv("COLI_CUDA_DNREC_DEC"), *re = getenv("COLI_CUDA_DNREC_ROWS");
+        const char *se = getenv("COLI_CUDA_DNREC_SPLIT"), *fe = getenv("COLI_CUDA_DNREC_CFG");   /* the prompt path as dev runs it: split, 8 x 4 */
+        if (ma == 7 && mi == 0 && !(de && *de == '0') && !(re && *re == '0') && !(se && *se == '0') && !(fe && atoi(fe) != 84)) {
+            printf("dnrec: sm_70 decode rows\n");
+            const int KD = 128, S = 8, VH = 4, KH = 2, VD = 128, Ktot = KH * KD, CD = 2 * Ktot + VH * VD, vd = VH * VD;
+            std::vector<float> cv = rnd((size_t)S * CD, 111), ab = rnd((size_t)S * 2 * VH, 112), z = rnd((size_t)S * vd, 113), st = rnd((size_t)VH * KD * VD, 114, 0.1f);
+            std::vector<float> prm(2 * VH + VD); unsigned sd = 115; for (int h = 0; h < VH; h++) { prm[h] = -1.f + 0.5f * frand(&sd); prm[VH + h] = 0.2f * frand(&sd); } for (int v = 0; v < VD; v++) prm[2 * VH + v] = 1.f + 0.2f * frand(&sd);
+            for (int fl = 0; fl < 8; fl += 7) {   /* flags 0, and 7: the sigmoid gate, a GGUF's A, its tiled value heads */
+                std::vector<float> ys[2], sts[2];
+                for (int one = 0; one < 2; one++) {
+                    CcBuf *cb = up(cv), *bb = up(ab), *zb = up(z), *sb = up(st), *pb = up(prm), *yb = T->buf((size_t)S * vd * 4, CC_DEV);
+                    int ok = T->begin();
+                    if (!one) {
+                        CcDnRec p = {S, VH, KH, VD, Ktot, 0, CD, 0, 2 * VH, VH, 2 * VH, 0, vd, 0, vd, -1, fl, 1e-6f, 1.f / sqrtf((float)KD), 0, 0, 0, 0};
+                        ok = ok && T->dnrec(KD, cb, bb, zb, sb, pb, yb, NULL, &p);
+                    } else
+                        for (int r = 0; r < S && ok; r++) {
+                            CcDnRec p = {1, VH, KH, VD, Ktot, r * CD, CD, r * 2 * VH, 2 * VH, VH + r * 2 * VH, 2 * VH, r * vd, vd, r * vd, vd, -1, fl, 1e-6f, 1.f / sqrtf((float)KD), 0, 0, 0, 0};
+                            ok = T->dnrec(KD, cb, bb, zb, sb, pb, yb, NULL, &p);
+                        }
+                    ck(ok && T->submit(1), one ? "eight calls of one row" : "one call of eight rows");
+                    ys[one] = down(yb, (size_t)S * vd); sts[one] = down(sb, st.size());
+                    T->free(cb); T->free(bb); T->free(zb); T->free(sb); T->free(pb); T->free(yb);
+                }
+                ck(ys[0] == ys[1] && sts[0] == sts[1], fl ? "sm_70 decode rows, flags 7: the prompt path's bits" : "sm_70 decode rows: the prompt path's bits");
+            }
+        }
+    }
+#endif
     printf("ew\n");
     {
         const int R = 3, D = 40, C = 4, n = R * D;
@@ -1015,7 +1570,8 @@ int main(void) {
             {CC_EW_COMBINE, n, 1, 10, 1, 1.f, "COMBINE: the shared expert alone, no residual"}, {CC_EW_SWIGLU, n, 1, 0, 1, 1.f, "SWIGLU"},
             {CC_EW_HC_LOW, n, 1, 0, 1, 4.f, "HC_LOW"}, {CC_EW_HC_MIX, n, C, 0, 1, 4.f, "HC_MIX"}, {CC_EW_HC_INJ, n, 1, 0, 1, 4.f, "HC_INJ"},
             {CC_EW_HC_APPLY, R * C * D, C, 0, 1, 1.f, "HC_APPLY"}, {CC_EW_SCALE, n, 1, 0, 1, 0.25f, "SCALE"}, {CC_EW_GATE_ADD, n, 1, 0, 1, 1.f, "GATE_ADD"},
-            {CC_EW_HEADGATE, n, 1, 0, 1, 1.f, "HEADGATE (LFM3)"} };
+            {CC_EW_HEADGATE, n, 1, 0, 1, 1.f, "HEADGATE (LFM3)"}, {CC_EW_RESGATE, n, 1, 0, 1, 1.f, "RESGATE (Muse, Ergo)"},
+            {CC_EW_RELU2, n, 1, 0, 1, 1.f, "RELU2 (Ergo)"} };
         for (size_t k = 0; k < sizeof cases / sizeof *cases; k++) {
             CcEw p = {cases[k].op, cases[k].n, D, cases[k].C, cases[k].flags, cases[k].e_row, 0, 0, 0, 0, 0, cases[k].fc};
             std::vector<float> ref = y0;
@@ -1046,6 +1602,40 @@ int main(void) {
         ref_qsa(iq.data(), NULL, rpk.data(), NULL, rsc.data(), rsel.data(), &p2);
         ok = T->begin() && T->qsa(qb, NULL, pb, NULL, sb, lb, &p2) && T->submit(1) && T->read(lb, 0, got.data(), got.size() * 4);
         ck(ok && got[0] == -1 && got[selrow] == -1 && got[2 * selrow] == -1, "few positions: every row attends to all of them (-1)");
+        {   /* 1100 blocks (Qwen3.8's 4400 positions, budget 2048): of 37 keys and some zero ones, so many
+             * scores tie, the take-th among them; the device's select against the CPU's ranking */
+            const int NB = 1100, S3 = 2, B3 = 2048, nbm3 = NB + 4, sr3 = 1 + B3 + R - 1;
+            std::vector<float> kk = rnd((size_t)37 * ID, 94), pk3((size_t)nbm3 * ID, 0.f);
+            for (int b = 0; b < NB; b++) if (b % 11) for (int d = 0; d < ID; d++) pk3[(size_t)b * ID + d] = kk[(size_t)(b % 37) * ID + d];
+            std::vector<float> iq3 = rnd((size_t)S3 * (IQ + 1) * ID, 95), sc3((size_t)S3 * 2 * nbm3), rsc3 = sc3;
+            std::vector<int> sel3((size_t)S3 * sr3), rsel3 = sel3, got3(sel3.size());
+            CcQsa p3 = {1, ID, R, 0, 0, S3, NB * R + 1, B3, IQ, 0, (IQ + 1) * ID, nbm3, sr3, 1e-6f, 0, 0, 0, 0};
+            ref_qsa(iq3.data(), NULL, pk3.data(), NULL, rsc3.data(), rsel3.data(), &p3);
+            CcBuf *pb3 = up(pk3), *qb3 = up(iq3), *sb3 = T->buf(sc3.size() * 4, CC_DEV), *lb3 = T->buf(sel3.size() * 4, CC_DEV);
+            ok = T->begin() && T->qsa(qb3, NULL, pb3, NULL, sb3, lb3, &p3) && T->submit(1) && T->read(lb3, 0, got3.data(), got3.size() * 4);
+            same = 1; for (size_t i = 0; i < got3.size(); i++) if (got3[i] != rsel3[i]) same = 0;
+            ck(ok && same && rsel3[0] == B3 + 2 && rsel3[sr3] == B3 + 3, "1100 blocks of tied scores: the take-th key's blocks by index, then the tail, as the CPU ranks them");
+            T->free(pb3); T->free(qb3); T->free(sb3); T->free(lb3);
+        }
+        {   /* a prompt chunk's 70 rows (cc_qsa_score_t, tiles of 64 rows by 64 blocks), Qwen3.8's index heads (4 of 128):
+             * the same selections as a thread a (row, block) (COLI_CUDA_QSA_TILES=0) and as the CPU ranks them */
+            const int ID4 = 128, IQ4 = 4, S4 = 70, PB4 = 2000, B4 = 512, nbm4 = 600, sr4 = 1 + B4 + R - 1, NB4 = (PB4 + S4) / R;
+            std::vector<float> pk4 = rnd((size_t)nbm4 * ID4, 96), iq4 = rnd((size_t)S4 * (IQ4 + 1) * ID4, 97);
+            for (int b = NB4; b < nbm4; b++) for (int d = 0; d < ID4; d++) pk4[(size_t)b * ID4 + d] = 0.f;
+            std::vector<float> rsc4((size_t)S4 * 2 * nbm4);
+            std::vector<int> rsel4((size_t)S4 * sr4), t4(rsel4.size()), k4(rsel4.size());
+            CcQsa p4 = {1, ID4, R, 0, 0, S4, PB4, B4, IQ4, 0, (IQ4 + 1) * ID4, nbm4, sr4, 1e-6f, 0, 0, 0, 0};
+            ref_qsa(iq4.data(), NULL, pk4.data(), NULL, rsc4.data(), rsel4.data(), &p4);
+            CcBuf *pb4 = up(pk4), *qb4 = up(iq4), *sb4 = T->buf(rsc4.size() * 4, CC_DEV), *lb4 = T->buf(rsel4.size() * 4, CC_DEV);
+            ok = T->begin() && T->qsa(qb4, NULL, pb4, NULL, sb4, lb4, &p4) && T->submit(1) && T->read(lb4, 0, t4.data(), t4.size() * 4);
+            setenv("COLI_CUDA_QSA_TILES", "0", 1);
+            ok = ok && T->begin() && T->qsa(qb4, NULL, pb4, NULL, sb4, lb4, &p4) && T->submit(1) && T->read(lb4, 0, k4.data(), k4.size() * 4);
+            unsetenv("COLI_CUDA_QSA_TILES");
+            ck(ok && !memcmp(t4.data(), k4.data(), t4.size() * 4), "70 rows' selections in tiles: those of a thread a (row, block), to the bit");
+            same = 1; for (size_t i = 0; i < t4.size(); i++) if (t4[i] != rsel4[i]) same = 0;
+            ck(ok && same, "and as the CPU ranks them");
+            T->free(pb4); T->free(qb4); T->free(sb4); T->free(lb4);
+        }
         T->free(ib); T->free(wb); T->free(cb); T->free(pb); T->free(qb); T->free(sb); T->free(lb);
     }
     printf("ple\n");
@@ -1053,6 +1643,8 @@ int main(void) {
         const int S = 3, C = 4, H = 24, W = C * H, CK = 3, NG = 3, SL = (CK - 1) * NG;
         std::vector<float> keys = rnd((size_t)S * W, 101), hyp = rnd((size_t)S * W, 102), val = rnd((size_t)S * H, 103), prm = rnd(3 * W, 104, 0.2f);
         std::vector<float> conv = rnd((size_t)W * CK, 105, 0.5f), ring = rnd((size_t)2 * W * SL, 106), gated((size_t)S * W), normv((size_t)S * W);
+        for (int i = 0; i < H; i++) keys[i] = 0.f;
+        val[0] = 2.f;   /* stream 0 must pass exactly half */
         std::vector<float> rh = hyp, rg = gated, rn = normv, rr = ring;
         CcPle g = {0, S, C, H, CK, NG, 0, 0, 0, -1, 0, 1e-6f, 0, 0, 0};
         ref_ple(keys.data(), rh.data(), val.data(), prm.data(), rg.data(), rn.data(), NULL, NULL, &g);
@@ -1102,6 +1694,33 @@ int main(void) {
             ck(ok && same && wd < 1e-6, cs.what);
             T->free(lb); T->free(bb); T->free(ib); T->free(wb);
         }
+        {   /* the picks given (n_group -1, CC_ROUTE_GIVEN): a hash-routed layer's, their weights as coli_v4_route makes them */
+            const int S = 3, E = 256, K = 6, boff = 5;
+            CcRoute p = {S, E, K, 2, 2, E + 1, boff, 0, 1, K + 2, 3, K + 1, -1, 1, 1, 1.f, 1.5f, 0.f};
+            std::vector<float> l = rnd((size_t)2 + S * (E + 1), 777, 4.f);
+            std::vector<int> given((size_t)boff + S * K);
+            for (int r = 0; r < S; r++) for (int k = 0; k < K; k++) given[boff + r * K + k] = (r * 37 + k * 41 + 11) % E;
+            given[boff + K + 2] = -3;   /* a pick out of range: no weight */
+            CcBuf *lb = up(l), *gb = T->buf(given.size() * 4, CC_DEV), *ib = T->buf(((size_t)1 + S * (K + 2)) * 4, CC_DEV),
+                  *wb = T->buf(((size_t)3 + S * (K + 1)) * 4, CC_DEV);
+            int ok = T->begin() && T->write(gb, 0, given.data(), given.size() * 4) && T->route(lb, gb, ib, wb, &p) && T->submit(1);
+            std::vector<int> gi((size_t)1 + S * (K + 2)); std::vector<float> gw = down(wb, (size_t)3 + S * (K + 1));
+            T->read(ib, 0, gi.data(), gi.size() * 4);
+            int same = 1; double wd = 0;
+            for (int r = 0; r < S; r++) {
+                double sc[8], tot = 0;
+                for (int k = 0; k < K; k++) {
+                    const int g = given[boff + r * K + k], want = g >= 0 && g < E ? g : -1;
+                    same &= gi[1 + r * (K + 2) + k] == want;
+                    const double v = want < 0 ? 0 : l[2 + r * (E + 1) + want];
+                    sc[k] = want < 0 ? 0 : sqrt(v > 20 ? v : log1p(exp(v)));
+                    tot += sc[k];
+                }
+                for (int k = 0; k < K; k++) wd = fmax(wd, fabs(gw[3 + r * (K + 1) + k] - sc[k] / tot * 1.5));
+            }
+            ck(ok && same && wd < 1e-5, "sqrt(softplus), the picks given (a hash-routed layer's), their weights");
+            T->free(lb); T->free(gb); T->free(ib); T->free(wb);
+        }
     }
     printf("moe\n");
     {
@@ -1145,7 +1764,7 @@ int main(void) {
             CcBuf *yb = T->buf(((size_t)S * D + 8) * 4, CC_DEV), *hyb = up(hy, CC_UP);
             int ok = tb && pb && T->begin() && T->write(tb, 0, tab.data(), tab.size() * sizeof(CcExpert)) && T->write(pb, 0, part.data(), part.size() * sizeof(CcExpert)) &&
                      T->write(ib, 0, ids.data(), ids.size() * 4) && T->submit(1);
-            CcMoe m = {S, K, D, I, fmt, gs, 0, 3, 2, 4, D, 0, K, 0, K, 8, D, -1, E, 0};
+            CcMoe m = {S, K, D, I, fmt, gs, 0, 3, 2, 4, D, 0, K, 0, K, 8, D, -1, E, 0, 0, 0, 0, 0, 0.f, 0.f};
             ok = ok && T->begin() && T->moe(tb, xb, ib, wb, hb, yb, NULL, &m) && T->submit(1);
             std::vector<float> y = down(yb, (size_t)S * D + 8);
             double scale = 0; for (float v : ref_full) scale = fmax(scale, fabs(v));
@@ -1154,6 +1773,62 @@ int main(void) {
             ok = T->begin() && T->moe(pb, xb, ib, wb, hb, yb, hyb, &m1) && T->submit(0) && T->begin() && T->moe(pb, xb, ib, wb, hb, yb, hyb, &m2) && T->submit(1);
             y = down(yb, (size_t)S * D + 8);
             ck(ok && maxdiff(y.data() + 8, ref_part.data(), (size_t)S * D) < 2e-5 * scale + 1e-6, "two of the table's experts the host's: its rows plus the device's slots");
+            if (fmt == 2 || fmt == 4) {   /* Inkling-2's (CC_INK2_MOE): SiTU-GLU and each expert's scales outside its
+                                           * matrices against the reference, and the CUDA tier's int4 rows (planar 2:
+                                           * each nibble v + 8, cu_xb.cu) the bits of the backend's own */
+                const int caps = T->size >= offsetof(ColiCudaChainOps, ink2_caps) + sizeof T->ink2_caps && T->ink2_caps ? T->ink2_caps() : 0;
+                ck((caps & CC_INK2_MOE) != 0, "the backend takes Inkling-2's experts (CC_INK2_MOE)");
+                const size_t esc_off = (tab.size() * sizeof(CcExpert) + 255) / 256 * 256, tb2 = esc_off + tab.size() * 8;
+                std::vector<char> h0(tb2, 0), h2(tb2, 0);
+                memcpy(h0.data(), tab.data(), tab.size() * sizeof(CcExpert));
+                memcpy(h2.data(), tab.data(), tab.size() * sizeof(CcExpert));
+                std::vector<void *> own;
+                auto offset_copy = [&](const void *src, size_t bytes, const void **dst) {   /* the device's signed nibbles as v + 8 */
+                    std::vector<uint8_t> hb(bytes); void *d = NULL;
+                    if (cudaMemcpy(hb.data(), src, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) return 0;
+                    for (auto &v : hb) v ^= 0x88;
+                    if (cudaMalloc(&d, bytes) != cudaSuccess) return 0;
+                    own.push_back(d);
+                    if (cudaMemcpy(d, hb.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) return 0;
+                    *dst = d; return 1;
+                };
+                CcExpert *x2 = (CcExpert *)h2.data();
+                int okc = 1;
+                for (int e = 0; e < E && okc; e++) {
+                    okc = offset_copy(tab[2 + e].g, (size_t)I * D / 2, &x2[2 + e].g) && offset_copy(tab[2 + e].u, (size_t)I * D / 2, &x2[2 + e].u) &&
+                          offset_copy(tab[2 + e].d, (size_t)D * I / 2, &x2[2 + e].d);
+                    x2[2 + e].planar = 2;
+                }
+                float *e0 = (float *)(h0.data() + esc_off), *e2 = (float *)(h2.data() + esc_off);
+                for (int e = 0; e < E; e++) { e0[2 * (2 + e)] = e2[2 * (2 + e)] = 0.6f + 0.1f * e; e0[2 * (2 + e) + 1] = e2[2 * (2 + e) + 1] = 1.3f - 0.1f * e; }
+                const float ca = 6.f, cb = 8.f;
+                std::vector<float> rs((size_t)S * D, 0.f);
+                for (int s2 = 0; s2 < S; s2++) for (int k = 0; k < K; k++) {
+                    int e = ids[s2 * K + k]; if (e < 0) continue;
+                    const float *xr = x.data() + 4 + (size_t)s2 * D;
+                    std::vector<float> h(I);
+                    for (int o = 0; o < I; o++) {
+                        double g = 0, u = 0; for (int i = 0; i < D; i++) { g += xr[i] * G[e][(size_t)o * D + i]; u += xr[i] * U[e][(size_t)o * D + i]; }
+                        g *= e0[2 * (2 + e)]; u *= e0[2 * (2 + e)];
+                        h[o] = (float)(ca * tanh(g / ca) / (1 + exp(-g)) * cb * tanh(u / cb));
+                    }
+                    for (int o = 0; o < D; o++) { double v = 0; for (int i = 0; i < I; i++) v += h[i] * Dn[e][(size_t)o * I + i]; rs[(size_t)s2 * D + o] += (float)(w[s2 * K + k] * v * e0[2 * (2 + e) + 1]); }
+                }
+                double sc3 = 0; for (float v : rs) sc3 = fmax(sc3, fabs(v));
+                CcBuf *t0d = T->buf(tb2, CC_DEV), *t2d = T->buf(tb2, CC_DEV), *y2d = T->buf(((size_t)S * D + 8) * 4, CC_DEV);
+                CcMoe ms = m; ms.act = 1; ms.act_a = ca; ms.act_b = cb; ms.esc_off = (int)esc_off;
+                int oks = okc && t0d && t2d && y2d && T->begin() && T->write(t0d, 0, h0.data(), tb2) && T->write(t2d, 0, h2.data(), tb2) &&
+                          T->moe(t0d, xb, ib, wb, hb, yb, NULL, &ms) && T->moe(t2d, xb, ib, wb, hb, y2d, NULL, &ms) && T->submit(1);
+                std::vector<float> ya = down(yb, (size_t)S * D + 8), yz = down(y2d, (size_t)S * D + 8);
+                ck(oks && maxdiff(ya.data() + 8, rs.data(), (size_t)S * D) < 2e-5 * sc3 + 1e-6, "SiTU-GLU, the scales outside the matrices (Inkling-2's)");
+                ck(oks && !memcmp(ya.data() + 8, yz.data() + 8, (size_t)S * D * 4), "the CUDA tier's int4 rows (planar 2): the bits of the backend's own");
+                if (fmt == 2) {   /* int2's SiTU-GLU past a decode step's rows: refused, not a lost device (int4's: below) */
+                    CcMoe big = ms; big.S = CC_MOE_FRAME_ROWS + 1;
+                    ck(!T->moe(t0d, xb, ib, wb, hb, yb, NULL, &big) && T->ready(), "SiTU-GLU past a decode step's rows refused");
+                }
+                for (void *d : own) cudaFree(d);
+                T->free(t0d); T->free(t2d); T->free(y2d);
+            }
             {   /* a prompt chunk's rows (more than CC_MOE_FRAME_ROWS): sorted by expert, the tensor cores' GEMMs */
                 const int S2 = 40;
                 unsigned rs = 900 + fmt;
@@ -1171,7 +1846,7 @@ int main(void) {
                 double sc2 = 0; for (float v : rf) sc2 = fmax(sc2, fabs(v));
                 CcBuf *x2b = up(x2), *i2b = T->buf(ids2.size() * 4, CC_DEV), *w2b = up(w2), *h2b = T->buf(cc_moe_hid_floats(S2, K, D, I, E) * 4, CC_DEV);
                 CcBuf *y2b = T->buf((size_t)S2 * D * 4, CC_DEV), *hy2b = up(hy2, CC_UP);
-                CcMoe m2 = {S2, K, D, I, fmt, gs, 0, 3, 2, 0, D, 0, K, 0, K, 0, D, -1, E, 0};
+                CcMoe m2 = {S2, K, D, I, fmt, gs, 0, 3, 2, 0, D, 0, K, 0, K, 0, D, -1, E, 0, 0, 0, 0, 0, 0.f, 0.f};
                 int ok2 = T->begin() && T->write(i2b, 0, ids2.data(), ids2.size() * 4) && T->moe(tb, x2b, i2b, w2b, h2b, y2b, NULL, &m2) && T->submit(1);
                 double ef = ok2 ? maxdiff(down(y2b, (size_t)S2 * D).data(), rf.data(), (size_t)S2 * D) / sc2 : 1;
                 CcMoe a2 = m2, b2 = m2; a2.parts = 1; b2.parts = 2; b2.h_off = 0;
@@ -1180,6 +1855,79 @@ int main(void) {
                 if (ef >= 2e-3 || ep >= 2e-3) printf("  (prompt rows fmt %d: relative errors %.3g, %.3g)\n", fmt, ef, ep);
                 ck(ok2 && ef < 2e-3, "forty rows: the slots sorted by expert, their GEMMs, the sum in rank order");
                 ck(okp && ep < 2e-3, "forty rows, two experts the host's: its rows plus the device's slots");
+                if (fmt == 4) {   /* Inkling-2's SiTU-GLU and scales over the forty rows (CC_INK2_MOE_ROWS_I4): the f16 tiles
+                                   * against the reference, the CUDA tier's int4 rows (planar 2: each nibble v + 8) the
+                                   * bits of the signed ones */
+                    const int caps = T->size >= offsetof(ColiCudaChainOps, ink2_caps) + sizeof T->ink2_caps && T->ink2_caps ? T->ink2_caps() : 0;
+                    ck((caps & CC_INK2_MOE_ROWS_I4) != 0, "the backend takes int4 experts with Inkling-2's epilogue in a prompt chunk's rows");
+                    const size_t eo = (tab.size() * sizeof(CcExpert) + 255) / 256 * 256, tbb = eo + tab.size() * 8;
+                    std::vector<char> q0(tbb, 0), q2(tbb, 0);
+                    memcpy(q0.data(), tab.data(), tab.size() * sizeof(CcExpert));
+                    memcpy(q2.data(), tab.data(), tab.size() * sizeof(CcExpert));
+                    std::vector<void *> own2;
+                    auto offset_copy = [&](const void *src, size_t bytes, const void **dst) {
+                        std::vector<uint8_t> hb2(bytes); void *d = NULL;
+                        if (cudaMemcpy(hb2.data(), src, bytes, cudaMemcpyDeviceToHost) != cudaSuccess) return 0;
+                        for (auto &v : hb2) v ^= 0x88;
+                        if (cudaMalloc(&d, bytes) != cudaSuccess) return 0;
+                        own2.push_back(d);
+                        if (cudaMemcpy(d, hb2.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) return 0;
+                        *dst = d; return 1;
+                    };
+                    CcExpert *z2 = (CcExpert *)q2.data();
+                    int okc = 1;
+                    for (int e = 0; e < E && okc; e++) {
+                        okc = offset_copy(tab[2 + e].g, (size_t)I * D / 2, &z2[2 + e].g) && offset_copy(tab[2 + e].u, (size_t)I * D / 2, &z2[2 + e].u) &&
+                              offset_copy(tab[2 + e].d, (size_t)D * I / 2, &z2[2 + e].d);
+                        z2[2 + e].planar = 2;
+                    }
+                    float *f0 = (float *)(q0.data() + eo), *f2 = (float *)(q2.data() + eo);
+                    for (int e = 0; e < E; e++) { f0[2 * (2 + e)] = f2[2 * (2 + e)] = 0.6f + 0.1f * e; f0[2 * (2 + e) + 1] = f2[2 * (2 + e) + 1] = 1.3f - 0.1f * e; }
+                    const float ca = 6.f, cb = 8.f;
+                    std::vector<float> rg((size_t)S2 * D, 0.f);
+                    for (int s2 = 0; s2 < S2; s2++) for (int k = 0; k < K; k++) {
+                        int e = ids2[s2 * K + k]; if (e < 0) continue;
+                        const float *xr = x2.data() + (size_t)s2 * D;
+                        std::vector<float> h(I);
+                        for (int o = 0; o < I; o++) {
+                            double g = 0, u = 0; for (int i = 0; i < D; i++) { g += xr[i] * G[e][(size_t)o * D + i]; u += xr[i] * U[e][(size_t)o * D + i]; }
+                            g *= f0[2 * (2 + e)]; u *= f0[2 * (2 + e)];
+                            h[o] = (float)(ca * tanh(g / ca) / (1 + exp(-g)) * cb * tanh(u / cb));
+                        }
+                        for (int o = 0; o < D; o++) { double v = 0; for (int i = 0; i < I; i++) v += h[i] * Dn[e][(size_t)o * I + i]; rg[(size_t)s2 * D + o] += (float)(w2[s2 * K + k] * v * f0[2 * (2 + e) + 1]); }
+                    }
+                    double scg = 0; for (float v : rg) scg = fmax(scg, fabs(v));
+                    /* buffers of its own: the lanes' check below reads the forty rows' parts 1 in h2b and their sums in y2b */
+                    CcBuf *q0d = T->buf(tbb, CC_DEV), *q2d = T->buf(tbb, CC_DEV), *yqa = T->buf((size_t)S2 * D * 4, CC_DEV), *yqd = T->buf((size_t)S2 * D * 4, CC_DEV);
+                    CcBuf *hqd = T->buf(cc_moe_hid_floats(S2, K, D, I, E) * 4, CC_DEV);
+                    CcMoe mg = m2; mg.act = 1; mg.act_a = ca; mg.act_b = cb; mg.esc_off = (int)eo;
+                    int okg = okc && q0d && q2d && yqa && yqd && hqd && T->begin() && T->write(q0d, 0, q0.data(), tbb) && T->write(q2d, 0, q2.data(), tbb) &&
+                              T->moe(q0d, x2b, i2b, w2b, hqd, yqa, NULL, &mg) && T->moe(q2d, x2b, i2b, w2b, hqd, yqd, NULL, &mg) && T->submit(1);
+                    std::vector<float> ga = okg ? down(yqa, (size_t)S2 * D) : std::vector<float>((size_t)S2 * D, 0.f);
+                    std::vector<float> gz = okg ? down(yqd, (size_t)S2 * D) : std::vector<float>((size_t)S2 * D, 1.f);
+                    double eg = okg ? maxdiff(ga.data(), rg.data(), (size_t)S2 * D) / scg : 1;
+                    if (eg >= 2e-3) printf("  (prompt rows int4 SiTU-GLU: relative error %.3g)\n", eg);
+                    ck(okg && eg < 2e-3, "forty rows of int4 experts: SiTU-GLU, the scales outside the matrices (Inkling-2's)");
+                    ck(okg && !memcmp(ga.data(), gz.data(), (size_t)S2 * D * 4), "forty rows of the CUDA tier's int4 (planar 2): the bits of the signed rows");
+                    for (void *d : own2) cudaFree(d);
+                    T->free(q0d); T->free(q2d); T->free(yqa); T->free(yqd); T->free(hqd);
+                }
+                {   /* a prompt chunk's two lanes (CcMoe.lay_S): the forty rows' parts 1 above, then the sums of
+                     * rows 0..15 and 16..39 apart over that layout, each with its own rows' offsets */
+                    std::vector<float> yall = down(y2b, (size_t)S2 * D);
+                    const int r0 = 16;
+                    CcMoe la = b2, lb = b2;
+                    la.S = r0; la.lay_S = S2;
+                    lb.S = S2 - r0; lb.lay_S = S2; lb.lay_s0 = r0; lb.i_off = r0 * K; lb.w_off = r0 * K; lb.y_off = r0 * D; lb.h_off = r0 * D;
+                    CcBuf *y3b = T->buf((size_t)S2 * D * 4, CC_DEV);
+                    int okl = okp && y3b && T->begin() && T->moe(pb, x2b, i2b, w2b, h2b, y3b, hy2b, &la) && T->moe(pb, x2b, i2b, w2b, h2b, y3b, hy2b, &lb) && T->submit(1);
+                    std::vector<float> yl = okl ? down(y3b, (size_t)S2 * D) : std::vector<float>();
+                    ck(okl && !memcmp(yl.data(), yall.data(), (size_t)S2 * D * 4), "a chunk's two lanes' sums over one parts 1 of its rows: the chunk's sum's bits");
+                    CcMoe bad = a2; bad.lay_S = S2 + 8;   /* a parts 1 has its own layout */
+                    CcMoe past = lb; past.lay_s0 = r0 + 1;   /* rows past the layout's */
+                    int refused = T->begin() && !T->moe(pb, x2b, i2b, w2b, h2b, y3b, hy2b, &bad) && !T->moe(pb, x2b, i2b, w2b, h2b, y3b, hy2b, &past) && T->submit(1);
+                    ck(refused, "a parts 1 over another layout, and rows past the layout's, refused");
+                }
                 if (fmt == 4) {   /* experts 1 and 5 in planar blocks in host memory (the tier's RAM cache), read over the bus */
                     std::vector<CcExpert> tp = tab;
                     std::vector<void *> hosts;
@@ -1238,6 +1986,13 @@ int main(void) {
                         ck(oks && e1 < 2e-3 && e2 < 2e-3, "forty rows, two experts staged into VRAM from host memory, twice in swapped places");
                         CcFetch bad = {hwv[0][0], 2 * st - 8, 16};
                         ck(!sg || !T->fetch(sg, &bad, 1), "a fetch past its buffer refused");
+                        if (base && T->size >= offsetof(ColiCudaChainOps, fetch_done_at) + sizeof T->fetch_done_at && T->fetch_at && T->fetch_wait_at && T->fetch_done_at) {
+                            StageCase sc = {};
+                            memcpy(sc.hw, hwv, sizeof sc.hw); memcpy(sc.hs, hsv, sizeof sc.hs);
+                            sc.mb = mb; sc.nsc = nsc; sc.wa = wa; sc.st = st; sc.banks = sg; sc.tab = tab; sc.moe = m3;
+                            sc.x = x2b; sc.ids = i2b; sc.w = w2b; sc.hid = h2b; sc.rows = S2; sc.D = D; sc.ref = &rf; sc.scale = sc2;
+                            test_two_banks(sc);
+                        } else printf("  (no fetch_at, fetch_wait_at and fetch_done_at in this backend: the two-bank test skipped)\n");
                         T->free(sg); T->free(t1b); T->free(t2b); T->free(y3b);
                     }
                     for (void *h : hosts) cudaFreeHost(h);
@@ -1279,6 +2034,50 @@ int main(void) {
         ck(ok && same, "eight rounds: each answer read after its word, before the next");
         T->free(df); T->free(hf); T->free(ans); T->free(dst);
     }
+    printf("wait_host_if\n");
+    {
+        /* wait_host for a step whose host may have no slots: a table of eight experts, 6 and 7 the
+         * host's (no g); six rounds of four routes, the host's slots in rounds 1 and 4 only (an id
+         * of -1 and one past the table count as the device's). Without a slot the device zeroes
+         * the host's rows and goes on, the host writing nothing; with one it waits for the word */
+        const int E = 8, R = 6, NK = 4;
+        CcExpert tab[E]; memset(tab, 0, sizeof tab);
+        for (int e = 0; e < 6; e++) tab[e].g = tab[e].u = tab[e].d = (const void *)(uintptr_t)(64 * (e + 1));
+        static const int ids[R][NK] = {{0, 1, 2, 3}, {4, 6, 5, 0}, {5, -1, 2, 9}, {1, 1, 1, 1}, {7, 2, 3, 4}, {0, 5, 9, -1}};
+        const int host[R] = {0, 1, 0, 0, 1, 0};
+        CcBuf *tb = T->buf(sizeof tab, CC_DEV), *ib = T->buf(sizeof ids, CC_DEV), *df = T->buf(64, CC_DOWN), *hf = T->buf(64, CC_UP),
+              *hy = T->buf(64 * 4, CC_UP), *dst = T->buf((size_t)R * 64 * 4, CC_DEV);
+        volatile unsigned *dw = (volatile unsigned *)T->ptr(df), *hw = (volatile unsigned *)T->ptr(hf);
+        float *aw = (float *)T->ptr(hy);
+        int ok = T->wait_host_if && tb && ib && df && hf && hy && dst;
+        if (ok) { for (int i = 0; i < 64; i++) aw[i] = 7.f; hw[5] = 0; hw[6] = 0; }
+        ok = ok && T->begin() && T->write(tb, 0, tab, sizeof tab) && T->write(ib, 0, ids, sizeof ids);
+        for (int r = 0; r < R && ok; r++)
+            ok = T->signal(df, 3, 100 + r) && T->wait_host_if(hf, 5, 100 + r, tb, 0, ib, (size_t)r * NK, NK, E, hy, 64) &&
+                 T->copy(dst, (size_t)r * 64, hy, 0, 64);
+        const auto t0 = std::chrono::steady_clock::now();
+        ok = ok && T->submit(0);
+        std::thread hostt([&] {
+            for (int r = 0; r < R; r++) {
+                if (!host[r]) continue;   /* nothing written: a device that waited would wait for good */
+                while (dw[3] < (unsigned)(100 + r)) { }
+                for (int i = 0; i < 64; i++) aw[i] = (float)(r * 1000 + i);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                hw[5] = 100 + r;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (r < R - 1) while (dw[3] < (unsigned)(101 + r)) { }   /* the copy read it */
+            }
+        });
+        ok = ok && T->finish();
+        hostt.join();
+        const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        std::vector<float> gotv = down(dst, (size_t)R * 64); const float *got = gotv.data(); int same = 1;
+        for (int r = 0; r < R; r++) for (int i = 0; i < 64; i++) same &= got[r * 64 + i] == (host[r] ? (float)(r * 1000 + i) : 0.f);
+        ck(ok && same && hw[6] == 0 && el < 5.0, "without a slot of the host's: its rows zero, no wait; with one: its rows after its word");
+        ck(!T->wait_host_if(hf, 5, 1, tb, 0, ib, 0, NK, 16, hy, 64) && !T->wait_host_if(hf, 5, 1, tb, 0, ib, 0, NK, E, hy, 65) &&
+           !T->wait_host_if(df, 5, 1, tb, 0, ib, 0, NK, E, hy, 64), "wait_host_if past its buffers, or on a DOWN flag, refused");
+        T->free(tb); T->free(ib); T->free(df); T->free(hf); T->free(hy); T->free(dst);
+    }
     printf("pick\n");
     {
         const int V = 248320;
@@ -1317,6 +2116,33 @@ int main(void) {
         ck(!T->pick(lb, small, V) && !T->pick(lb, pb, V + 1), "pick past its buffers refused");
         T->free(lb); T->free(pb); T->free(small);
     }
+    printf("pick_rows\n");
+    {
+        const int V = 248320, R = 4, off = 3;   /* rows from float off: a buffer's rows past the first */
+        std::vector<float> lg = rnd((size_t)(off + R * V), 93, 10.f);
+        lg[off + 173421] = 22.f; lg[off + V + 9] = 30.f; lg[off + 2 * V + 248319] = 25.f;
+        lg[off + 3 * V + 5000] = 28.f; lg[off + 3 * V + 4000] = 28.f;   /* a tie: the lower place */
+        int ids_ref[R]; float p_ref[R];
+        for (int r = 0; r < R; r++) {
+            const float *x = lg.data() + off + (size_t)r * V;
+            int best = 0;
+            for (int i = 1; i < V; i++) if (x[i] > x[best]) best = i;
+            double z = 0.0;
+            for (int i = 0; i < V; i++) if (x[i] - x[best] > -20.f) z += expf(x[i] - x[best]);
+            ids_ref[r] = best; p_ref[r] = (float)(1.0 / z);
+        }
+        CcBuf *lb = up(lg), *pb = T->buf(8 * R, CC_DOWN), *small = T->buf(8 * R - 8, CC_DOWN);
+        int ok = T->size >= offsetof(ColiCudaChainOps, pick_rows) + sizeof T->pick_rows && T->pick_rows &&
+                 T->begin() && T->pick_rows(lb, off, pb, V, R) && T->submit(1);
+        const void *pk = T->ptr(pb);
+        int same = ok && pk;
+        for (int r = 0; same && r < R; r++)
+            same = ((const int *)pk)[2 * r] == ids_ref[r] && fabsf(((const float *)pk)[2 * r + 1] - p_ref[r]) <= 1e-5f * p_ref[r];
+        ck(same, "four rows of 248320 logits from an offset: each row's argmax (the lower place on a tie) and probability, pick's");
+        ck(ok && ids_ref[3] == 4000, "the tie row's reference is the lower place");
+        ck(ok && !T->pick_rows(lb, off, small, V, R) && !T->pick_rows(lb, off + 1, pb, V, R), "pick_rows past its buffers refused");
+        T->free(lb); T->free(pb); T->free(small);
+    }
     printf("matmul_rows\n");
     {
         for (int c = 0; c < 3; c++) {
@@ -1347,6 +2173,35 @@ int main(void) {
             if (t) coli_cuda_tensor_free(t);
             T->free(ib); T->free(xb); T->free(yb);
         }
+    }
+    {   /* a GGUF's blocks (Q8_0, fmt 108): each listed row the bits the whole GEMV gives it, an id past
+         * the matrix -inf (an MTP head's draft list scored from a block lm_head) */
+        const int I = 2560, O = 3000, n = 211, rb = I / 32 * 34;
+        std::vector<uint8_t> w8((size_t)O * rb);
+        unsigned sq = 7;
+        static const uint16_t scl[3] = {0x2400, 0x2800, 0x2C00};   /* 1/64, 1/32, 1/16 as float16 */
+        for (int o = 0; o < O; o++)
+            for (int b = 0; b < I / 32; b++) {
+                uint8_t *blk = w8.data() + (size_t)o * rb + (size_t)b * 34;
+                memcpy(blk, &scl[(o + b) % 3], 2);
+                for (int k = 0; k < 32; k++) blk[2 + k] = (uint8_t)(int8_t)(frand(&sq) * 120);
+            }
+        std::vector<float> x = rnd((size_t)I, 150);
+        std::vector<int> ids((size_t)n);
+        for (int j = 0; j < n; j++) ids[j] = j == 17 ? O + 5 : (j * 13 + 3) % O;
+        ColiCudaTensor *t = NULL;
+        CcBuf *ib = T->buf((size_t)n * 4, CC_DEV), *xb = up(x), *yb = T->buf((size_t)n * 4, CC_DEV), *fb = T->buf((size_t)O * 4, CC_DEV);
+        int ok = T->matmul_rows && coli_cuda_tensor_upload(&t, w8.data(), NULL, 108, I, O, 0) && ib && xb && yb && fb && T->begin() &&
+                 T->write(ib, 0, ids.data(), (size_t)n * 4) && T->matmul_rows(t, ib, xb, yb, n) && T->matmul(t, xb, 0, fb, 0, 1) && T->submit(1);
+        std::vector<float> got = down(yb, (size_t)n), full = down(fb, (size_t)O);
+        int same = ok;
+        for (int j = 0; j < n && same; j++) {
+            const float wnt = ids[j] < O ? full[ids[j]] : -INFINITY;
+            same = !memcmp(&got[j], &wnt, 4);
+        }
+        ck(same, "matmul_rows fmt 108 (Q8_0 blocks): each listed row the whole GEMV's bits, an id past the matrix -inf");
+        if (t) coli_cuda_tensor_free(t);
+        T->free(ib); T->free(xb); T->free(yb); T->free(fb);
     }
     printf("the decision engines' encoders\n");
     if (!T->enc_rel || T->size < offsetof(ColiCudaChainOps, enc_rel) + sizeof T->enc_rel) ck(0, "the table has the encoder ops");
@@ -1469,10 +2324,173 @@ int main(void) {
             T->free(xb); T->free(pb); T->free(yb);
         }
     }
+    printf("hyper-connection mix\n");
+    {   /* a hyper-connection read's up projection and mix in one pass (matmul_hcmix): Q8_0 rows of 320 inputs, four
+         * streams of 256, 300 rows (tiles of 256 rows) and 100 (of 128); against matmul then CC_EW_HC_MIX, to the bit */
+        const int I = 320, H = 256, C = 4, O = C * H;
+        unsigned sd = 31;
+        std::vector<uint8_t> q8((size_t)O * (I / 32) * 34);
+        for (int o = 0; o < O; o++)
+            for (int b = 0; b < I / 32; b++) {
+                uint8_t *blk = q8.data() + ((size_t)o * (I / 32) + b) * 34;
+                const uint16_t dh = (uint16_t)(0x2000u + (unsigned)(frand(&sd) * 2048.f + 2048.f));   /* a small positive half */
+                memcpy(blk, &dh, 2);
+                for (int k = 0; k < 32; k++) blk[2 + k] = (uint8_t)(int8_t)(frand(&sd) * 120.f);
+            }
+        ColiCudaTensor *tq = NULL;
+        ck(coli_cuda_tensor_upload(&tq, q8.data(), NULL, 108, I, O, 0), "a Q8_0 tensor of 320 inputs and 4 x 256 outputs resident");
+        for (int S : {300, 100}) {
+            std::vector<float> x = rnd((size_t)S * I, 41), hn = rnd((size_t)S * O, 42);
+            CcBuf *xb = up(x), *hb = up(hn), *mb = T->buf((size_t)S * O * 4, CC_DEV), *ya = T->buf((size_t)S * H * 4, CC_DEV), *yb = T->buf((size_t)S * H * 4, CC_DEV);
+            CcEw mx = {CC_EW_HC_MIX, S * H, H, C, 0, 1, 0, 0, 0, 0, 0, (float)C};
+            int ok = T->begin() && T->matmul(tq, xb, 0, mb, 0, S) && T->ew(ya, mb, hb, NULL, NULL, &mx) && T->submit(1);
+            int r = ok && T->matmul_hcmix ? T->matmul_hcmix(tq, xb, 0, hb, yb, S, H, C, (float)C) : 0;
+            ok = ok && r == 1 && T->submit(1);
+            std::vector<float> a = down(ya, (size_t)S * H), b = down(yb, (size_t)S * H);
+            char what[128]; snprintf(what, sizeof what, "%d rows: the up projection and the mix in one pass, those of the two ops to the bit", S);
+            ck(ok && !memcmp(a.data(), b.data(), a.size() * 4), what);
+            T->free(xb); T->free(hb); T->free(mb); T->free(ya); T->free(yb);
+        }
+        /* hn never in floats (norm_r, matmul_pub, matmul_hcmix_r): the residual's rows (wider, from an offset) normed by
+         * stream with 1 + w, a Q8_0 down of the four streams from the f16 copy and the mix from the residual, against
+         * norm_half, matmul and matmul_hcmix, to the bit */
+        if (T->size >= offsetof(ColiCudaChainOps, matmul_hcmix_r) + sizeof T->matmul_hcmix_r && T->matmul_hcmix_r) {
+            const int Od = 64, Wr = O + 8, Ro = 4;
+            std::vector<uint8_t> d8((size_t)Od * (O / 32) * 34);
+            for (int o = 0; o < Od; o++)
+                for (int b = 0; b < O / 32; b++) {
+                    uint8_t *blk = d8.data() + ((size_t)o * (O / 32) + b) * 34;
+                    const uint16_t dh = (uint16_t)(0x2000u + (unsigned)(frand(&sd) * 2048.f + 2048.f));
+                    memcpy(blk, &dh, 2);
+                    for (int k = 0; k < 32; k++) blk[2 + k] = (uint8_t)(int8_t)(frand(&sd) * 120.f);
+                }
+            ColiCudaTensor *td = NULL;
+            ck(coli_cuda_tensor_upload(&td, d8.data(), NULL, 108, O, Od, 0), "a Q8_0 down of the four streams resident");
+            for (int S : {300, 100}) {
+                std::vector<float> x = rnd((size_t)S * I, 43), R = rnd((size_t)Ro + (size_t)S * Wr, 44), w = rnd((size_t)3 + C * H, 45, 0.2f);
+                CcBuf *xb = up(x), *rb = up(R), *wb = up(w), *ha = T->buf((size_t)S * O * 4, CC_DEV), *hb = T->buf((size_t)S * O * 4, CC_DEV);
+                CcBuf *la = T->buf((size_t)S * Od * 4, CC_DEV), *lb = T->buf((size_t)S * Od * 4, CC_DEV);
+                CcBuf *ya = T->buf((size_t)S * H * 4, CC_DEV), *yb = T->buf((size_t)S * H * 4, CC_DEV);
+                CcNorm np = {S * C, H, C, Ro, Wr, H, 0, O, H, 3, C, CC_NORM_ADD1, 1e-6f, 1.f};
+                int ok = T->begin() && T->norm_half(rb, wb, ha, &np) == 1 && T->matmul(td, ha, 0, la, 0, S) &&
+                         T->matmul_hcmix(tq, xb, 0, ha, ya, S, H, C, (float)C) == 1 && T->submit(1);
+                int r1 = ok && T->begin() ? T->norm_r(rb, wb, hb, &np) : 0, r2 = r1 == 1 ? T->matmul_pub(td, hb, lb, 0, S) : 0;
+                int r3 = r2 == 1 ? T->matmul_hcmix_r(tq, xb, rb, Ro, Wr, hb, wb, 3, 1.f, 1, yb, S, H, C, (float)C) : 0;
+                ok = ok && r3 == 1 && T->submit(1);
+                std::vector<float> a = down(la, (size_t)S * Od), b = down(lb, (size_t)S * Od), c = down(ya, (size_t)S * H), d = down(yb, (size_t)S * H);
+                char what[200];
+                snprintf(what, sizeof what, "%d rows, hn never in floats (%d %d %d): down from the norm's f16 copy and the mix from the residual, to the bit",
+                         S, r1, r2, r3);
+                ck(ok && !memcmp(a.data(), b.data(), a.size() * 4) && !memcmp(c.data(), d.data(), c.size() * 4), what);
+                T->free(xb); T->free(rb); T->free(wb); T->free(ha); T->free(hb); T->free(la); T->free(lb); T->free(ya); T->free(yb);
+            }
+            coli_cuda_tensor_free(td);
+        }
+        /* the apply and the next read's norm in one pass (apply_norm_r, matmul_h): the residual's rows from an offset, a
+         * plain apply and a combine's, streams of 256 and 2048; against the apply (ew), norm_r, matmul_pub and
+         * matmul_hcmix_r: the rows, the factors, down's products and the mix, to the bit */
+        if (T->size >= offsetof(ColiCudaChainOps, matmul_h) + sizeof T->matmul_h && T->apply_norm_r && T->matmul_h) {
+            for (int Hs : {256, 2048}) {
+                const int Os = C * Hs, Od = 64, Ro = 4;
+                std::vector<uint8_t> u8((size_t)Os * (I / 32) * 34), d8((size_t)Od * (Os / 32) * 34);
+                for (size_t q = 0; q < u8.size(); q += 34) {
+                    const uint16_t dh = (uint16_t)(0x2000u + (unsigned)(frand(&sd) * 2048.f + 2048.f));
+                    memcpy(u8.data() + q, &dh, 2);
+                    for (int k = 0; k < 32; k++) u8[q + 2 + k] = (uint8_t)(int8_t)(frand(&sd) * 120.f);
+                }
+                for (size_t q = 0; q < d8.size(); q += 34) {
+                    const uint16_t dh = (uint16_t)(0x2000u + (unsigned)(frand(&sd) * 2048.f + 2048.f));
+                    memcpy(d8.data() + q, &dh, 2);
+                    for (int k = 0; k < 32; k++) d8[q + 2 + k] = (uint8_t)(int8_t)(frand(&sd) * 120.f);
+                }
+                ColiCudaTensor *tu = NULL, *td = NULL;
+                ck(coli_cuda_tensor_upload(&tu, u8.data(), NULL, 108, I, Os, 0) && coli_cuda_tensor_upload(&td, d8.data(), NULL, 108, Os, Od, 0),
+                   "Q8_0 up and down tensors of the streams resident");
+                for (int S : {300, 100})
+                    for (int comb = 0; comb < 2; comb++) {
+                        std::vector<float> x = rnd((size_t)S * I, 51 + S), R = rnd((size_t)Ro + (size_t)S * Os, 52 + comb), w = rnd((size_t)3 + Os, 53, 0.2f);
+                        std::vector<float> a = rnd((size_t)S * C, 54), b = rnd((size_t)S * Hs, 55), cv = rnd((size_t)S * Hs, 56), e = rnd((size_t)S, 57);
+                        CcBuf *xb = up(x), *ra = up(R), *rb2 = up(R), *wb = up(w), *ab = up(a), *bb = up(b), *cb = up(cv), *eb = up(e);
+                        CcBuf *ha = T->buf((size_t)S * Os * 4, CC_DEV), *fr = T->buf((size_t)S * C * 4 + 64, CC_DEV), *xh = T->buf((size_t)S * Os * 2 + 64, CC_DEV);
+                        CcBuf *la = T->buf((size_t)S * Od * 4, CC_DEV), *lb = T->buf((size_t)S * Od * 4, CC_DEV);
+                        CcBuf *ya = T->buf((size_t)S * Hs * 4, CC_DEV), *yb = T->buf((size_t)S * Hs * 4, CC_DEV);
+                        CcEw pe = {comb ? CC_EW_COMBINE_HC_APPLY : CC_EW_HC_APPLY, S * Os, Hs, C, comb ? 1 | 2 | 4 | 8 : 0, 1, Ro, 0, 0, 0, 0, 1.f};
+                        CcNorm np = {S * C, Hs, C, Ro, Os, Hs, 0, Os, Hs, 3, C, CC_NORM_ADD1, 1e-6f, 1.f};
+                        int ok = T->begin() && T->ew(ra, ab, bb, comb ? cb : NULL, comb ? eb : NULL, &pe) && T->norm_r(ra, wb, ha, &np) == 1 &&
+                                 T->matmul_pub(td, ha, la, 0, S) == 1 &&
+                                 T->matmul_hcmix_r(tu, xb, ra, Ro, Os, ha, wb, 3, 1.f, 1, ya, S, Hs, C, (float)C) == 1 && T->submit(1);
+                        int r1 = ok && T->begin() ? T->apply_norm_r(rb2, ab, bb, comb ? cb : NULL, comb ? eb : NULL, &pe, wb, &np, fr, 0, xh, 0) : 0;
+                        int r2 = r1 == 1 ? T->matmul_h(td, xh, 0, lb, 0, S) : 0;
+                        int r3 = r2 == 1 ? T->matmul_hcmix_r(tu, xb, rb2, Ro, Os, fr, wb, 3, 1.f, 1, yb, S, Hs, C, (float)C) : 0;
+                        ok = ok && r3 == 1 && T->submit(1);
+                        std::vector<float> Ra = down(ra, R.size()), Rb = down(rb2, R.size()), fa = down(ha, (size_t)S * C), fb = down(fr, (size_t)S * C);
+                        std::vector<float> pa = down(la, (size_t)S * Od), pb = down(lb, (size_t)S * Od), ma = down(ya, (size_t)S * Hs), mb = down(yb, (size_t)S * Hs);
+                        char what[200];
+                        snprintf(what, sizeof what, "%d rows, streams of %d, %s then the norm in one pass (%d %d %d): rows, factors, down and mix to the bit",
+                                 S, Hs, comb ? "a combine's apply" : "the apply", r1, r2, r3);
+                        ck(ok && !memcmp(Ra.data(), Rb.data(), Ra.size() * 4) && !memcmp(fa.data(), fb.data(), fa.size() * 4) &&
+                           !memcmp(pa.data(), pb.data(), pa.size() * 4) && !memcmp(ma.data(), mb.data(), ma.size() * 4), what);
+                        T->free(xb); T->free(ra); T->free(rb2); T->free(wb); T->free(ab); T->free(bb); T->free(cb); T->free(eb);
+                        T->free(ha); T->free(fr); T->free(xh); T->free(la); T->free(lb); T->free(ya); T->free(yb);
+                    }
+                coli_cuda_tensor_free(tu); coli_cuda_tensor_free(td);
+            }
+        }
+        coli_cuda_tensor_free(tq);
+    }
+    printf("hadamard\n");
+    {
+        /* prism.hadamard's rotation against the CPU's (qwen36.c q36_hd_row, q36_fwht): heads from tiled to grouped
+         * when rep > 1, times the signs, each block's normalized Walsh-Hadamard transform: the same bits */
+        auto ref = [](const std::vector<float> &x, const std::vector<float> &sg, int so, int n, int I, int B, int rep, int nk) {
+            std::vector<float> y((size_t)n * I);
+            const int hdim = rep > 1 ? I / (rep * nk) : 0;
+            const float k = 1.f / sqrtf((float)B);
+            for (int r = 0; r < n; r++) {
+                const float *xr = x.data() + (size_t)r * I; float *yr = y.data() + (size_t)r * I;
+                for (int e = 0; e < I; e++) {
+                    int src = e;
+                    if (hdim) { const int h = e / hdim, d = e % hdim, kh = h / rep, q = h % rep; src = (kh + nk * q) * hdim + d; }
+                    yr[e] = xr[src] * sg[so + e];
+                }
+                for (int b = 0; b < I; b += B) {
+                    float *v = yr + b;
+                    for (int h = 1; h < B; h <<= 1)
+                        for (int i = 0; i < B; i += h << 1)
+                            for (int j = i; j < i + h; j++) { const float a = v[j], c = v[j + h]; v[j] = a + c; v[j + h] = a - c; }
+                    for (int i = 0; i < B; i++) v[i] *= k;
+                }
+            }
+            return y;
+        };
+        struct { int n, I, B, rep, nk; const char *what; } cs[] = {
+            {3, 6144, 1024, 3, 16, "the 27B's ssm_out input: 48 value heads from tiled to grouped, blocks of 1024"},
+            {2, 5120, 1024, 1, 0, "the hidden width, blocks of 1024"},
+            {1, 12288, 4096, 1, 0, "the 9B's MLP width, blocks of 4096"},
+            {4, 4096, 512, 2, 16, "the 4B's ssm_out input, blocks of 512"},
+        };
+        for (const auto &t : cs) {
+            const int so = 37;   /* the signs past other parameters, as in the chain's arena */
+            std::vector<float> x = rnd((size_t)t.n * t.I, 91 + t.I), sg((size_t)so + t.I);
+            unsigned st = 7u + (unsigned)t.I;
+            for (auto &v : sg) v = frand(&st) < 0.f ? -1.f : 1.f;
+            CcBuf *xb = up(x), *sb = up(sg), *yb = T->buf((size_t)t.n * t.I * 4, CC_DEV);
+            CcHadamard p = {t.n, t.I, t.B, t.rep, t.nk, 0, 0, so, 1.f / sqrtf((float)t.B)};
+            int ok = T->hadamard && T->begin() && T->hadamard(xb, sb, yb, &p) && T->submit(1);
+            std::vector<float> got = down(yb, (size_t)t.n * t.I), want = ref(x, sg, so, t.n, t.I, t.B, t.rep, t.nk);
+            ck(ok && !memcmp(got.data(), want.data(), want.size() * 4), t.what);
+            T->free(xb); T->free(sb); T->free(yb);
+        }
+        std::vector<float> x = rnd(6144, 5), sg(6144, 1.f);
+        CcBuf *xb = up(x), *sb = up(sg);
+        CcHadamard p = {1, 6144, 1024, 3, 16, 0, 0, 0, 1.f / 32.f};
+        ck(T->begin() && !T->hadamard(xb, sb, xb, &p) && T->submit(1), "the heads' permutation in place is refused (rows read across blocks)");
+        T->free(xb); T->free(sb);
+    }
     printf("lost\n");
     {
         CcStats st; T->stats(&st);
-        ck(st.frames > 10 && st.ops > 30 && st.matmuls == 21, "the counters saw the frames, ops and matmuls");
+        ck(st.frames > 10 && st.ops > 30 && st.matmuls == 90, "the counters saw the frames, ops and matmuls");   /* 8 of them the checks of hn never in floats, 32 of the apply and norm in one pass */
         setenv("COLI_GPU_FAIL_AFTER", "0", 1);
         std::vector<float> w = rnd(64, 81), ones(8, 1.f);
         ColiCudaTensor *t = NULL;

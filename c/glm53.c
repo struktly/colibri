@@ -74,6 +74,7 @@
 #include "st.h"
 #include "ggml_view.h"
 #include "quant.h"
+#include "fp8_format.h"
 #include "tok.h"
 #include "omp_tune.h"
 #ifdef COLI_METAL
@@ -107,9 +108,13 @@ static int g_g53_cu = 0;    /* COLI_CUDA=1 and the device opened for the tier */
 static size_t g_g53_cud;    /* the room the dense matrices take there (cud_open) */
 #endif
 #include "compat.h"
+#include "coli_env.h"
+#include "coli_team_pin.h"  /* COLI_TEAM_PIN: a decode's team pinned one a core, a prompt's free */
 #include "serve_poll.h"          /* CANCEL a meta' turno (#1332) */
 #include "route_trace.h"
+#include "expert_ledger.h"   /* G53_LOOKAHEAD: which experts to read ahead, by measured precision */
 #include "decode_batch.h"   /* coli_submit_ext, coli_logprob_tail: canale logprobs */
+#include "serve_codec.h"    /* the request frames, as the sibling engines read them */
 #include "pin_pool.h"       /* piu scatti annidati dello stato */
 #include <time.h>
 #ifndef _WIN32
@@ -744,6 +749,17 @@ typedef struct {
     float *kda_scratch;
     int filled;                           /* posizioni gia' in cache */
     int cap;
+    /* the MTP head's drafts (g53_mtp_*): the nextn block's cache from mtp_from (its rows start with the turn's decode,
+     * no prefill), the main positions whose (hidden, next token) pair it holds up to mtp_done; the main model's last
+     * rows' hidden (hrow, positions hrow_pos..hrow_pos + hrow_n); keep: a verify's rows (2 or 3), the KDA state after each
+     * but the last kept (the CUDA chain's on the card, the CPU's in kst[r] / kwin[r], keep_cpu its rows) for a rejected
+     * draft */
+    GLayerState mtp;
+    int mtp_from, mtp_done;
+    float *hrow; int hrow_pos, hrow_n;
+    int keep, keep_cpu;
+    float **kst[2], **kwin[2];
+    int mtp_cpu;   /* the head's drafts on the CPU (no chain, or the chain's head declined) */
 } GSession;
 
 typedef struct {
@@ -774,16 +790,44 @@ typedef struct {
      * vuoti su Flash perche' il motore non emetteva nulla). Tempi di fase
      * cumulativi dall'avvio; il turno ne prende la differenza. */
     double t_attn, t_ffn, t_disk, t_head;
+    double t_xissue, t_xcpu, t_xjoin, t_xsum;   /* G53_PHASES: a prompt step's routed experts, issue / CPU share / join / sums */
     uint64_t forwards;
     uint8_t **ehit;                       /* [layer][expert] toccato in questo turno */
     /* torre vision: presente solo se il checkpoint la porta */
     int has_vision;
     ColiVisionTower vision;
     ColiVisionBlock *vblocks;
+    /* the MTP head (num_nextn_predict_layers, the checkpoint's layer n_layers): eh_proj [enorm(embed(token)); hnorm(h)],
+     * one MLA block with its indexer and MoE (no hyper-connections), shared_head.norm, the model's head. Its routed
+     * experts are read the first time a draft picks them, and run on the CPU (g53_mtp_*) */
+    struct {
+        int on;
+        GLayer l;
+        Mat eh;
+        const float *enorm, *hnorm, *norm;
+        unsigned char *loaded;
+        int swap, prenorm, cpu_ok;   /* cpu_ok: GLM53_MTP=1, the head drafts on the CPU too (there a draft costs more than it gains on a GB10) */
+        float p2;   /* a second draft where the head gives the first this probability or more (GLM53_MTP_P2, 0.95; above 1: none) */
+        unsigned long long drafts, accepted, verifies, rollbacks;
+        double t_draft, t_part[5];   /* t_part (GLM53_MTP_PROF): eh_proj, the block's attention, its MoE, the head, the verify */
+    } mtp;
 } GModel;
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
 static void glm53_vk_report(const GModel *m, const char *scope);   /* the tier's lines of a run or turn */
 #endif
+#ifdef COLI_CUDA
+/* the CUDA chain (glm53_cuchain.h): the session's KDA state between the host and the device */
+static void g53u_sync_host(const GModel *m, const GSession *s);
+static void g53u_host_wrote(const GSession *s);
+static void g53u_session_gone(const GSession *s);
+static int g53u_prefill_rows(GModel *m);
+static void g53u_report(void);
+static size_t g53u_plan_bytes(const GModel *m, int ctx);
+static int g53u_wanted(const GModel *m);
+#endif
+static int g_g53_mux;   /* serve_mux runs (KV_SLOTS > 1, GLM53_MUX unset or 1): the chains keep places (glm53_chain.h) */
+static int g_n_slots;   /* KV_SLOTS (slots_init) */
+static int g_g53_places_plan = -1;   /* the places the expert tier left room for (g53_places_plan_bytes), -1 unplanned */
 #ifdef COLI_VULKAN
 /* the dense chain (glm53_chain.h): the session's KDA state between the host and the device */
 static void g53c_sync_host(const GModel *m, const GSession *s);
@@ -971,6 +1015,60 @@ static void absorb_kvb(GModel *m, GLayer *l, const char *name) {
 #endif
 }
 
+/* --- FP8 e4m3 native checkpoint (Sage-S2.1-Flash-FP8, the GLM-5.2-FP8 layout) -----
+ * Weights are F8_E4M3 bytes and the block scales are F32 under `name_scale_inv`, one
+ * scale per FP8_BLOCK x FP8_BLOCK tile: the dequant is quant.h's, w[o,i] =
+ * e4m3_decode(byte) * scale[o/128][i/128]. This engine has no fmt=8 matmul yet
+ * (its Mat formats are f32, int8 row and int4 gs64), so the bytes are dequantized
+ * once at load into f32 and the existing GLM53_BITS path quantizes them: correctness
+ * first, and the f32 peak is one tensor, not the model. Returns a freshly malloc'd
+ * buffer of numel floats, or NULL after saying why. */
+static float *glm53_load_fp8_f32(GModel *m, const char *name, st_tensor *t) {
+    char sc[544];
+    st_tensor *s;
+    uint8_t *w;
+    float *scale, *out;
+    int64_t rows, cols, nr, ncol, r, i;
+    if (t->rank != 2) { fprintf(stderr, "%s: FP8 weight of rank %d\n", name, t->rank); return NULL; }
+    rows = t->shape[0]; cols = t->shape[1];
+    if (rows <= 0 || cols <= 0 || t->nbytes != rows * cols) {
+        fprintf(stderr, "%s: %lld bytes cannot hold %lld x %lld e4m3\n", name,
+                (long long)t->nbytes, (long long)rows, (long long)cols);
+        return NULL;
+    }
+    snprintf(sc, sizeof sc, "%s_scale_inv", name);
+    s = st_find(&m->S, sc);
+    if (!s || s->dtype != 2) {
+        fprintf(stderr, "%s: FP8 needs '%s' as F32 block scales\n", name, sc);
+        return NULL;
+    }
+    nr = (rows + FP8_BLOCK - 1) / FP8_BLOCK;
+    ncol = (cols + FP8_BLOCK - 1) / FP8_BLOCK;
+    if (s->numel != nr * ncol) {
+        fprintf(stderr, "%s: %lld scales, %lld x %lld needed for 128x128 blocks\n", name,
+                (long long)s->numel, (long long)nr, (long long)ncol);
+        return NULL;
+    }
+    w = (uint8_t *)malloc((size_t)t->nbytes);
+    scale = (float *)malloc((size_t)s->numel * sizeof(float));
+    out = (float *)malloc((size_t)rows * cols * sizeof(float));
+    if (!w || !scale || !out) {
+        free(w); free(scale); free(out);
+        fprintf(stderr, "OOM on %s\n", name);
+        return NULL;
+    }
+    st_read_raw(&m->S, name, w, 1);
+    st_read_f32_cap(&m->S, sc, scale, s->numel, 1);
+    for (r = 0; r < rows; r++) {
+        const float *row_scale = scale + (r / FP8_BLOCK) * ncol;
+        for (i = 0; i < cols; i++)
+            out[(size_t)r * cols + i] = e4m3_decode(w[(size_t)r * cols + i]) * row_scale[i / FP8_BLOCK];
+    }
+    free(w);
+    free(scale);
+    return out;
+}
+
 /* rows x columns e' la forma con cui il forward usa la matrice, contata dalla
  * config: mm() scrive w->rows valori per token e ne legge w->columns. Presa
  * dall'header senza confronto, una riga in piu' scriveva oltre il buffer
@@ -1066,6 +1164,25 @@ static Mat load_mat(GModel *m, int64_t rows, int64_t columns, const char *fmt, .
         st_read_raw(&m->S, name, packed, 1);
         st_read_f32_cap(&m->S, scales, step, qs->numel, 1);
         mat.fmt = 4; mat.q4 = packed; mat.s = step; mat.gs = 64; mat.resident = 1;
+#ifdef COLI_VULKAN
+        if (!(mat.vk_name = strdup(name))) { fprintf(stderr, "OOM on %s\n", name); exit(1); }
+#endif
+        return mat;
+    }
+
+    if (t->dtype == 4) {                  /* F8_E4M3 native: dequant at load, then quantize */
+        if (t->rank != 2) { fprintf(stderr, "%s: rank %d, expected 2\n", name, t->rank); exit(1); }
+        if (t->shape[0] != rows || t->shape[1] != columns) {
+            fprintf(stderr, "%s: %lld x %lld, the config needs %lld x %lld\n", name,
+                    (long long)t->shape[0], (long long)t->shape[1],
+                    (long long)rows, (long long)columns);
+            exit(1);
+        }
+        float *buffer = glm53_load_fp8_f32(m, name, t);
+        if (!buffer) { fprintf(stderr, "cannot dequantize FP8 %s\n", name); exit(1); }
+        mat.rows = (int)rows;
+        mat.columns = (int)columns;
+        mat = quantize_loaded(buffer, mat.rows, mat.columns);
 #ifdef COLI_VULKAN
         if (!(mat.vk_name = strdup(name))) { fprintf(stderr, "OOM on %s\n", name); exit(1); }
 #endif
@@ -1315,6 +1432,75 @@ static float sigmoidf_(float x) {
 }
 static float siluf_(float x) { return x / (1.0f + expf(-x)); }
 
+/* The router's logits, out[t * E + e] = w[e] . x[t], each dot summed over d in order from 0 as
+ * the one-at-a-time loop did (the same bits: a lane of a vector or one of eight sums is that
+ * loop's chain). That loop ran on one thread and waited on every add: 0.5-0.8 ms a token and a
+ * layer (288 x 4096), 21 ms of a decode token over 42 layers and 211 s of a 9870-token prompt.
+ * A prompt's tokens go by blocks of 8 transposed, so one weight meets 8 tokens at once; a few
+ * tokens, 8 experts a task, eight independent sums. */
+/* a chain's router logits for the rows ffn_layer_ex is given and the next layer's for a decode
+ * row (glm53_cuchain.h, G53_CUDA_GATE): set around its call, NULL otherwise */
+static const float *g_g53_pre_scores;
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+static const float *g_g53_next_scores;
+#endif
+#define G53_RB 8
+static void g53_router_dots(const float *w, int E, int D, const float *x, int T, float *out) {
+    if (T >= G53_RB) {
+        const int nb = (T + G53_RB - 1) / G53_RB;
+        float *xt = malloc((size_t)nb * D * G53_RB * sizeof(float));   /* xt[b][d][j]: token b*8+j's d, 0 past T */
+        if (xt) {
+            #pragma omp parallel for schedule(static)
+            for (int b = 0; b < nb; b++)
+                for (int d = 0; d < D; d++)
+                    for (int j = 0; j < G53_RB; j++) {
+                        const int t = b * G53_RB + j;
+                        xt[((size_t)b * D + d) * G53_RB + j] = t < T ? x[(size_t)t * D + d] : 0.0f;
+                    }
+            #pragma omp parallel for schedule(static) collapse(2)
+            for (int e = 0; e < E; e++)
+                for (int b = 0; b < nb; b++) {
+                    const float *we = w + (size_t)e * D, *xb = xt + (size_t)b * D * G53_RB;
+                    float acc[G53_RB] = {0};
+                    for (int d = 0; d < D; d++) {
+                        const float wv = we[d];
+                        for (int j = 0; j < G53_RB; j++) acc[j] += wv * xb[(size_t)d * G53_RB + j];
+                    }
+                    for (int j = 0; j < G53_RB; j++) { const int t = b * G53_RB + j; if (t < T) out[(size_t)t * E + e] = acc[j]; }
+                }
+            free(xt);
+            return;
+        }
+    }
+    const int ng = (E + G53_RB - 1) / G53_RB;
+    #pragma omp parallel for schedule(static) collapse(2) if (T * ng > 4)
+    for (int t = 0; t < T; t++)
+        for (int g = 0; g < ng; g++) {
+            const float *row = x + (size_t)t * D;
+            const int e0 = g * G53_RB;
+            float *o = out + (size_t)t * E + e0;
+            if (E - e0 < G53_RB) {
+                for (int e = e0; e < E; e++) {
+                    const float *we = w + (size_t)e * D;
+                    float sum = 0.0f;
+                    for (int d = 0; d < D; d++) sum += we[d] * row[d];
+                    o[e - e0] = sum;
+                }
+                continue;
+            }
+            const float *w0 = w + (size_t)e0 * D;
+            float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f, s5 = 0.0f, s6 = 0.0f, s7 = 0.0f;
+            for (int d = 0; d < D; d++) {
+                const float xd = row[d];
+                s0 += w0[d] * xd;                 s1 += w0[(size_t)D + d] * xd;
+                s2 += w0[2 * (size_t)D + d] * xd; s3 += w0[3 * (size_t)D + d] * xd;
+                s4 += w0[4 * (size_t)D + d] * xd; s5 += w0[5 * (size_t)D + d] * xd;
+                s6 += w0[6 * (size_t)D + d] * xd; s7 += w0[7 * (size_t)D + d] * xd;
+            }
+            o[0] = s0; o[1] = s1; o[2] = s2; o[3] = s3; o[4] = s4; o[5] = s5; o[6] = s6; o[7] = s7;
+        }
+}
+
 /* SwiGLU clampata: il gate ha solo il tetto, up e' limitato da entrambi i lati.
  * Vale sia per l'MLP denso che per gli esperti -- il testo di GLM-5.3 NON usa
  * la SiLU semplice, ed e' un errore che darebbe un modello che parla bene e
@@ -1405,8 +1591,9 @@ static void kda_layer(const Cfg *c, const GLayer *l, const float *x, int tokens,
 }
 
 /* ---------- MLA + indexer con k-pool ---------- */
-static void mla_layer(const Cfg *c, const GLayer *l, const float *x, int tokens,
-                      float *out, GLayerState *st, int base) {
+/* mla_layer with the rows before `from` not in the cache (the MTP head's block: its rows start with a turn's decode) */
+static void mla_layer_from(const Cfg *c, const GLayer *l, const float *x, int tokens,
+                           float *out, GLayerState *st, int base, int from) {
     const int H = c->n_heads, QK = c->qk_nope, V = c->v_head;
     const int IH = c->index_nh, ID = c->index_hd;
     const int seen = base + tokens;
@@ -1420,7 +1607,10 @@ static void mla_layer(const Cfg *c, const GLayer *l, const float *x, int tokens,
     float *gates = st->igates;
     float *head_w = malloc((size_t)tokens * IH * sizeof(float));
     unsigned char *valid = malloc((size_t)seen);
-    memset(valid, 1, (size_t)seen);
+    if (from > base) from = base;
+    if (from < 0) from = 0;
+    memset(valid, 0, (size_t)from);
+    memset(valid + from, 1, seen > from ? (size_t)(seen - from) : 0);
 
     /* Le proiezioni leggono solo la riga del proprio token: tutte in blocco. */
     mm(qa, &l->qa, x, tokens);
@@ -1544,6 +1734,10 @@ static void mla_layer(const Cfg *c, const GLayer *l, const float *x, int tokens,
     free(context); free(selected); free(valid); free(head_w);
     free(iq); free(absorbed); free(queries); free(qa);
 }
+static void mla_layer(const Cfg *c, const GLayer *l, const float *x, int tokens,
+                      float *out, GLayerState *st, int base) {
+    mla_layer_from(c, l, x, tokens, out, st, base, 0);
+}
 
 /* ---------- FFN: denso oppure MoE ---------- */
 /* ================= streaming degli esperti =================
@@ -1575,12 +1769,49 @@ typedef struct {
     uint8_t *piece[GLM53_EXPERT_PIECES];
     uint8_t *own;
     size_t own_len;
+    int own_al;                           /* own came from posix_memalign: compat_aligned_free */
     int metal_registered;
+    int cu_pinned;                        /* own page-locked for the CUDA tier's copies (G53_SLOT_PIN) */
     uint64_t used;
     uint8_t *vk_rows;                     /* a GGUF expert held interleaved: the file's rows for the
                                            * Vulkan tier while it reads them (glm53_slot_src) */
+    int pin;                              /* the Vulkan tier's holds (glm53_vk_load_batch to glm53_vk_unhold): the
+                                           * device may be reading the slot, so it is no victim (#3429) */
 } Slot;
 typedef struct LCache { Slot *s; int n, cap; } LCache;
+/* the slots a read may take: the layer's, less those the Vulkan tier holds (at least 1) */
+static int g53_room(const LCache *cache) {
+    int held = 0;
+    for (int j = 0; j < cache->n; j++) held += cache->s[j].pin > 0;
+    return cache->cap - held > 1 ? cache->cap - held : 1;
+}
+static void g53_slot_free(Slot *s) {
+#ifdef COLI_CUDA
+    if (s->cu_pinned && s->own) coli_cuda_host_unregister(s->own);
+    s->cu_pinned = 0;
+#endif
+    if (s->own_al) compat_aligned_free(s->own); else free(s->own);
+    s->own = NULL; s->own_al = 0;
+}
+/* G53_SLOT_PIN (on, the CUDA tier): a RAM cache slot's memory page-locked at its first allocation, so that a
+ * prompt's cold expert in a GGUF block format goes up from it by the copy engine (the tier's tensor_upload_rows)
+ * where it was copied into a host image and that image copied through the driver's staging. The same bytes. */
+static int g53_slot_pin_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("G53_SLOT_PIN"); on = !(e && *e == '0'); }
+    return on;
+}
+/* O_DIRECT for the routed experts' reads (G53_DIRECT=0: through the page cache, as before).
+ * An expert read from the disk is wanted once, and a buffered read is copied into the page
+ * cache and out again. With the RAM given to the tier's host pool the cache has no room to
+ * keep it either: GLM-5.3-Flash UD-IQ2_XXS on 62 GB, a 128-token turn read 22.5 GB, kswapd
+ * reclaimed 23 GB of it and 21 GB came back as refaults, and the compaction this keeps up
+ * migrated the engine's pages under its threads (a TLB shootdown on every core each time). */
+static int g53_direct(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("G53_DIRECT"); on = e && *e ? atoi(e) != 0 : 1; }
+    return on;
+}
 
 /* Lunghezze e posizioni dei sei pezzi dentro allo slot. Gate e up sono
  * [moe_inter, hidden], down e' [hidden, moe_inter]: stessi byte, forme
@@ -2086,12 +2317,20 @@ static void expert_read(GModel *m, int layer, int eid, Slot *slot) {
 
     /* Fallback/Metal path: write into memory owned by the slot. Metal requires
      * page alignment and a page-multiple registration length. The base stays
-     * stable across LRU reuse, so registration happens only on first allocation. */
+     * stable across LRU reuse, so registration happens only on first allocation.
+     * The direct reads (g53_direct) put each piece on a window of its own that
+     * starts at an aligned address, ST_DIRECT_ALIGN slack before it and after. */
+    const int direct = !metal_slot && g53_direct();
     if (!slot->own) {
         size_t need = ((size_t)m->e_slot + 16383u) & ~(size_t)16383u;
         void *p = NULL;
         if (metal_slot) {
             if (posix_memalign(&p, 16384, need) != 0) p = NULL;
+            slot->own_al = 1;
+        } else if (direct) {
+            need = (size_t)m->e_slot + 2u * GLM53_EXPERT_PIECES * ST_DIRECT_ALIGN;
+            if (posix_memalign(&p, ST_DIRECT_ALIGN, need) != 0) p = NULL;
+            slot->own_al = 1;
         } else {
             p = malloc((size_t)m->e_slot);
             need = (size_t)m->e_slot;
@@ -2110,14 +2349,34 @@ static void expert_read(GModel *m, int layer, int eid, Slot *slot) {
             slot->metal_registered = 1;
         }
 #endif
+#ifdef COLI_CUDA
+        if (xt_cuda() && g53_slot_pin_on() && coli_cuda_host_register(slot->own, slot->own_len)) slot->cu_pinned = 1;
+#endif
     }
 
-    for (int p = 0; p < GLM53_EXPERT_PIECES; p++)
-        slot->piece[p] = slot->own + m->e_at[p];
+    if (!direct)
+        for (int p = 0; p < GLM53_EXPERT_PIECES; p++)
+            slot->piece[p] = slot->own + m->e_at[p];
+    else if (ref->contig) {   /* one window: the six pieces after the first one's offset in its block */
+        const int64_t pad = ref->off[0] % ST_DIRECT_ALIGN;
+        for (int p = 0; p < GLM53_EXPERT_PIECES; p++) slot->piece[p] = slot->own + pad + m->e_at[p];
+    } else {   /* a window a piece, each at an aligned address plus its offset's remainder */
+        int64_t at = 0;
+        for (int p = 0; p < GLM53_EXPERT_PIECES; p++) {
+            const int64_t w = (at + ST_DIRECT_ALIGN - 1) & ~(int64_t)(ST_DIRECT_ALIGN - 1);
+            const int64_t pad = e_len_at(m, layer, p) ? ref->off[p] % ST_DIRECT_ALIGN : 0;
+            slot->piece[p] = slot->own + w + pad;
+            at = w + pad + m->e_len[p];   /* the slot's room for the piece, the file's or the interleaved form */
+        }
+    }
 
     if (ref->contig) {
-        int fd = rep > 0 ? st_fd_rep(&m->S, ref->fd[0], rep) : ref->fd[0];
-        st_pread_full(fd, slot->own, m->e_slot, ref->off[0], "expert");
+        if (direct)
+            st_read_range_rep(&m->S, ref->fd[0], rep, ref->off[0], m->e_slot, slot->piece[0], m->e_slot, 0, 1, "expert");
+        else {
+            int fd = rep > 0 ? st_fd_rep(&m->S, ref->fd[0], rep) : ref->fd[0];
+            st_pread_full(fd, slot->own, m->e_slot, ref->off[0], "expert");
+        }
     } else {
         for (int p = 0; p < GLM53_EXPERT_PIECES; p++) {
             if (!e_len_at(m, layer, p)) continue;
@@ -2125,22 +2384,29 @@ static void expert_read(GModel *m, int layer, int eid, Slot *slot) {
             const int k = p / 2;
             if (m->gx && m->gx_h[3 * layer + k] != m->gx_t[3 * layer + k]) {   /* through a copy, interleaved */
                 static __thread uint8_t *raw; static __thread int64_t raw_n;
-                const int64_t n = e_len_at(m, layer, p);
-                if (raw_n < n) {
-                    free(raw); raw = malloc((size_t)n); raw_n = raw ? n : 0;
-                    if (!raw) { fprintf(stderr, "OOM reading a GGUF expert\n"); exit(1); }
+                const int64_t n = e_len_at(m, layer, p), pad = direct ? ref->off[p] % ST_DIRECT_ALIGN : 0;
+                if (raw_n < n + 2 * ST_DIRECT_ALIGN) {   /* aligned, with the direct read's slack */
+                    compat_aligned_free(raw); raw = NULL; raw_n = 0;
+                    if (posix_memalign((void **)&raw, ST_DIRECT_ALIGN, (size_t)(n + 2 * ST_DIRECT_ALIGN)) != 0 || !raw) {
+                        fprintf(stderr, "OOM reading a GGUF expert\n"); exit(1); }
+                    raw_n = n + 2 * ST_DIRECT_ALIGN;
                 }
-                st_pread_full(fd, raw, n, ref->off[p], "expert piece");
+                if (direct) st_read_range_rep(&m->S, ref->fd[p], rep, ref->off[p], n, raw + pad, n, 0, 1, "expert piece");
+                else st_pread_full(fd, raw, n, ref->off[p], "expert piece");
                 const int rows = k == 2 ? m->c.hidden : m->c.moe_inter, cols = k == 2 ? m->c.moe_inter : m->c.hidden;
-                gq_r16_pack(m->gx_h[3 * layer + k], slot->own + m->e_at[p], raw, rows, cols);
+                gq_r16_pack(m->gx_h[3 * layer + k], slot->piece[p], raw + pad, rows, cols);
                 continue;
             }
 
-            st_pread_full(fd,
-                          slot->own + m->e_at[p],
-                          e_len_at(m, layer, p),
-                          ref->off[p],
-                          "expert piece");
+            if (direct)
+                st_read_range_rep(&m->S, ref->fd[p], rep, ref->off[p], e_len_at(m, layer, p), slot->piece[p],
+                                  e_len_at(m, layer, p), 0, 1, "expert piece");
+            else
+                st_pread_full(fd,
+                              slot->own + m->e_at[p],
+                              e_len_at(m, layer, p),
+                              ref->off[p],
+                              "expert piece");
         }
     }
 
@@ -2162,21 +2428,44 @@ static void expert_read(GModel *m, int layer, int eid, Slot *slot) {
 /* Lo slot dell'esperto chiesto, letto se non c'e'. La vittima e' quella usata
  * meno di recente. */
 static double now_s(void);
+/* G53_PHASES=1: a decode token's time by part, printed a turn (the [glm53] phases: line): the chain's frame
+ * before the routed experts (attention, mixes, router), the routing, the look-ahead, the tier's issue, the
+ * CPU's experts (their reads included), the wait for the device's, the weighted sum, the rest of the layer
+ * (the shared expert's frame, the branch sum). Decode rows only (one row). */
+enum { G53P_FRAME, G53P_ROUTE, G53P_LA, G53P_ISSUE, G53P_CPU, G53P_JOIN, G53P_SUM, G53P_TAIL, G53P_HEAD, G53P_EDGE, G53P_PICK, G53P_N };
+static double g53p_t[G53P_N];
+static int g53p_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("G53_PHASES"); on = e && *e == '1'; }
+    return on;
+}
+#define G53P_MARK(k, t) do { if (g53p_on()) { const double n_ = now_s(); g53p_t[k] += n_ - (t); (t) = n_; } } while (0)
 static void ehit_mark(GModel *m, int layer, int eid);
 static void hits_emit(GModel *m);
 static void emap_emit(GModel *m);
+/* The slot a full layer cache gives up: the least recently used of those the Vulkan tier does not hold (Slot.pin,
+ * #3429), and before it, with tier_first, the least recently used whose expert the tier keeps (vkt_ram_first). Every
+ * slot held (the tier's hooks leave the CPU its top-k, so only a cache of fewer slots): the least recently used. */
+static int g53_victim(GModel *m, LCache *cache, int index, int tier_first) {
+    (void)m;
+    int lru = -1, dev = -1, any = 0;
+    for (int j = 0; j < cache->n; j++) {
+        if (cache->s[j].used < cache->s[any].used) any = j;
+        if (cache->s[j].pin) continue;
+        if (lru < 0 || cache->s[j].used < cache->s[lru].used) lru = j;
+        if (tier_first && cache->s[j].eid >= 0 && XT(ram_first)(index, cache->s[j].eid) &&
+            (dev < 0 || cache->s[j].used < cache->s[dev].used)) dev = j;
+    }
+    if (dev >= 0) { XT(ram_gave)(); return dev; }
+    return lru >= 0 ? lru : any;
+}
 static Slot *expert_slot(GModel *m, int layer, int eid) {
     ehit_mark(m, layer, eid);
     Slot *slot = slot_find(m, layer, eid);
     if (slot) return slot;
     LCache *cache = &m->ecache[layer];
     if (cache->n < cache->cap) slot = &cache->s[cache->n++];
-    else {
-        int lru = 0;
-        for (int j = 1; j < cache->n; j++)
-            if (cache->s[j].used < cache->s[lru].used) lru = j;
-        slot = &cache->s[lru];
-    }
+    else slot = &cache->s[g53_victim(m, cache, layer, 0)];
     double t_read0 = now_s();
     expert_read(m, layer, eid, slot);
     m->t_disk += now_s() - t_read0;
@@ -2226,16 +2515,7 @@ static int expert_block_reserve(GModel *m, int index, const int *ids, int here,
         if (hit) { slot_of[i] = (int)(hit - cache->s); continue; }
         Slot *victim;
         if (cache->n < cache->cap) victim = &cache->s[cache->n++];
-        else {   /* il meno usato; prima ancora uno che il tier Vulkan tiene gia' (vkt_ram_first) */
-            int lru = 0, dev = -1;
-            for (int j = 1; j < cache->n; j++)
-                if (cache->s[j].used < cache->s[lru].used) lru = j;
-            for (int j = 0; j < cache->n; j++)
-                if (cache->s[j].eid >= 0 && XT(ram_first)(index, cache->s[j].eid) &&
-                    (dev < 0 || cache->s[j].used < cache->s[dev].used)) dev = j;
-            if (dev >= 0) { lru = dev; XT(ram_gave)(); }
-            victim = &cache->s[lru];
-        }
+        else victim = &cache->s[g53_victim(m, cache, index, 1)];   /* il meno usato; prima uno che il tier tiene gia' */
         /* prenotato subito: cosi' la scelta successiva non lo ripesca */
         victim->used = ++m->clock;
         victim->eid = -1;
@@ -2251,8 +2531,10 @@ static void expert_block_read(GModel *m, int index, const int *ids, int here,
     const int reads = expert_block_reserve(m, index, ids, here, slot_of, to_read);
     double t_batch0;
     t_batch0 = now_s();
+    /* the team only for reads to share: a block wholly in the cache (the tier's in-place reads, COLI_VK_TIER_ATS) forked it
+     * for nothing, about 0.5 ms a decode step on a GB10 */
 #ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel for schedule(dynamic, 1) if (reads > 1)
 #endif
     for (int r = 0; r < reads; r++) {
         const int i = to_read[r];
@@ -2260,6 +2542,158 @@ static void expert_block_read(GModel *m, int index, const int *ids, int here,
     }
     m->t_disk += now_s() - t_batch0;  /* fuori dalla regione omp: e' il muro del batch */
 }
+
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+/* ---- G53_LOOKAHEAD: the next MoE layer's experts read while this one computes ----------
+ * A decode step on the expert tier reads the experts neither the tier nor the RAM cache holds
+ * when their layer comes (ffn_vk_cpu: expert_block_read, then the compute): the disk waits for
+ * the layer and the layer for the disk. Once a layer has routed, the next MoE layer's router
+ * runs on this layer's input (the input changes little from one layer to the next), and the
+ * interest ledger (expert_ledger.h: each prediction scored when its layer routes, by source and
+ * rank) picks the likeliest the next layer's tier and cache lack, up to 8, none under
+ * G53_LEDGER_FLOOR (0.3). A thread reads them into that layer's cache while this layer computes
+ * and stops when the layer arrives (g53la_wait), the read in flight finished. The prediction only
+ * chooses what to read: the layer routes on its own input, and a wrong read is a cache entry.
+ * G53_LOOKAHEAD=0: off. */
+static ExpertLedger g_g53_el;
+static int g_g53_el_tried;
+static struct {
+    pthread_mutex_t mx; pthread_cond_t cv, done;
+    int started, have, busy, stop, layer, n, ids[8], wlayer, rlayer, rn, rids[8];
+    GModel *m;
+} g_g53la = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER,
+             0, 0, 0, 0, -1, 0, {0}, -1, -1, 0, {0}, NULL};
+static unsigned long long g_g53la_reads, g_g53la_used, g_g53la_steps;
+static int g53la_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("G53_LOOKAHEAD"); on = !(e && *e == '0'); }
+    return on;
+}
+static ExpertLedger *g53_ledger(const GModel *m) {
+    if (!g_g53_el_tried) {
+        g_g53_el_tried = 1;
+        const char *f = getenv("G53_LEDGER_FLOOR");
+        const float floor = f && *f ? (float)atof(f) : 0.85f;   /* t101/t105: lower floors read more and lost */
+        if (el_init(&g_g53_el, m->c.n_layers, m->c.topk, 1024, floor))
+            fprintf(stderr, "[glm53] look-ahead: the next MoE layer's likeliest experts read while this one computes "
+                            "(router ranks and the token before's, by measured precision; none under %.2f; G53_LOOKAHEAD=0 off)\n", floor);
+    }
+    return g_g53_el.on ? &g_g53_el : NULL;
+}
+/* eid into layer's RAM cache when it is not there: the least recently used slot (expert_block_reserve's
+ * choice without the tier's preference, which this thread does not ask). 1 when it read. */
+static int g53la_read_one(GModel *m, int layer, int eid) {
+    LCache *cache = &m->ecache[layer];
+    for (int j = 0; j < cache->n; j++) if (cache->s[j].eid == eid) return 0;
+    Slot *victim;
+    if (cache->n < cache->cap) victim = &cache->s[cache->n++];
+    else {
+        const int v = g53_victim(m, cache, layer, 0);
+        if (cache->s[v].pin) return 0;   /* every slot the tier's: no read ahead */
+        victim = &cache->s[v];
+    }
+    victim->used = ++m->clock;
+    victim->eid = -1;
+    expert_read(m, layer, eid, victim);
+    return 1;
+}
+static void *g53la_main(void *arg) {
+    (void)arg;
+    coli_team_unpin_self();   /* not its starter's pinned core */
+    pthread_mutex_lock(&g_g53la.mx);
+    for (;;) {
+        while (!g_g53la.have) pthread_cond_wait(&g_g53la.cv, &g_g53la.mx);
+        g_g53la.have = 0;
+        const int layer = g_g53la.layer, n = g_g53la.n;
+        int ids[8];
+        memcpy(ids, g_g53la.ids, (size_t)n * sizeof(int));
+        GModel *m = g_g53la.m;
+        g_g53la.rlayer = layer; g_g53la.rn = 0;
+        for (int k = 0; k < n && !g_g53la.stop && !g_g53la.have; k++) {
+            g_g53la.wlayer = layer;
+            pthread_mutex_unlock(&g_g53la.mx);
+            const int got = g53la_read_one(m, layer, ids[k]);
+            pthread_mutex_lock(&g_g53la.mx);
+            g_g53la.wlayer = -1;
+            if (got) { g_g53la.rids[g_g53la.rn++] = ids[k]; g_g53la_reads++; }
+            pthread_cond_broadcast(&g_g53la.done);
+        }
+        if (!g_g53la.have) g_g53la.busy = 0;
+        pthread_cond_broadcast(&g_g53la.done);
+    }
+    return NULL;
+}
+static void g53la_post(GModel *m, int layer, const int *ids, int n) {
+    if (n < 1) return;
+    pthread_mutex_lock(&g_g53la.mx);
+    if (!g_g53la.started) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, g53la_main, NULL) != 0) { pthread_mutex_unlock(&g_g53la.mx); return; }
+        pthread_detach(th);
+        g_g53la.started = 1;
+    }
+    g_g53la.m = m; g_g53la.layer = layer; g_g53la.n = n > 8 ? 8 : n;
+    memcpy(g_g53la.ids, ids, (size_t)g_g53la.n * sizeof(int));
+    g_g53la.have = 1; g_g53la.busy = 1; g_g53la.stop = 0;
+    pthread_cond_signal(&g_g53la.cv);
+    pthread_mutex_unlock(&g_g53la.mx);
+}
+/* layer about to use its cache: the reads into it stop after the one in flight; those the layer's
+ * own routing (chosen[0..k)) uses are counted */
+static void g53la_wait(int layer, const int *chosen, int k) {
+    if (!g_g53la.started) return;
+    pthread_mutex_lock(&g_g53la.mx);
+    if (g_g53la.busy && g_g53la.rlayer == layer) g_g53la.stop = 1;
+    while (g_g53la.wlayer == layer || (g_g53la.busy && g_g53la.rlayer == layer && !g_g53la.have))
+        pthread_cond_wait(&g_g53la.done, &g_g53la.mx);
+    if (g_g53la.rlayer == layer) {
+        for (int r = 0; r < g_g53la.rn; r++)
+            for (int j = 0; j < k; j++) if (chosen[j] == g_g53la.rids[r]) { g_g53la_used++; break; }
+        g_g53la.rn = 0; g_g53la.rlayer = -1;
+    }
+    pthread_mutex_unlock(&g_g53la.mx);
+}
+typedef struct { GModel *m; int layer; } G53Have;
+static int g53_have(void *ctx, int eid) {
+    const G53Have *h = ctx;
+    if (XT(resident)(h->layer, eid)) return 1;
+    const LCache *cache = &h->m->ecache[h->layer];
+    for (int j = 0; j < cache->n; j++) if (cache->s[j].eid == eid) return 1;
+    return 0;
+}
+/* a decode row's routing of layer index done (chosen): the ledger scores it, and the next MoE
+ * layer's router on the same input picks what to read ahead */
+static void g53la_step(GModel *m, int index, const float *x, const int *chosen) {
+    const Cfg *c = &m->c;
+    ExpertLedger *el = g53_ledger(m);
+    if (!el) return;
+    el_resolve(el, index, chosen, c->topk);
+    const int nl = index + 1;
+    if (nl >= m->layer_end || nl < c->first_dense || !m->layer[nl].router) return;
+    const GLayer *ln = &m->layer[nl];
+    const int E = c->n_experts, D = c->hidden, K = c->topk;
+    float *choice = malloc((size_t)E * sizeof(float));
+    if (!choice) return;
+    if (g_g53_next_scores) memcpy(choice, g_g53_next_scores, (size_t)E * sizeof(float));
+    else g53_router_dots(ln->router, E, D, x, 1, choice);
+    for (int e = 0; e < E; e++) choice[e] = sigmoidf_(choice[e]) + (ln->rbias ? ln->rbias[e] : 0.0f);
+    int pred[EL_RANKS];
+    const int np = K < EL_RANKS ? K : EL_RANKS;
+    for (int k = 0; k < np; k++) {
+        int best = 0;
+        for (int e = 1; e < E; e++) if (choice[e] > choice[best]) best = e;
+        pred[k] = best; choice[best] = -INFINITY;
+    }
+    free(choice);
+    G53Have have = {m, nl};
+    int ids[8];
+    static int most = -1;   /* G53_LOOKAHEAD_MAX: reads a layer at most (the RAM cache is small beside the host pool) */
+    if (most < 0) { const char *e = getenv("G53_LOOKAHEAD_MAX"); most = e && atoi(e) > 0 ? atoi(e) : 2; if (most > 8) most = 8; }
+    const int n = el_plan(el, nl, pred, np, g53_have, &have, ids, most);
+    g_g53la_steps++;
+    g53la_post(m, nl, ids, n);
+}
+#endif
 
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
 /* ---- the routed experts on the Vulkan device (COLI_VULKAN=1) -----------------------
@@ -2303,13 +2737,18 @@ static void glm53_drop_rows(Slot *slot) { free(slot->vk_rows); slot->vk_rows = N
 static int glm53_vk_load_batch(void *ctx, int index, const int *e, int n, VktExpertSrc *srcs, void **h) {
     GModel *m = ctx;
     LCache *cache = &m->ecache[index];
-    if (n > cache->cap) n = cache->cap;
+    /* held until the tier's release (vk_tier.h), not only until the next read: the device reads a decode step's held
+     * experts in place (COLI_VK_TIER_ATS) while the CPU's misses are read into the same cache (#3429). The CPU keeps
+     * room for a row's top-k besides */
+    const int most = g53_room(cache) - m->c.topk;
+    if (n > most) n = most;
     if (n < 1 || n > 64) return 0;
     int slot_of[64], to_read[64];
     expert_block_read(m, index, e, n, slot_of, to_read);
     for (int u = 0; u < n; u++) {
         Slot *slot = &cache->s[slot_of[u]];
         slot->used = ++m->clock;
+        slot->pin++;
         srcs[u] = glm53_slot_src(m, index, slot); h[u] = slot;
     }
     return n;
@@ -2317,15 +2756,151 @@ static int glm53_vk_load_batch(void *ctx, int index, const int *e, int n, VktExp
 static int glm53_vk_load(void *ctx, int index, int e, VktExpertSrc *src, void **h) {
     return glm53_vk_load_batch(ctx, index, &e, 1, src, h) == 1;
 }
-static void glm53_vk_unhold(void *ctx, void *h) { (void)ctx; glm53_drop_rows((Slot *)h); }
+static void glm53_vk_unhold(void *ctx, void *h) {
+    (void)ctx;
+    Slot *slot = h;
+    if (slot->pin > 0) slot->pin--;
+    if (!slot->pin) glm53_drop_rows(slot);   /* another hold of the same expert still reads its rows */
+}
+/* G53_CPU1 (on): a decode row's CPU experts of a block at once, where each was mlp3_rows' three calls (a parallel
+ * region each, split statically over cores of two speeds: some 15 a layer). x quantized once, every expert's gate
+ * and up rows in one region handed out dynamically, swiglu_clamped, each activation quantized, every down row in a
+ * second region: gq_row_all on the same rows and the same quantized activations as mm takes for one row
+ * (gq_matmul_act's path below GQ_EXACT_ROWS), so the same bits. 0, nothing done: a block whose matrices are not
+ * all plain GGUF blocks the integer kernels take. */
+static int g53_cpu1_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("G53_CPU1"); on = !(e && *e == '0'); }
+    return on;
+}
+static int g53_cpu1(GModel *m, int index, const float *x, const int *eids, int here, const int *slot_of,
+                    const uint8_t *want, const int *ib, int n, float *ctb) {
+    const Cfg *c = &m->c;
+    const int D = c->hidden;
+    if (here < 1 || here > 64) return 0;
+    LCache *cache = &m->ecache[index];
+    Mat G[64], U[64], Dn[64];
+    for (int u = 0; u < here; u++) {
+        expert_mats(m, index, &cache->s[slot_of[u]], &G[u], &U[u], &Dn[u]);
+        const Mat *w[3] = {&G[u], &U[u], &Dn[u]};
+        for (int k = 0; k < 3; k++)
+            if (w[k]->fmt != G53_GGML || w[k]->resident || !w[k]->q4 || gq_r16_base(w[k]->gs) >= 0 || !gq_int_ok(w[k]->gs, w[k]->columns))
+                return 0;
+        if (G[u].rows != G[0].rows || U[u].rows != G[0].rows || G[u].columns != D || U[u].columns != D ||
+            Dn[u].columns != G[0].rows || Dn[u].rows != D) return 0;
+    }
+    const int F = G[0].rows;
+    static float *buf; static size_t cap;
+    const size_t need = (size_t)here * (2 * (size_t)F + (size_t)D);
+    if (need > cap) {
+        float *nb = (float *)realloc(buf, need * sizeof(float));
+        if (!nb) return 0;
+        buf = nb; cap = need;
+    }
+    float *sg = buf, *su = sg + (size_t)here * F, *y = su + (size_t)here * F;
+    gq_act ax; memset(&ax, 0, sizeof ax);
+    if (gq_act_set(&ax, x, 1, D)) { gq_act_free(&ax); return 0; }
+    const int64_t rgu0 = gq_row_bytes(G[0].gs, D);
+    (void)rgu0;
+    #pragma omp parallel for schedule(dynamic, 16)
+    for (long r = 0; r < (long)here * 2 * F; r++) {
+        const int u = (int)(r / (2 * F)), rr = (int)(r % (2 * F)), k = rr >= F, o = k ? rr - F : rr;
+        const Mat *w = k ? &U[u] : &G[u];
+        gq_row_all((k ? su : sg) + (size_t)u * F + o, F, &ax, w->q4 + (size_t)o * (size_t)gq_row_bytes(w->gs, D), w->gs, D);
+    }
+    gq_act_free(&ax);
+    for (int u = 0; u < here; u++) swiglu_clamped(sg + (size_t)u * F, su + (size_t)u * F, F, c->swiglu_limit);
+    gq_act ad[64];
+    memset(ad, 0, sizeof ad);
+    int bad = 0;
+    for (int u = 0; u < here && !bad; u++) bad = gq_act_set(&ad[u], sg + (size_t)u * F, 1, F) != 0;
+    if (!bad) {
+        #pragma omp parallel for schedule(dynamic, 16)
+        for (long r = 0; r < (long)here * D; r++) {
+            const int u = (int)(r / D), o = (int)(r % D);
+            gq_row_all(y + (size_t)u * D + o, D, &ad[u], Dn[u].q4 + (size_t)o * (size_t)gq_row_bytes(Dn[u].gs, F), Dn[u].gs, F);
+        }
+    }
+    for (int u = 0; u < here; u++) gq_act_free(&ad[u]);
+    if (bad) return 0;
+    for (int u = 0; u < here; u++)
+        for (int i = 0; i < n; i++)
+            if (want[i] && ib[i] == eids[u]) memcpy(ctb + (size_t)i * D, y + (size_t)u * D, (size_t)D * sizeof(float));
+    return 1;
+}
 /* Pairs i of one block that want[i] marks, on the CPU: their experts in first-seen
  * order, in blocks of the layer's cache slots as ffn_layer reads them, each computed
  * once for all its rows into ctb[i]. note: offer each to the tier. */
+/* COLI_VK_TIER_IDLE (the CUDA tier): a prompt step's experts the CPU keeps from the start, computed while the tier's
+ * issue waits for a sub-batch still on the device (vk_tier.h's cpu_plan/cpu_idle), each as ffn_vk_cpu computes it: its
+ * rows gathered in pair order, one mlp3_rows, its products into ctb by pair. ffn_layer_vk then leaves them out of the
+ * CPU share after the issue and gives the tier their notes there (none from inside the issue; a slot reused meanwhile
+ * gives none). The same products in the same places, summed in rank order as before. */
+static struct {
+    int on, index, rows, K, n, next, cap, rcap;
+    GModel *m; const float *x, *wb; const int *ib;
+    float *ctb, *sg, *su, *tmp, *xg;
+    int *eids, *slot_e, *rws; uint8_t *done;
+} g_g53i;
+static void g53i_plan(void *ctx, int layer, const int *eids, int n) {
+    (void)ctx;
+    if (!g_g53i.on || layer != g_g53i.index || n < 1 || n > g_g53i.cap) return;
+    memcpy(g_g53i.eids, eids, (size_t)n * sizeof(int));
+    g_g53i.n = n; g_g53i.next = 0;
+}
+static int g53i_idle(void *ctx) {
+    (void)ctx;
+    if (!g_g53i.on || g_g53i.next >= g_g53i.n) return 0;
+    GModel *m = g_g53i.m;
+    const Cfg *c = &m->c;
+    const int D = c->hidden, index = g_g53i.index, K = g_g53i.K, n = g_g53i.rows * K, eid = g_g53i.eids[g_g53i.next++];
+    int so[1], tr[1];
+    expert_block_read(m, index, &eid, 1, so, tr);
+    Slot *slot = &m->ecache[index].s[so[0]];
+    slot->used = ++m->clock;
+    Mat gate, up, down;
+    expert_mats(m, index, slot, &gate, &up, &down);
+    int R = 0;
+    for (int i = 0; i < n; i++) if (g_g53i.wb[i] != 0.0f && g_g53i.ib[i] == eid) {
+        memcpy(g_g53i.xg + (size_t)R * D, g_g53i.x + (size_t)(i / K) * D, (size_t)D * sizeof(float));
+        g_g53i.rws[R++] = i;
+    }
+    if (R) {
+        mlp3_rows(g_g53i.tmp, g_g53i.xg, R, &gate, &up, &down, c->swiglu_limit, g_g53i.sg, g_g53i.su);
+        for (int r = 0; r < R; r++)
+            memcpy(g_g53i.ctb + (size_t)g_g53i.rws[r] * D, g_g53i.tmp + (size_t)r * D, (size_t)D * sizeof(float));
+    }
+    g_g53i.done[eid] = 1; g_g53i.slot_e[eid] = so[0];
+    return g_g53i.next < g_g53i.n;
+}
+/* the step's job set up before its issue (0: not this step's: a decode row, the job's arrays not to be had) */
+static int g53i_begin(GModel *m, int index, const float *x, int rows, int K, const int *ib, const float *wb,
+                      float *ctb, float *sg, float *su, float *tmp, float *xg) {
+    const int E = m->c.n_experts;
+    if (rows < 2 || E < 1) return 0;
+    if (g_g53i.cap < E) {
+        free(g_g53i.eids); free(g_g53i.slot_e); free(g_g53i.done);
+        g_g53i.eids = malloc((size_t)E * sizeof(int)); g_g53i.slot_e = malloc((size_t)E * sizeof(int)); g_g53i.done = malloc((size_t)E);
+        g_g53i.cap = g_g53i.eids && g_g53i.slot_e && g_g53i.done ? E : 0;
+        if (!g_g53i.cap) return 0;
+    }
+    if (g_g53i.rcap < rows * K) {
+        free(g_g53i.rws);
+        g_g53i.rws = malloc((size_t)rows * K * sizeof(int));
+        g_g53i.rcap = g_g53i.rws ? rows * K : 0;
+        if (!g_g53i.rcap) return 0;
+    }
+    memset(g_g53i.done, 0, (size_t)E);
+    g_g53i.m = m; g_g53i.index = index; g_g53i.x = x; g_g53i.rows = rows; g_g53i.K = K; g_g53i.ib = ib; g_g53i.wb = wb;
+    g_g53i.ctb = ctb; g_g53i.sg = sg; g_g53i.su = su; g_g53i.tmp = tmp; g_g53i.xg = xg;
+    g_g53i.n = g_g53i.next = 0; g_g53i.on = 1;
+    return 1;
+}
 static void ffn_vk_cpu(GModel *m, int index, const float *x, int rows, int K, const int *ib,
                        const uint8_t *want, float *ctb, float *sg, float *su, float *tmp,
                        float *xg, int note) {
     const Cfg *c = &m->c;
-    const int D = c->hidden, n = rows * K, block = m->ecache[index].cap;
+    const int D = c->hidden, n = rows * K, block = g53_room(&m->ecache[index]);   /* the tier's holds stay (#3429) */
     int *uq = malloc((size_t)n * sizeof(int)), *rws = malloc((size_t)rows * sizeof(int));
     int *slot_of = malloc((size_t)block * sizeof(int)), *to_read = malloc((size_t)block * sizeof(int));
     if (!uq || !rws || !slot_of || !to_read) { fprintf(stderr, "OOM in the expert tier's CPU share\n"); exit(1); }
@@ -2340,10 +2915,20 @@ static void ffn_vk_cpu(GModel *m, int index, const float *x, int rows, int K, co
     for (int base = 0; base < nu; base += block) {
         const int here = base + block <= nu ? block : nu - base;
         expert_block_read(m, index, uq + base, here, slot_of, to_read);
+        /* a decode row: the block's experts at once (G53_CPU1), then each one's books and note as below */
+        const int at_once = rows == 1 && g53_cpu1_on() && g53_cpu1(m, index, x, uq + base, here, slot_of, want, ib, n, ctb);
         for (int u = 0; u < here; u++) {
             const int eid = uq[base + u];
             Slot *slot = &cache->s[slot_of[u]];
             slot->used = ++m->clock;
+            if (at_once) {
+                if (note && (!g53_gx_ilv(m, index) || XT(wants)(index, eid))) {
+                    VktExpertSrc src = glm53_slot_src(m, index, slot);
+                    XT(note)(index, eid, &src);
+                    glm53_drop_rows(slot);
+                }
+                continue;
+            }
             Mat gate, up, down;
             expert_mats(m, index, slot, &gate, &up, &down);
             int R = 0;
@@ -2363,6 +2948,120 @@ static void ffn_vk_cpu(GModel *m, int index, const float *x, int rows, int K, co
     }
     free(uq); free(rws); free(slot_of); free(to_read);
 }
+/* ---- G53_FETCH_AHEAD: a decode step's missing experts read while the layer computes the rest ----------
+ * ffn_vk_cpu reads the experts neither the tier nor the RAM cache holds (expert_block_read), then
+ * computes: the CPU and the device's batch wait for the disk. Here a decode row's misses get their
+ * slots on the engine's thread (the least recently used, as expert_block_reserve picks them, after
+ * the row's hits are touched so none of them is a victim) and a thread of their own reads them while
+ * the CPU computes the hits (G53_FETCH_THREADS readers, 4, each taking the next); then they are
+ * computed, before the tier's join, so the device's batch still runs under them. The same products in the same places (ctb by pair), summed in rank order as
+ * before. Off by default (G53_FETCH_AHEAD=1 on): on an i5-13500 at 65 W the disk's wait fell but the
+ * token took 6% longer, the reads costing the experts' threads more than they saved (t107, t109). */
+static int g53fa_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("G53_FETCH_AHEAD"); on = e && *e == '1'; }   /* off: t107/t109 measured it slower */
+    return on;
+}
+#define G53FA_MAX 32
+#define G53FA_THREADS 8
+/* the readers share one list: each takes the next miss, the last to finish says so */
+static struct {
+    pthread_mutex_t mx; pthread_cond_t cv, done;
+    int started, busy, layer, n, next, finished, ids[G53FA_MAX], slots[G53FA_MAX];
+    unsigned gen;
+    GModel *m;
+} g_g53fa = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, -1, 0, 0, 0, {0}, {0}, 0, NULL};
+static unsigned long long g_g53fa_reads, g_g53fa_steps;
+static double g_g53fa_wait_s;
+static int g53fa_threads(void) {   /* G53_FETCH_THREADS: the readers (4) */
+    static int n = -1;
+    if (n < 0) { const char *e = getenv("G53_FETCH_THREADS"); n = e && atoi(e) > 0 ? atoi(e) : 4; if (n > G53FA_THREADS) n = G53FA_THREADS; }
+    return n;
+}
+static void *g53fa_main(void *arg) {
+    (void)arg;
+    coli_team_unpin_self();   /* not its starter's pinned core */
+    unsigned seen = 0;
+    pthread_mutex_lock(&g_g53fa.mx);
+    for (;;) {
+        while (g_g53fa.gen == seen || g_g53fa.next >= g_g53fa.n) {
+            if (g_g53fa.gen != seen) seen = g_g53fa.gen;   /* a list already taken: wait for the next */
+            pthread_cond_wait(&g_g53fa.cv, &g_g53fa.mx);
+        }
+        seen = g_g53fa.gen;
+        while (g_g53fa.next < g_g53fa.n) {
+            const int k = g_g53fa.next++, layer = g_g53fa.layer, eid = g_g53fa.ids[k], slot = g_g53fa.slots[k];
+            GModel *m = g_g53fa.m;
+            pthread_mutex_unlock(&g_g53fa.mx);
+            expert_read(m, layer, eid, &m->ecache[layer].s[slot]);
+            pthread_mutex_lock(&g_g53fa.mx);
+            if (++g_g53fa.finished == g_g53fa.n) { g_g53fa.busy = 0; pthread_cond_broadcast(&g_g53fa.done); }
+        }
+    }
+    return NULL;
+}
+/* the misses of layer (ids, their reserved slots) to the readers: 0 when none could start */
+static int g53fa_post(GModel *m, int layer, const int *ids, const int *slots, int n) {
+    pthread_mutex_lock(&g_g53fa.mx);
+    while (g_g53fa.started < g53fa_threads()) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, g53fa_main, NULL) != 0) break;
+        pthread_detach(th);
+        g_g53fa.started++;
+    }
+    if (!g_g53fa.started) { pthread_mutex_unlock(&g_g53fa.mx); return 0; }
+    g_g53fa.m = m; g_g53fa.layer = layer; g_g53fa.n = n; g_g53fa.next = 0; g_g53fa.finished = 0;
+    memcpy(g_g53fa.ids, ids, (size_t)n * sizeof(int)); memcpy(g_g53fa.slots, slots, (size_t)n * sizeof(int));
+    g_g53fa.busy = 1; g_g53fa.gen++;
+    pthread_cond_broadcast(&g_g53fa.cv);
+    pthread_mutex_unlock(&g_g53fa.mx);
+    g_g53fa_reads += (unsigned long long)n; g_g53fa_steps++;
+    return 1;
+}
+static void g53fa_wait(GModel *m) {
+    const double t0 = now_s();
+    pthread_mutex_lock(&g_g53fa.mx);
+    while (g_g53fa.busy) pthread_cond_wait(&g_g53fa.done, &g_g53fa.mx);
+    pthread_mutex_unlock(&g_g53fa.mx);
+    const double w = now_s() - t0;
+    g_g53fa_wait_s += w; m->t_disk += w;
+}
+/* a decode row's wanted pairs (want[0..n), ids ib) split: those whose expert the RAM cache holds stay
+ * in want, the others move to late with their slots reserved and posted to the thread. The number of
+ * misses posted; 0 leaves want as it was. */
+static int g53fa_split(GModel *m, int index, const int *ib, int n, uint8_t *want, uint8_t *late) {
+    LCache *cache = &m->ecache[index];
+    int miss[G53FA_MAX], nm = 0;
+    for (int i = 0; i < n; i++) {
+        late[i] = 0;
+        if (!want[i]) continue;
+        int found = 0;
+        for (int j = 0; j < cache->n && !found; j++)
+            if (cache->s[j].eid == ib[i]) { cache->s[j].used = ++m->clock; found = 1; }   /* a hit: not a victim below */
+        if (found) continue;
+        int dup = 0;
+        for (int k = 0; k < nm; k++) if (miss[k] == ib[i]) dup = 1;
+        if (!dup && nm < G53FA_MAX) miss[nm++] = ib[i];
+    }
+    if (nm < 1 || nm > g53_room(cache) / 2) return 0;   /* nothing to read, or too much of the cache to hold back */
+    int slots[G53FA_MAX];
+    for (int k = 0; k < nm; k++) {   /* expert_block_reserve's victim, without its hit mark (ffn_vk_cpu makes it later) */
+        Slot *victim;
+        if (cache->n < cache->cap) victim = &cache->s[cache->n++];
+        else victim = &cache->s[g53_victim(m, cache, index, 1)];
+        victim->used = ++m->clock;
+        victim->eid = -1;
+        slots[k] = (int)(victim - cache->s);
+    }
+    if (!g53fa_post(m, index, miss, slots, nm)) {
+        for (int k = 0; k < nm; k++) expert_read(m, index, miss[k], &cache->s[slots[k]]);   /* no thread: read here */
+        return 0;
+    }
+    for (int i = 0; i < n; i++)
+        if (want[i]) for (int k = 0; k < nm; k++) if (ib[i] == miss[k]) { want[i] = 0; late[i] = 1; break; }
+    return nm;
+}
+
 static void ffn_layer_vk(GModel *m, int index, const float *x, int tokens, const int *chosen,
                          const float *weight, float *out, float *sg, float *su, float *tmp, float *xg) {
     const Cfg *c = &m->c;
@@ -2379,17 +3078,49 @@ static void ffn_layer_vk(GModel *m, int index, const float *x, int tokens, const
         const float *xb = x + (size_t)t0 * D;
         const int *ib = chosen + (size_t)t0 * K;
         const float *wb = weight + (size_t)t0 * K;
+        double tp = g53p_on() && rows == 1 ? now_s() : 0;
+        double tq = g53p_on() && rows > 1 ? now_s() : 0, tq1;
+        const int idle = g53i_begin(m, index, xb, rows, K, ib, wb, ctb, sg, su, tmp, xg);   /* COLI_VK_TIER_IDLE */
         const int ndev = XT(issue)(index, xb, rows, K, ib, taken);   /* returns at once */
+        g_g53i.on = 0;
+        if (tp) G53P_MARK(G53P_ISSUE, tp);
+        if (tq) { tq1 = now_s(); m->t_xissue += tq1 - tq; tq = tq1; }
         for (int i = 0; i < n; i++) {
             if (taken[i]) ehit_mark(m, index, ib[i]);
             want[i] = !taken[i] && wb[i] != 0.0f;    /* ffn_layer skips a zero weight too */
         }
+        if (idle && g_g53i.next) {   /* the experts computed while the issue waited: not again; their notes now */
+            for (int i = 0; i < n; i++) if (want[i] && g_g53i.done[ib[i]]) want[i] = 0;
+            for (int u = 0; u < g_g53i.next; u++) {
+                const int eid = g_g53i.eids[u];
+                Slot *slot = &m->ecache[index].s[g_g53i.slot_e[eid]];
+                if (slot->eid == eid && (!g53_gx_ilv(m, index) || XT(wants)(index, eid))) {
+                    VktExpertSrc src = glm53_slot_src(m, index, slot);
+                    XT(note)(index, eid, &src);
+                    glm53_drop_rows(slot);
+                }
+            }
+        }
+        uint8_t late[G53FA_MAX];
+        const int fa = rows == 1 && n <= G53FA_MAX && g53fa_on() ? g53fa_split(m, index, ib, n, want, late) : 0;
         ffn_vk_cpu(m, index, xb, rows, K, ib, want, ctb, sg, su, tmp, xg, 1);
-        if (ndev && !XT(join)(dev)) {               /* the batch failed (the tier stops): those pairs here */
+        if (fa) {   /* the misses, read meanwhile: computed before the join, while the device still works
+                     * (after it, t107: the disk's wait fell ~10 ms a token and the token took 6% longer) */
+            g53fa_wait(m);
+            ffn_vk_cpu(m, index, xb, rows, K, ib, late, ctb, sg, su, tmp, xg, 1);
+            m->hits -= fa;   /* expert_read counted them as misses; ffn_vk_cpu's lookups found them */
+        }
+        if (tp) G53P_MARK(G53P_CPU, tp);
+        if (tq) { tq1 = now_s(); m->t_xcpu += tq1 - tq; tq = tq1; }
+        const int joined = ndev ? XT(join)(dev) : 1;
+        if (tp) G53P_MARK(G53P_JOIN, tp);
+        if (tq) { tq1 = now_s(); m->t_xjoin += tq1 - tq; tq = tq1; }
+        if (!joined) {                              /* the batch failed (the tier stops): those pairs here */
             for (int i = 0; i < n; i++) want[i] = taken[i] && wb[i] != 0.0f;
             ffn_vk_cpu(m, index, xb, rows, K, ib, want, ctb, sg, su, tmp, xg, 0);
             memset(taken, 0, (size_t)n);
         }
+        #pragma omp parallel for schedule(static) if (rows > 8)   /* a row's ranks in order: the same sums */
         for (int t = 0; t < rows; t++) {
             float *dst = out + (size_t)(t0 + t) * D;
             for (int k = 0; k < K; k++) {
@@ -2400,6 +3131,8 @@ static void ffn_layer_vk(GModel *m, int index, const float *x, int tokens, const
                 for (int d = 0; d < D; d++) dst[d] += scale * src[d];
             }
         }
+        if (tp) G53P_MARK(G53P_SUM, tp);
+        if (tq) m->t_xsum += now_s() - tq;
     }
     free(taken); free(want); free(dev); free(ctb);
 }
@@ -2901,6 +3634,7 @@ typedef struct {
 } Glm53Readahead;
 
 static void *glm53_readahead_run(void *arg) {
+    coli_team_unpin_only();   /* not its starter's pinned core (a short-lived thread: its id not kept) */
     Glm53Readahead *r = arg;
     LCache *cache = &r->m->ecache[r->layer];
     for (;;) {
@@ -3004,8 +3738,9 @@ static int glm53_worker_serve_one(GModel *m, int fd, int weight, int *establishe
      * just before, so most recently) never is. With one slot there is no
      * second half and the blocks run in turn. */
     LCache *cache = &m->ecache[layer];
-    const int block = cache->cap >= 2 ? cache->cap / 2 : 1;
-    const int overlap = cache->cap >= 2;
+    const int room = g53_room(cache);   /* the Vulkan tier's holds stay where they are (#3429) */
+    const int block = room >= 2 ? room / 2 : 1;
+    const int overlap = room >= 2;
     int *slot_of = malloc((size_t)2 * block * sizeof(int));
     int *to_read = malloc((size_t)2 * block * sizeof(int));
     int wide = I;
@@ -3208,20 +3943,21 @@ static void ffn_layer_ex(GModel *m, const GLayer *l, int index, const float *x,
     }
 
     const int topk = c->topk;
+    double tr = g53p_on() && tokens == 1 ? now_s() : 0;
+    (void)tr;
     int *chosen = malloc((size_t)tokens * topk * sizeof(int));
     float *weight = malloc((size_t)tokens * topk * sizeof(float));
-    float *score = malloc((size_t)c->n_experts * sizeof(float));
-    if (!chosen || !weight || !score) { fprintf(stderr, "OOM in router\n"); exit(1); }
+    float *scores = malloc((size_t)tokens * c->n_experts * sizeof(float));
+    if (!chosen || !weight || !scores) { fprintf(stderr, "OOM in router\n"); exit(1); }
 
-    /* --- primo tempo: il router, per ogni token --- */
+    /* --- primo tempo: il router, per ogni token (every token's logits at once, g53_router_dots;
+     * then each token's choice, on its own: the routes recorded after, in token order) --- */
+    if (g_g53_pre_scores) memcpy(scores, g_g53_pre_scores, (size_t)tokens * c->n_experts * sizeof(float));
+    else g53_router_dots(l->router, c->n_experts, c->hidden, x, tokens, scores);
+    #pragma omp parallel for schedule(static) if (tokens > 1)
     for (int t = 0; t < tokens; t++) {
-        const float *row = x + (size_t)t * c->hidden;
-        for (int e = 0; e < c->n_experts; e++) {
-            const float *w = l->router + (size_t)e * c->hidden;
-            float sum = 0.0f;
-            for (int d = 0; d < c->hidden; d++) sum += w[d] * row[d];
-            score[e] = sigmoidf_(sum);
-        }
+        float *score = scores + (size_t)t * c->n_experts;
+        for (int e = 0; e < c->n_experts; e++) score[e] = sigmoidf_(score[e]);
         /* la selezione usa score+bias, il PESO usa lo score puro: la
          * distinzione e' sottile e sbagliarla cambia quali esperti contano
          * quanto. */
@@ -3244,13 +3980,16 @@ static void ffn_layer_ex(GModel *m, const GLayer *l, int index, const float *x,
         }
         for (int k = 0; k < topk; k++)
             mine_w[k] = mine_w[k] / (total + 1e-20f) * c->routed_scale;
-
-        /* Record the exact experts and post-normalisation gates applied by
-         * this layer. The shared helper also bumps .coli_usage counters. */
+    }
+    /* Record the exact experts and post-normalisation gates applied by
+     * this layer. The shared helper also bumps .coli_usage counters. */
+    for (int t = 0; t < tokens; t++) {
+        const int *mine = chosen + (size_t)t * topk;
+        const float *mine_w = weight + (size_t)t * topk;
         rt_route(index, t, mine, mine_w, topk);
     }
     rt_trace_end();
-    free(score);
+    free(scores);
 
     /* --- secondo e terzo tempo, a blocchi che stanno in cache ---
      *
@@ -3293,6 +4032,10 @@ static void ffn_layer_ex(GModel *m, const GLayer *l, int index, const float *x,
     /* CLUSTER_WORKERS wins over the device tier: the routed experts were put on
      * other machines on purpose, and the tier keeps what it already holds. */
     if (XT(ready)() && !g_glm53_cluster_n) {   /* the expert tier: routed experts in rank order after the shared */
+        if (tr) G53P_MARK(G53P_ROUTE, tr);
+        g53la_wait(index, chosen, tokens == 1 ? topk : 0);   /* the reads into this layer's cache done */
+        if (tokens == 1 && g53la_on()) g53la_step(m, index, x, chosen);   /* the next layer's, read while this one computes */
+        if (tr) G53P_MARK(G53P_LA, tr);
         ffn_layer_vk(m, index, x, tokens, chosen, weight, out, sg, su, tmp, xg);
         free(row_w); free(row_t); free(xg); free(tmp); free(su); free(sg); free(weight); free(chosen);
         return;
@@ -3319,7 +4062,7 @@ static void ffn_layer_ex(GModel *m, const GLayer *l, int index, const float *x,
     }
 
     LCache *cache = &m->ecache[index];
-    const int block = cache->cap;
+    const int block = g53_room(cache);   /* the Vulkan tier's holds stay where they are (#3429) */
     int *slot_of = malloc((size_t)block * sizeof(int));
     int *to_read = malloc((size_t)block * sizeof(int));
     if (!slot_of || !to_read) { fprintf(stderr, "OOM allocating slots\n"); exit(1); }
@@ -3520,6 +4263,88 @@ static void g53_dho_finish(GModel *m, int fit_n, int fit_tail, int partial) {
 }
 #endif
 
+/* An MLA layer's attention (q_a/q_b, the latent kv_a, kv_b absorbed, o) with its k-pooled indexer: the model's
+ * DSA layers and the MTP head's block (layer n_layers) */
+static void load_mla(GModel *m, GLayer *l, int i) {
+    const Cfg *c = &m->c;
+    const char *P = m->prefix;
+    const int64_t D = c->hidden, H = c->n_heads, IH = c->index_nh;
+    l->qa = load_mat(m, c->q_lora, D, "%slayers.%d.self_attn.q_a_proj.weight", P, i);
+    l->qa_ln = load_f32(m, c->q_lora, "%slayers.%d.self_attn.q_a_layernorm.weight", P, i);
+    l->qb = load_mat(m, H * c->qk_nope, c->q_lora, "%slayers.%d.self_attn.q_b_proj.weight", P, i);
+    l->kva = load_mat(m, c->kv_lora, D, "%slayers.%d.self_attn.kv_a_proj_with_mqa.weight", P, i);
+    l->kva_ln = load_f32(m, c->kv_lora, "%slayers.%d.self_attn.kv_a_layernorm.weight", P, i);
+    {
+        char kvb_name[512];
+        snprintf(kvb_name, sizeof(kvb_name),
+                 "%slayers.%d.self_attn.kv_b_proj.weight", P, i);
+        absorb_kvb(m, l, kvb_name);
+    }
+    l->o = load_mat(m, D, H * c->v_head, "%slayers.%d.self_attn.o_proj.weight", P, i);
+    l->iwq = load_mat(m, IH * c->index_hd, c->q_lora, "%slayers.%d.self_attn.indexer.wq_b.weight", P, i);
+    l->iwk = load_mat(m, c->index_hd, D, "%slayers.%d.self_attn.indexer.wk.weight", P, i);
+    l->iwp = load_mat(m, IH, D, "%slayers.%d.self_attn.indexer.weights_proj.weight", P, i);
+    l->ik_nw = load_f32(m, c->index_hd, "%slayers.%d.self_attn.indexer.k_norm.weight", P, i);
+    l->ik_nb = load_f32(m, c->index_hd, "%slayers.%d.self_attn.indexer.k_norm.bias", P, i);
+    if (m->c.index_kpool > 1) {
+        l->ikpa = load_f32(m, (int64_t)c->index_kpool * c->index_hd,
+                           "%slayers.%d.self_attn.indexer.index_kpool_compress_ape", P, i);
+        l->ikpg = load_mat(m, c->index_hd, D, "%slayers.%d.self_attn.indexer.index_kpool_compress_gate", P, i);
+    }
+}
+/* a MoE layer's router (its pick bias) and shared expert */
+static void load_moe_trunk(GModel *m, GLayer *l, int i) {
+    const Cfg *c = &m->c;
+    const char *P = m->prefix;
+    const int64_t D = c->hidden, shared = (int64_t)c->moe_inter * c->n_shared;
+    char probe[256];
+    l->router = load_f32(m, c->n_experts * D, "%slayers.%d.mlp.gate.weight", P, i);
+    l->rbias = st_find(&m->S, (snprintf(probe, sizeof(probe),
+                "%slayers.%d.mlp.gate.e_score_correction_bias", P, i), probe))
+               ? load_f32(m, c->n_experts, "%s", probe) : NULL;
+    l->rg = load_mat(m, shared, D, "%slayers.%d.mlp.shared_experts.gate_proj.weight", P, i);
+    l->ru = load_mat(m, shared, D, "%slayers.%d.mlp.shared_experts.up_proj.weight", P, i);
+    l->rd = load_mat(m, D, shared, "%slayers.%d.mlp.shared_experts.down_proj.weight", P, i);
+}
+/* The MTP head (num_nextn_predict_layers, layer n_layers of the checkpoint or a GGUF's blk.N.nextn.*): its dense
+ * matrices loaded now (the CUDA build multiplies them on the card, cu_dense.h), its routed experts the first time a
+ * draft picks them, kept on the CPU. GLM53_MTP=0: no drafts. */
+static void g53_mtp_load(GModel *m) {
+    const Cfg *c = &m->c;
+    const char *P = m->prefix, *e = getenv("GLM53_MTP");
+    const int L = c->n_layers, D = c->hidden, E = c->n_experts;
+    char probe[512];
+    memset(&m->mtp, 0, sizeof m->mtp);
+    if (c->n_mtp < 1 || E < 1 || c->kv_lora < 1 || (e && *e == '0')) return;
+#ifndef COLI_CUDA
+    if (!(e && *e == '1')) return;   /* only the CUDA chain's head pays off by default */
+#endif
+    snprintf(probe, sizeof probe, "%slayers.%d.eh_proj.weight", P, L);
+    if (!st_find(&m->S, probe)) {
+        fprintf(stderr, "[glm53] the config declares an MTP head and the checkpoint has none (%s): no drafts\n", probe);
+        return;
+    }
+    GLayer *l = &m->mtp.l;
+    l->in_ln = load_f32(m, D, "%slayers.%d.input_layernorm.weight", P, L);
+    l->post_ln = load_f32(m, D, "%slayers.%d.post_attention_layernorm.weight", P, L);
+    load_mla(m, l, L);
+    load_moe_trunk(m, l, L);
+    l->eg = calloc((size_t)E, sizeof(Mat)); l->eu = calloc((size_t)E, sizeof(Mat)); l->ed = calloc((size_t)E, sizeof(Mat));
+    m->mtp.loaded = calloc((size_t)E, 1);
+    if (!l->eg || !l->eu || !l->ed || !m->mtp.loaded) { fprintf(stderr, "OOM loading the MTP head\n"); exit(1); }
+    m->mtp.eh = load_mat(m, D, 2 * (int64_t)D, "%slayers.%d.eh_proj.weight", P, L);
+    m->mtp.enorm = load_f32(m, D, "%slayers.%d.enorm.weight", P, L);
+    m->mtp.hnorm = load_f32(m, D, "%slayers.%d.hnorm.weight", P, L);
+    m->mtp.norm = load_f32(m, D, "%slayers.%d.shared_head.norm.weight", P, L);
+    m->mtp.swap = getenv("GLM53_MTP_SWAP") && atoi(getenv("GLM53_MTP_SWAP"));
+    m->mtp.prenorm = getenv("GLM53_MTP_PRENORM") && atoi(getenv("GLM53_MTP_PRENORM"));
+    m->mtp.cpu_ok = e && *e == '1';
+    { const char *p2 = getenv("GLM53_MTP_P2"); m->mtp.p2 = p2 && *p2 ? (float)atof(p2) : 0.95f; }
+    m->mtp.on = 1;
+    fprintf(stderr, "[glm53] MTP head: layer %d drafts a token a decode step on the CUDA chain, verified with it "
+                    "(GLM53_MTP=0: none, 1: on the CPU too)\n", L);
+}
+
 static void model_load_range(GModel *m, const char *dir, int layer_begin,
                              int layer_end, int load_io) {
     load_cfg(&m->c, dir);
@@ -3532,7 +4357,6 @@ static void model_load_range(GModel *m, const char *dir, int layer_begin,
      * [(2+hc)*hc, hc*hidden], come in hyper_connections.h. */
     const Cfg *c = &m->c;
     const int64_t D = c->hidden, hc = c->hc_mult, hc_mix = (2 + hc) * hc;
-    const int64_t H = c->n_heads, IH = c->index_nh, shared = (int64_t)c->moe_inter * c->n_shared;
     char probe[256];
 
     if (layer_end < 0 || layer_end > m->c.n_layers) layer_end = m->c.n_layers;
@@ -3591,28 +4415,7 @@ static void model_load_range(GModel *m, const char *dir, int layer_begin,
         l->hc_ffn_base = load_f32(m, hc_mix, "%slayers.%d.hc_ffn_base", P, i);
         l->hc_ffn_scale = load_f32(m, 3, "%slayers.%d.hc_ffn_scale", P, i);
         if (m->c.is_full[i]) {
-            l->qa = load_mat(m, c->q_lora, D, "%slayers.%d.self_attn.q_a_proj.weight", P, i);
-            l->qa_ln = load_f32(m, c->q_lora, "%slayers.%d.self_attn.q_a_layernorm.weight", P, i);
-            l->qb = load_mat(m, H * c->qk_nope, c->q_lora, "%slayers.%d.self_attn.q_b_proj.weight", P, i);
-            l->kva = load_mat(m, c->kv_lora, D, "%slayers.%d.self_attn.kv_a_proj_with_mqa.weight", P, i);
-            l->kva_ln = load_f32(m, c->kv_lora, "%slayers.%d.self_attn.kv_a_layernorm.weight", P, i);
-            {
-                char kvb_name[512];
-                snprintf(kvb_name, sizeof(kvb_name),
-                         "%slayers.%d.self_attn.kv_b_proj.weight", P, i);
-                absorb_kvb(m, l, kvb_name);
-            }
-            l->o = load_mat(m, D, H * c->v_head, "%slayers.%d.self_attn.o_proj.weight", P, i);
-            l->iwq = load_mat(m, IH * c->index_hd, c->q_lora, "%slayers.%d.self_attn.indexer.wq_b.weight", P, i);
-            l->iwk = load_mat(m, c->index_hd, D, "%slayers.%d.self_attn.indexer.wk.weight", P, i);
-            l->iwp = load_mat(m, IH, D, "%slayers.%d.self_attn.indexer.weights_proj.weight", P, i);
-            l->ik_nw = load_f32(m, c->index_hd, "%slayers.%d.self_attn.indexer.k_norm.weight", P, i);
-            l->ik_nb = load_f32(m, c->index_hd, "%slayers.%d.self_attn.indexer.k_norm.bias", P, i);
-            if (m->c.index_kpool > 1) {
-                l->ikpa = load_f32(m, (int64_t)c->index_kpool * c->index_hd,
-                                   "%slayers.%d.self_attn.indexer.index_kpool_compress_ape", P, i);
-                l->ikpg = load_mat(m, c->index_hd, D, "%slayers.%d.self_attn.indexer.index_kpool_compress_gate", P, i);
-            }
+            load_mla(m, l, i);
         } else {
             l->kq = load_mat(m, c->kda_proj, D, "%slayers.%d.self_attn.q_proj.weight", P, i);
             l->kk = load_mat(m, c->kda_proj, D, "%slayers.%d.self_attn.k_proj.weight", P, i);
@@ -3661,13 +4464,7 @@ static void model_load_range(GModel *m, const char *dir, int layer_begin,
             l->du = load_mat(m, c->dense_inter, D, "%slayers.%d.mlp.up_proj.weight", P, i);
             l->dd = load_mat(m, D, c->dense_inter, "%slayers.%d.mlp.down_proj.weight", P, i);
         } else {
-            l->router = load_f32(m, c->n_experts * D, "%slayers.%d.mlp.gate.weight", P, i);
-            l->rbias = st_find(&m->S, (snprintf(probe, sizeof(probe),
-                        "%slayers.%d.mlp.gate.e_score_correction_bias", P, i), probe))
-                       ? load_f32(m, c->n_experts, "%s", probe) : NULL;
-            l->rg = load_mat(m, shared, D, "%slayers.%d.mlp.shared_experts.gate_proj.weight", P, i);
-            l->ru = load_mat(m, shared, D, "%slayers.%d.mlp.shared_experts.up_proj.weight", P, i);
-            l->rd = load_mat(m, D, shared, "%slayers.%d.mlp.shared_experts.down_proj.weight", P, i);
+            load_moe_trunk(m, l, i);
             /* Gli esperti quantizzati restano su disco: sono il 97% dei byte
              * e nessuna macchina li tiene in RAM. Un checkpoint f32, come le
              * fixture degli oracoli, e' piccolo e si carica tutto. */
@@ -3683,6 +4480,7 @@ static void model_load_range(GModel *m, const char *dir, int layer_begin,
             }
         }
     }
+    if (load_io && layer_begin == 0 && layer_end == m->c.n_layers) g53_mtp_load(m);
     vision_load(m);
 #ifdef COLI_METAL
     /* Metal is runtime opt-in. Failure is non-fatal: the existing CPU path
@@ -3871,6 +4669,9 @@ static GSession *session_open(const GModel *m, int cap) {
 
 static void session_close(const GModel *m, GSession *s) {
     if (!s) return;
+#ifdef COLI_CUDA
+    g53u_session_gone(s);   /* the CUDA chain's copy of its state goes with it */
+#endif
 #ifdef COLI_VULKAN
     g53c_session_gone(s);   /* the dense chain's copy of its state goes with it */
 #endif
@@ -3878,7 +4679,10 @@ static void session_close(const GModel *m, GSession *s) {
         GLayerState *st = &s->layer[i];
         free(st->latent); free(st->ikeys); free(st->igates);
         free(st->kda_state); free(st->kda_window);
+        for (int r = 0; r < 2; r++) if (s->kst[r]) { free(s->kst[r][i]); free(s->kwin[r][i]); }
     }
+    for (int r = 0; r < 2; r++) { free(s->kst[r]); free(s->kwin[r]); }
+    free(s->mtp.latent); free(s->mtp.ikeys); free(s->mtp.igates); free(s->hrow);
     free(s->kda_scratch);
     free(s->layer);
     free(s);
@@ -3895,6 +4699,10 @@ static void session_close(const GModel *m, GSession *s) {
 static int g53c_forward(GModel *m, GSession *s, float *streams, int n, int start);
 static void g53c_cpu_step(const GModel *m, const GSession *s, int start);
 static int g_vk_chain;
+#endif
+#ifdef COLI_CUDA
+static int g53u_forward(GModel *m, GSession *s, float *streams, int n, int start);
+static void g53u_cpu_step(const GModel *m, const GSession *s, int start);
 #endif
 /* la ricorrenza KDA di uno scatto: stato e finestra di ogni strato lineare */
 typedef struct { float **state, **window; int n_layers; } Glm53PinState;
@@ -3936,6 +4744,16 @@ static float *run_layers(GModel *m, GSession *s, float *streams, float *next,
         begin = done;
     }
 #endif
+#ifdef COLI_CUDA
+    /* every layer on the CUDA chain (glm53_cuchain.h); 0: the CPU below, its state current first;
+     * -1: g_layer_halt stopped it between layers */
+    if (begin == 0 && end == c->n_layers && g53u_wanted(m)) {
+        const int done = g53u_forward(m, s, streams, n, start);
+        if (done < 0) return NULL;
+        if (done >= c->n_layers) return streams;
+        if (!done) g53u_cpu_step(m, s, start);
+    }
+#endif
     float *collapsed = malloc((size_t)n * D * sizeof(float));
     float *normed = malloc((size_t)n * D * sizeof(float));
     float *branch = malloc((size_t)n * D * sizeof(float));
@@ -3944,6 +4762,15 @@ static float *run_layers(GModel *m, GSession *s, float *streams, float *next,
     if (!collapsed || !normed || !branch || !post || !comb) {
         fprintf(stderr, "OOM allocating forward-pass temporaries\n"); exit(1);
     }
+    /* an MTP verify's rows on the CPU (g53_mtp_verify, 2 or 3): each KDA layer a row at a time, its state and window after
+     * each row but the last kept in kst[r] / kwin[r] for g53_mtp_rollback */
+    const int keep = s->keep == start + 1 && (n == 2 || n == 3) && begin == 0 && end == c->n_layers;
+    s->keep_cpu = 0;
+    for (int r = 0; keep && r + 1 < n; r++)
+        if (!s->kst[r] && (!(s->kst[r] = calloc((size_t)c->n_layers, sizeof(float *))) ||
+                           !(s->kwin[r] = calloc((size_t)c->n_layers, sizeof(float *))))) {
+            fprintf(stderr, "OOM allocating the verify's KDA copies\n"); exit(1);
+        }
 
     for (int i = begin; i < end; i++) {
         if (g_layer_halt && i > from && g_layer_halt(g_layer_halt_arg)) {
@@ -3971,6 +4798,18 @@ static float *run_layers(GModel *m, GSession *s, float *streams, float *next,
                  * conversazione, e azzerarlo qui vorrebbe dire ricominciare
                  * la ricorrenza a ogni token generato. */
                 if (c->is_full[i]) mla_layer(c, l, normed, n, branch, st, start);
+                else if (keep) {
+                    const size_t ns = (size_t)c->kda_heads * c->kda_hd * c->kda_hd, nw = (size_t)3 * c->kda_proj * c->conv_k;
+                    for (int r = 0; r < n; r++) {
+                        kda_layer(c, l, normed + (size_t)r * D, 1, branch + (size_t)r * D, st->kda_state, st->kda_window, s->kda_scratch);
+                        if (r + 1 == n) break;
+                        if (!s->kst[r][i] && (!(s->kst[r][i] = malloc(ns * sizeof(float))) || !(s->kwin[r][i] = malloc(nw * sizeof(float))))) {
+                            fprintf(stderr, "OOM allocating the verify's KDA copies\n"); exit(1);
+                        }
+                        memcpy(s->kst[r][i], st->kda_state, ns * sizeof(float));
+                        memcpy(s->kwin[r][i], st->kda_window, nw * sizeof(float));
+                    }
+                }
                 else kda_layer(c, l, normed, n, branch, st->kda_state, st->kda_window,
                                s->kda_scratch);
             } else {
@@ -3987,10 +4826,16 @@ static float *run_layers(GModel *m, GSession *s, float *streams, float *next,
         }
     }
     free(comb); free(post); free(branch); free(normed); free(collapsed);
+    s->keep_cpu = keep ? n : 0;
     return streams;
 }
 #ifdef COLI_VULKAN
+#include "coli_kv_plan.h"   /* the KV cache for the whole context at once (COLI_KV_PLAN) */
+static int g53_slot_ctx_env(void);   /* below: a serve slot's context */
 #include "glm53_chain.h"   /* COLI_VK_CHAIN: every layer's dense chain on the device */
+#endif
+#ifdef COLI_CUDA
+#include "glm53_cuchain.h"   /* COLI_CUDA_CHAIN: every layer on the CUDA chain, the experts on the CUDA tier */
 #endif
 
 /* Rilascio completo del modello.
@@ -4043,7 +4888,7 @@ static void model_release(GModel *m) {
     if (m->ecache) {
         for (int i = 0; i < m->c.n_layers; i++) {
             LCache *cache = &m->ecache[i];
-            for (int j = 0; j < cache->cap; j++) free(cache->s[j].own);
+            for (int j = 0; j < cache->cap; j++) g53_slot_free(&cache->s[j]);
             free(cache->s);
         }
         free(m->ecache);
@@ -4128,6 +4973,8 @@ static void glm_echo(unsigned long long id, int pos, int token,
  * n - need are left unset. */
 static float *forward_span_rows(GModel *m, GSession *s, const int *tokens, int n,
                                 const float *vision, int n_vision, int need) {
+    coli_team_mode(n <= 8);   /* COLI_TEAM_PIN=1: a decode step's (or a verify's few rows) team pinned, a prompt's free */
+    double te = g53p_on() && n == 1 ? now_s() : 0;   /* G53_PHASES: the rows in and out of the layers, the head */
     const Cfg *c = &m->c;
     const int H = c->hc_mult;
     const int start = s->filled;   /* NON 'base': nel ciclo dei layer e' gia' preso */
@@ -4172,8 +5019,10 @@ static float *forward_span_rows(GModel *m, GSession *s, const int *tokens, int n
         exit(1);
     }
 
+    if (te) G53P_MARK(G53P_EDGE, te);
     float *through = run_layers(m, s, streams, next, n, start,
                                 m->layer_begin, m->layer_end);
+    if (te) te = now_s();
     if (!through) {                   /* fermato fra i layer: `filled` non avanza */
         free(next); free(streams);
         return NULL;
@@ -4193,14 +5042,22 @@ static float *forward_span_rows(GModel *m, GSession *s, const int *tokens, int n
         }
     for (int t = 0; t < n; t++)
         rms(normed + (size_t)t * D, collapsed + (size_t)t * D, m->final_norm, D, c->eps);
+    if (m->mtp.on) {   /* the MTP head's input: the last rows' hidden (after the final norm; GLM53_MTP_PRENORM before it) */
+        const int k = n < 3 ? n : 3;
+        if (!s->hrow && !(s->hrow = malloc((size_t)3 * D * sizeof(float)))) { fprintf(stderr, "OOM\n"); exit(1); }
+        memcpy(s->hrow, (m->mtp.prenorm ? collapsed : normed) + (size_t)(n - k) * D, (size_t)k * D * sizeof(float));
+        s->hrow_pos = start + n - k; s->hrow_n = k;
+    }
 
     float *logits = malloc((size_t)n * c->vocab * sizeof(float));
+    if (te) G53P_MARK(G53P_EDGE, te);
     double t_head0 = now_s();
     if (need < 1 || need > n) need = n;
     mm(logits + (size_t)(n - need) * c->vocab, &m->head, normed + (size_t)(n - need) * D, need);
     m->t_head += now_s() - t_head0;
-#ifdef COLI_VULKAN
-    {   /* DUMP=<path> (VK=1 builds): every logits row computed, raw f32, for the Vulkan gates */
+    if (te) G53P_MARK(G53P_HEAD, te);
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+    {   /* DUMP=<path> (VK=1 and CUDA=1 builds): every logits row computed, raw f32, for the chains' gates */
         static FILE *dump; static int said;
         if (!said) { said = 1; const char *p = getenv("DUMP"); if (p && *p) dump = fopen(p, "wb"); }
         if (dump) { fwrite(logits + (size_t)(n - need) * c->vocab, sizeof(float), (size_t)need * c->vocab, dump); fflush(dump); }
@@ -4211,6 +5068,7 @@ static float *forward_span_rows(GModel *m, GSession *s, const int *tokens, int n
     free(normed); free(collapsed);
     free(next); free(streams);
     s->filled = start + n;
+    if (te) G53P_MARK(G53P_EDGE, te);
     return logits;
 }
 
@@ -4244,11 +5102,19 @@ static float *forward_prefill(GModel *m, GSession *s, const int *tokens, int n,
                               int (*halt)(void *), void *halt_arg) {
     const Cfg *c = &m->c;
     const char *setting = getenv("GLM53_PREFILL_CHUNK");
-    int chunk = setting ? atoi(setting) : 128;
+    /* 1024 rows on the CPU (a device chain's budget sets its own below): each chunk reads every layer's experts the RAM
+     * cache lacks again, and a chunk's experts take few rows each, each row its own GEMV below 16. GLM-5.3-Flash
+     * UD-IQ2_XXS on an i5-13500 with 62 GB, a 900-token prompt: 128 rows 4.7-4.8 tok/s and 888 expert reads a token,
+     * 512 5.8-6.0 and 371, 1024 6.5-6.6 and 233, the decode the same; the chunk's buffers about half a GB */
+    int chunk = setting ? atoi(setting) : 1024;
 #ifdef COLI_VULKAN
     /* the dense chain with a chunk from the budget: blocks of its chunk, so a long
      * prompt's MoE steps are big ones the tier can stream */
     if (!setting && !(g_echo_k > 0 && g_echo_id)) { int r = g53c_prefill_rows(m, s, n); if (r > 0) chunk = r; }
+#endif
+#ifdef COLI_CUDA
+    /* the CUDA chain's chunk: a long prompt's MoE steps big ones the tier can stream */
+    if (!setting && !(g_echo_k > 0 && g_echo_id)) { int r = g53u_prefill_rows(m); if (r > 0) chunk = r; }
 #endif
     if (chunk < 1) chunk = 1;
 #if !defined(_WIN32)
@@ -4378,6 +5244,133 @@ static float *forward(GModel *m, const int *tokens, int n,
     return logits;
 }
 
+/* ---------- the MTP head's drafts ----------
+ * A decode step feeds the token it picked (`next`, position p) and the head's draft d of p + 1 together; the main model's
+ * two rows give p + 1's distribution and, when the pick there is d, p + 2's: two tokens for about the cost of one (a
+ * GB10's dense GEMVs take 2 rows in the time of 1, the routed experts the union of their picks). A pick other than d
+ * puts the KDA state back to where the first row left it (the CUDA chain's copies on the card, run_layers' on the
+ * CPU; the latent rows are by position) and drops the second row. The head's input for a main position i is that
+ * row's hidden (after the final norm) and the token at i + 1: eh_proj [enorm(embed(t)); hnorm(h)], its block (MLA with
+ * the k-pooled indexer, then the MoE, no hyper-connections), shared_head.norm, the model's head. Its cache starts with
+ * the turn's decode (no prompt rows). Greedy or sampled alike: the pick at p + 1 is drawn from the main model's row as
+ * without a draft, the draft only decides whether p + 2's row is used. */
+static void g53_mtp_ffn(GModel *m, const float *x, int rows, float *out) {
+    const Cfg *c = &m->c;
+    const int D = c->hidden, E = c->n_experts, K = c->topk, I = c->moe_inter, W = c->moe_inter * (c->n_shared > 1 ? c->n_shared : 1);
+    GLayer *l = &m->mtp.l;
+    float *sc = malloc((size_t)rows * E * sizeof(float)), *sg = malloc((size_t)rows * W * sizeof(float));
+    float *su = malloc((size_t)rows * W * sizeof(float)), *tmp = malloc((size_t)D * sizeof(float));
+    int *pick = malloc((size_t)K * sizeof(int)); float *pw = malloc((size_t)K * sizeof(float));
+    if (!sc || !sg || !su || !tmp || !pick || !pw) { fprintf(stderr, "OOM in the MTP head\n"); exit(1); }
+    g53_router_dots(l->router, E, D, x, rows, sc);
+    mlp3_rows(out, x, rows, &l->rg, &l->ru, &l->rd, c->swiglu_limit, sg, su);
+    for (int t = 0; t < rows; t++) {   /* ffn_layer_ex's picks: the bias for the choice, the sigmoid for the weight */
+        float *score = sc + (size_t)t * E, total = 0.f;
+        for (int e = 0; e < E; e++) score[e] = sigmoidf_(score[e]);
+        for (int k = 0; k < K; k++) {
+            int best = -1; float value = -INFINITY;
+            for (int e = 0; e < E; e++) {
+                int used = 0;
+                for (int j = 0; j < k; j++) if (pick[j] == e) { used = 1; break; }
+                const float choice = score[e] + (l->rbias ? l->rbias[e] : 0.f);
+                if (!used && choice > value) { value = choice; best = e; }
+            }
+            pick[k] = best < 0 ? 0 : best; pw[k] = score[pick[k]]; total += pw[k];
+        }
+        for (int k = 0; k < K; k++) {
+            const int e = pick[k];
+            if (!m->mtp.loaded[e]) {   /* its first pick: read, and kept on the CPU */
+                const char *P = m->prefix; const int Ly = c->n_layers;
+                l->eg[e] = load_mat(m, I, D, "%slayers.%d.mlp.experts.%d.gate_proj.weight", P, Ly, e);
+                l->eu[e] = load_mat(m, I, D, "%slayers.%d.mlp.experts.%d.up_proj.weight", P, Ly, e);
+                l->ed[e] = load_mat(m, D, I, "%slayers.%d.mlp.experts.%d.down_proj.weight", P, Ly, e);
+                l->eg[e].resident = l->eu[e].resident = l->ed[e].resident = 0;
+                m->mtp.loaded[e] = 1;
+            }
+            mlp3(tmp, x + (size_t)t * D, &l->eg[e], &l->eu[e], &l->ed[e], c->swiglu_limit, sg, su);
+            const float w = pw[k] / (total + 1e-20f) * c->routed_scale;
+            float *dst = out + (size_t)t * D;
+            for (int d = 0; d < D; d++) dst[d] += w * tmp[d];
+        }
+    }
+    free(pw); free(pick); free(tmp); free(su); free(sg); free(sc);
+}
+/* the pairs (h[r], tok[r]) of main positions pos.. through the head at its rows pos..; the last row's draft (its
+ * argmax), -1 when the head cannot run */
+static int g53_mtp_run(GModel *m, GSession *s, const float *h, const int *tok, int rows, int pos) {
+    const Cfg *c = &m->c; const int D = c->hidden;
+    GLayer *l = &m->mtp.l;
+    if (!s->mtp.latent) {
+        s->mtp.latent = malloc((size_t)s->cap * c->kv_lora * sizeof(float));
+        s->mtp.ikeys = malloc((size_t)s->cap * c->index_hd * sizeof(float));
+        s->mtp.igates = malloc((size_t)s->cap * c->index_hd * sizeof(float));
+        if (!s->mtp.latent || !s->mtp.ikeys || !s->mtp.igates) {
+            free(s->mtp.latent); free(s->mtp.ikeys); free(s->mtp.igates);
+            s->mtp.latent = s->mtp.ikeys = s->mtp.igates = NULL;
+            return -1;
+        }
+    }
+    if (pos + rows > s->cap) return -1;
+    float *cat = malloc((size_t)rows * 2 * D * sizeof(float)), *x = malloc((size_t)rows * D * sizeof(float));
+    float *nrm = malloc((size_t)rows * D * sizeof(float)), *br = malloc((size_t)rows * D * sizeof(float));
+    float *lo = malloc((size_t)c->vocab * sizeof(float));
+    if (!cat || !x || !nrm || !br || !lo) { fprintf(stderr, "OOM in the MTP head\n"); exit(1); }
+    for (int r = 0; r < rows; r++) {
+        float *e = cat + (size_t)r * 2 * D + (m->mtp.swap ? D : 0), *hh = cat + (size_t)r * 2 * D + (m->mtp.swap ? 0 : D);
+        rms(e, m->embed + (size_t)tok[r] * D, m->mtp.enorm, D, c->eps);
+        rms(hh, h + (size_t)r * D, m->mtp.hnorm, D, c->eps);
+    }
+    double tp = now_s(), tq;
+#define G53MTP_PART(k) (tq = now_s(), m->mtp.t_part[k] += tq - tp, tp = tq)
+    mm(x, &m->mtp.eh, cat, rows);
+    G53MTP_PART(0);
+    for (int r = 0; r < rows; r++) rms(nrm + (size_t)r * D, x + (size_t)r * D, l->in_ln, D, c->eps);
+    mla_layer_from(c, l, nrm, rows, br, &s->mtp, pos, s->mtp_from);
+    G53MTP_PART(1);
+    for (size_t i = 0; i < (size_t)rows * D; i++) x[i] += br[i];
+    for (int r = 0; r < rows; r++) rms(nrm + (size_t)r * D, x + (size_t)r * D, l->post_ln, D, c->eps);
+    g53_mtp_ffn(m, nrm, rows, br);
+    G53MTP_PART(2);
+    for (size_t i = 0; i < (size_t)rows * D; i++) x[i] += br[i];
+    rms(nrm, x + (size_t)(rows - 1) * D, m->mtp.norm, D, c->eps);
+    mm(lo, &m->head, nrm, 1);
+    G53MTP_PART(3);
+#undef G53MTP_PART
+    int best = 0;
+    for (int i = 1; i < c->vocab; i++) if (lo[i] > lo[best]) best = i;
+    free(lo); free(br); free(nrm); free(x); free(cat);
+    return best;
+}
+/* a rejected draft: the session back to the verify's row r (of its rows starting at vstart), its KDA state as that row
+ * left it */
+static void g53_mtp_rollback(GModel *m, GSession *s, int vstart, int r) {
+    const Cfg *c = &m->c;
+    int done = 0;
+#ifdef COLI_CUDA
+    done = g53u_rollback(m, s, r);
+#endif
+    if (!done && s->keep_cpu > r + 1 && s->kst[r]) {
+        const size_t ns = (size_t)c->kda_heads * c->kda_hd * c->kda_hd, nw = (size_t)3 * c->kda_proj * c->conv_k;
+        for (int i = 0; i < c->n_layers; i++) {
+            if (c->is_full[i] || !s->kst[r][i]) continue;
+            memcpy(s->layer[i].kda_state, s->kst[r][i], ns * sizeof(float));
+            memcpy(s->layer[i].kda_window, s->kwin[r][i], nw * sizeof(float));
+        }
+#ifdef COLI_CUDA
+        g53u_host_wrote(s);
+#endif
+        done = 1;
+    }
+    if (!done) {
+        fprintf(stderr, "[glm53] MTP: a rejected draft with no state kept to go back to -- stopping (GLM53_MTP=0: no drafts)\n");
+        exit(1);
+    }
+    s->keep_cpu = 0;
+    s->filled = vstart + r + 1;
+    if (s->hrow_pos == vstart && s->hrow_n > r + 1) s->hrow_n = r + 1;
+    m->mtp.rollbacks++;
+}
+
 /* ---------- CLI ----------
  * Due modi, entrambi pensati per essere confrontati con ref.json:
  *   --ids a,b,c            teacher forcing: stampa l'argmax a ogni posizione
@@ -4429,15 +5422,23 @@ __attribute__((noinline)) static double now_s(void) {
     struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec + t.tv_nsec * 1e-9;
 }
-static double rss_gb(void) {
-    struct rusage r; getrusage(RUSAGE_SELF, &r);
-    return r.ru_maxrss / 1e6;             /* ru_maxrss e' in KB anche su Windows */
-}
+static double rss_gb(void) { return compat_rss_gb(); }
 
 static float g_temp = 0.0f, g_topp = 1.0f;
 
 /* Confronto per qsort. Una funzione annidata sarebbe piu' comoda ma e'
  * un'estensione GCC, e questo file deve compilare anche con MSVC. */
+#include "glm53_exact_nucleus.h"
+/* Opt-in until target-platform full-model qualification is available.
+ * The fallback retains the original qsort input, including its tie behavior. */
+static int g_glm53_nucleus = -1;
+static int glm53_nucleus_enabled(void) {
+    if (g_glm53_nucleus < 0) {
+        const char *value = getenv("GLM53_NUCLEUS");
+        g_glm53_nucleus = value && !strcmp(value, "1");
+    }
+    return g_glm53_nucleus;
+}
 static const float *g_sort_key = NULL;
 static int compare_by_probability(const void *a, const void *b) {
     const int x = *(const int *)a, y = *(const int *)b;
@@ -4447,7 +5448,8 @@ static int compare_by_probability(const void *a, const void *b) {
 }
 
 /* Temperatura piu' nucleus. Con temperatura nulla e' argmax e basta. */
-static int sample_token(const float *logits, int vocab) {
+static int sample_token_rng(const float *logits, int vocab, uint64_t *rng) {
+    coli_logit_dump(logits, vocab);
     if (g_temp <= 1e-4f) return argmax(logits, vocab);
     static float *probability = NULL;
     static int *order = NULL;
@@ -4473,20 +5475,28 @@ static int sample_token(const float *logits, int vocab) {
      * top_p. Con vocab 154880 l'ordinamento pieno costa, ma succede una volta
      * per token e il token costa incomparabilmente di piu'. */
     g_sort_key = probability;
-    qsort(order, (size_t)vocab, sizeof(int), compare_by_probability);
     double cumulative = 0.0;
     int keep = vocab;
-    for (int i = 0; i < vocab; i++) {
-        cumulative += probability[order[i]];
-        if (cumulative >= g_topp) { keep = i + 1; break; }
+    if (glm53_nucleus_enabled()) {
+        g53_nucleus_order(probability, vocab, g_topp, order,
+                          &keep, &cumulative, compare_by_probability);
+    } else {
+        qsort(order, (size_t)vocab, sizeof(int), compare_by_probability);
+        for (int i = 0; i < vocab; i++) {
+            cumulative += probability[order[i]];
+            if (cumulative >= g_topp) { keep = i + 1; break; }
+        }
     }
-    double pick = ((double)rand() / ((double)RAND_MAX + 1.0)) * cumulative;
+    double pick = (rng ? coli_rng_u01(rng) : (double)rand() / ((double)RAND_MAX + 1.0)) * cumulative;
     double walk = 0.0;
     for (int i = 0; i < keep; i++) {
         walk += probability[order[i]];
         if (walk >= pick) return order[i];
     }
     return order[0];
+}
+static int sample_token(const float *logits, int vocab) {
+    return sample_token_rng(logits, vocab, NULL);
 }
 
 /* ---------- slot KV ----------
@@ -4542,7 +5552,6 @@ typedef struct {
 } KVSlot;
 
 static KVSlot g_slots[GLM53_MAX_SLOTS];
-static int g_n_slots = 0;
 static int g_slot_context = 0;
 
 static void slots_init(const GModel *m) {
@@ -4582,6 +5591,9 @@ static int slot_pin_save(const GModel *m, KVSlot *slot, const int *tokens, int n
     /* Sessione nuova: gli scatti vecchi parlano di righe DSA che non esistono
      * piu, e rimetterli risponderebbe da posizioni inventate, in silenzio. */
     if (slot->pin_session != slot->session) slot_pin_drop(m, slot);
+#ifdef COLI_CUDA
+    g53u_sync_host(m, slot->session);   /* the CUDA chain may hold the newest state */
+#endif
 #ifdef COLI_VULKAN
     g53c_sync_host(m, slot->session);   /* the dense chain may hold the newest state */
 #endif
@@ -4648,6 +5660,9 @@ static int slot_pin_restore(const GModel *m, KVSlot *slot, const int *tokens, in
                 memcpy(ls->kda_state,  st->state[i],  ns * sizeof(float));
                 memcpy(ls->kda_window, st->window[i], nw * sizeof(float));
             }
+#ifdef COLI_CUDA
+            g53u_host_wrote(slot->session);   /* the CUDA chain's copy goes up again */
+#endif
 #ifdef COLI_VULKAN
             g53c_host_wrote(slot->session);   /* the dense chain's copy goes up again */
 #endif
@@ -4676,6 +5691,9 @@ static int slot_pin_for_request(const GModel *m, KVSlot *slot, const int *tokens
  * 64x128x128 piu' la finestra della convoluzione. */
 static int glm53_state_capture(const GModel *m, Glm53PinState **into, const GSession *s) {
     const Cfg *c = &m->c;
+#ifdef COLI_CUDA
+    g53u_sync_host(m, s);   /* the CUDA chain may hold the newest state */
+#endif
 #ifdef COLI_VULKAN
     g53c_sync_host(m, s);   /* the dense chain may hold the newest state */
 #endif
@@ -4707,6 +5725,9 @@ static int glm53_state_capture(const GModel *m, Glm53PinState **into, const GSes
 
 static void glm53_state_restore(const GModel *m, const Glm53PinState *st, GSession *s) {
     const Cfg *c = &m->c;
+#ifdef COLI_CUDA
+    g53u_host_wrote(s);   /* the CUDA chain's copy goes up again */
+#endif
 #ifdef COLI_VULKAN
     g53c_host_wrote(s);   /* the dense chain's copy goes up again */
 #endif
@@ -4781,6 +5802,7 @@ typedef struct {
     char *payload;
     int plen;
     int logprobs, pin;   /* SUBMIT logprobs=k / pin=1 */
+    int has_seed; uint64_t rng;   /* SUBMIT seed=<n>: per-request sampler state (#1698) */
 } ServeReq;
 
 static int g_stop[16], g_nstop = 0;
@@ -4838,86 +5860,68 @@ static void serve_data_lp(unsigned long long id, const char *text, int n,
 }
 
 /* Una richiesta intera, o 0 su EOF. Il payload si legge a byte contati, non a
- * righe: puo' contenerne. */
-static int serve_read_req(ServeReq *q, char *verb, size_t verb_size) {
-    char header[512];
-    if (!fgets(header, sizeof(header), stdin)) return 0;
+ * righe: puo' contenerne.
+ *
+ * The frames go through serve_codec.h, as for the sibling engines, with this engine's
+ * numeric request ids and its limits (an image up to 256 MiB, a prompt up to 16 MiB, the
+ * second checked once the payload is consumed). A frame the stream cannot be trusted after
+ * -- a payload that does not end on its newline, a short read, a refused SUBMIT or IMAGE
+ * header -- comes back as BAD_FRAME, which the callers answer, and the session then ends:
+ * every later read is end of input, as on Kimi K3 and OLMoE, instead of reading the rest of
+ * the stream as commands. A DECIDE (no decision head here) is consumed and skipped. */
+#define GLM53_MAX_PROMPT_BYTES (1u << 24)
+static const ColiServeWireProfile g53_wire = {
+    .max_header_bytes = 511,
+    .max_payload_bytes = 1u << 28,
+    .require_exact_lf = 1,
+};
+static int g53_input_lost;   /* the session ends: nothing after this frame is read */
+
+static int serve_read_req(FILE *in, ServeReq *q, char *verb, size_t verb_size) {
     memset(q, 0, sizeof(*q));
-    if (sscanf(header, "%15s", verb) != 1) { verb[0] = 0; return 1; }
-    if (!strcmp(verb, "STOP") || !strcmp(verb, "CANCEL")) {
-        sscanf(header, "%*s %llu", &q->id);
+    if (g53_input_lost) return 0;
+    ColiServeCommand c; memset(&c, 0, sizeof c);
+    const ColiServeReadResult r = coli_serve_read_command(in, &g53_wire, &c);
+    if (r == COLI_SERVE_READ_EOF) return 0;
+    uint64_t id = 0;
+    const int numeric = coli_serve_parse_u64(c.id, &id);
+    q->id = numeric ? (unsigned long long)id : 0;
+    const int framed = c.kind == COLI_SERVE_COMMAND_SUBMIT || c.kind == COLI_SERVE_COMMAND_IMAGE;
+    if (r == COLI_SERVE_READ_BAD_FRAME || r == COLI_SERVE_READ_NOMEM ||
+        (r == COLI_SERVE_READ_BAD_REQUEST && (framed || c.kind == COLI_SERVE_COMMAND_DECIDE)) ||
+        (r == COLI_SERVE_READ_OK && framed && !numeric) ||
+        (r == COLI_SERVE_READ_OK && c.kind == COLI_SERVE_COMMAND_SUBMIT && c.payload_bytes > GLM53_MAX_PROMPT_BYTES)) {
+        coli_serve_command_dispose(&c);
+        g53_input_lost = 1;
+        snprintf(verb, verb_size, "BAD_FRAME");
         return 1;
     }
-    if (!strcmp(verb, "IMAGE")) {
-        unsigned long long id; int bytes, grid_h, grid_w;
-        if (sscanf(header, "IMAGE %llu %d %d %d", &id, &bytes, &grid_h, &grid_w) != 4 ||
-            bytes < 0 || bytes > (1 << 28) || grid_h < 1 || grid_w < 1) {
-            strcpy(verb, "BAD_FRAME");
-            return 1;
-        }
+    if (r != COLI_SERVE_READ_OK || !numeric) { coli_serve_command_dispose(&c); snprintf(verb, verb_size, "?"); return 1; }
+    switch (c.kind) {
+    case COLI_SERVE_COMMAND_STOP: snprintf(verb, verb_size, "STOP"); return 1;
+    case COLI_SERVE_COMMAND_CANCEL: snprintf(verb, verb_size, "CANCEL"); return 1;
+    case COLI_SERVE_COMMAND_IMAGE:
         pending_clear();
-        float *patches = malloc((size_t)bytes);
-        if (!patches || fread(patches, 1, (size_t)bytes, stdin) != (size_t)bytes) {
-            free(patches);
-            strcpy(verb, "BAD_FRAME");
-            return 1;
-        }
-        (void)fgetc(stdin);                       /* il '\n' di chiusura */
-        g_pending.id = id;
-        g_pending.patches = patches;
-        g_pending.bytes = (size_t)bytes;
-        g_pending.grid_h = grid_h;
-        g_pending.grid_w = grid_w;
-        q->id = id;
+        g_pending.id = q->id;
+        g_pending.bytes = (size_t)c.payload_bytes;
+        g_pending.grid_h = c.grid_h;
+        g_pending.grid_w = c.grid_w;
+        g_pending.patches = (float *)coli_serve_command_take_payload(&c);
+        snprintf(verb, verb_size, "IMAGE");
+        return 1;
+    case COLI_SERVE_COMMAND_SUBMIT:
+        q->slot = c.slot; q->max_tokens = c.max_tokens; q->temp = c.temperature; q->top_p = c.top_p;
+        q->logprobs = c.logprobs; q->pin = c.pin;
+        q->has_seed = c.has_seed; q->rng = c.has_seed ? coli_rng_seed(c.seed) : 0;
+        q->plen = (int)c.payload_bytes;
+        q->payload = (char *)coli_serve_command_take_payload(&c);
+        snprintf(verb, verb_size, "SUBMIT");
+        return 1;
+    default:
+        coli_serve_command_dispose(&c);
+        snprintf(verb, verb_size, "?");
         return 1;
     }
-    if (strcmp(verb, "SUBMIT")) return 1;
-    int header_used = 0;
-    if (sscanf(header, "SUBMIT %llu %d %d %d %f %f%n", &q->id, &q->slot, &q->plen,
-               &q->max_tokens, &q->temp, &q->top_p, &header_used) != 6) {
-        strcpy(verb, "BAD_FRAME");
-        return 1;
-    }
-    /* Chiavi facoltative dopo i sei campi posizionali (logprobs=k, pin=1): le
-     * legge lo stesso parser degli altri motori, cosi la modalita jev si
-     * chiede allo stesso modo ovunque. Una richiesta che non ne porta resta
-     * identica a prima, byte per byte. */
-    q->logprobs = 0; q->pin = 0;
-    {
-        const char *rest = header + header_used;
-        while (*rest == ' ') rest++;
-        if (*rest && *rest != '\n') {
-            char tailbuf[256];
-            snprintf(tailbuf, sizeof tailbuf, "%s", rest);
-            for (char *w = tailbuf; *w; w++) if (*w == '\n' || *w == '\r') { *w = 0; break; }
-            ColiSubmit ext; memset(&ext, 0, sizeof ext);
-            if (coli_submit_ext(tailbuf, &ext)) { q->logprobs = ext.logprobs; q->pin = ext.pin; }
-        }
-    }
-    if (q->plen < 0 || q->plen > (1 << 24)) { strcpy(verb, "BAD_FRAME"); return 1; }
-    q->payload = malloc((size_t)q->plen + 1);
-    if (!q->payload) { strcpy(verb, "BAD_FRAME"); return 1; }
-    if (q->plen && fread(q->payload, 1, (size_t)q->plen, stdin) != (size_t)q->plen) {
-        free(q->payload); q->payload = NULL;
-        strcpy(verb, "BAD_FRAME");
-        return 1;
-    }
-    q->payload[q->plen] = 0;
-    int trailing = fgetc(stdin);
-    (void)trailing;                        /* il '\n' di chiusura del frame */
-    /* max_tokens=0 vale solo in modalita jev ("leggi e fermati"), e lo si sa
-     * solo dopo aver letto le chiavi. Il rifiuto sta DOPO che payload e '\n'
-     * sono stati consumati: rifiutare prima lascerebbe i byte del prompt nello
-     * stream e disallineerebbe ogni frame successivo, che e' esattamente il
-     * guaio che il commento di serve_cancel_pending descrive. Questo motore non
-     * passa dal parser condiviso, quindi la regola va ripetuta qui o resta
-     * l'unico ad accettare uno zero che per tutti gli altri e' malformato. */
-    if (q->max_tokens < 1 && !(q->max_tokens == 0 && q->logprobs > 0)) {
-        free(q->payload); q->payload = NULL; q->plen = 0;
-        strcpy(verb, "BAD_FRAME");
-        return 1;
-    }
-    return 1;
 }
 
 /* Cosa ha chiesto il gateway mentre il turno girava: niente, un abort del
@@ -4969,26 +5973,85 @@ enum { SERVE_CTL_NONE = 0, SERVE_CTL_CANCEL = 1, SERVE_CTL_STOP = 2 };
  * Non legge MAI se stdin non e' pronto: una fgets bloccante qui fermerebbe la
  * generazione in attesa di un comando che potrebbe non arrivare mai -- un
  * guasto peggiore di quello che questa funzione cura. */
-static int serve_cancel_pending(unsigned long long id, int *input_eof) {
+/* ---- several conversations at once (KV_SLOTS > 1, serve_mux) ------------------------------------
+ * A turn a slot: each runs in its own slot's session, a decode step of each running turn in turn (g53_turn_step),
+ * so every conversation moves on together (none waits for another's last token); a new request's prompt runs when
+ * it is read, between two rounds. The CPU, the Vulkan and the CUDA chains run each step as a lone conversation's
+ * (the chains keep every conversation's state on the device where they have places, glm53_chain.h,
+ * glm53_cuchain.h). GLM53_MUX=0: one request at a time over the slots, as before. */
+typedef struct { ServeReq q; PendingImage img; int queued, stop; } G53MuxWait;
+static struct G53TurnSlot { int active; } g_g53_mux_on[GLM53_MAX_SLOTS];
+static G53MuxWait g_g53_mux_wait[GLM53_MAX_SLOTS];
+static void *g_g53_mux_turns;                  /* G53Turn[g_n_slots] (the struct is defined with serve_one) */
+static unsigned long long g_g53_mux_rounds, g_g53_mux_rows;
+static int g53_mux_ctl_of(unsigned long long id, int **ctl);   /* the running turn's control word, 0: none */
+/* a command read while turns run: a SUBMIT waits for its slot, a CANCEL or STOP reaches its turn wherever it is */
+static void g53_mux_take(ServeReq *n, const char *verb) {
+    if (!strcmp(verb, "SUBMIT")) {
+        if (n->slot < 0 || n->slot >= g_n_slots) { serve_line("ERROR %llu BAD_REQUEST\n", n->id); free(n->payload); return; }
+        G53MuxWait *w = &g_g53_mux_wait[n->slot];
+        if (w->queued || g_g53_mux_on[n->slot].active) {   /* one request a slot at a time, as the protocol says */
+            serve_line("ERROR %llu SLOT_BUSY\n", n->id); free(n->payload); return;
+        }
+        w->q = *n; w->queued = 1; w->stop = 0;
+        memset(&w->img, 0, sizeof w->img);
+        if (g_pending.patches && g_pending.id == n->id) { w->img = g_pending; g_pending.patches = NULL; g_pending.id = 0; }
+        return;
+    }
+    if (!strcmp(verb, "CANCEL") || !strcmp(verb, "STOP")) {
+        const int cancel = !strcmp(verb, "CANCEL");
+        int *ctl = NULL;
+        if (g53_mux_ctl_of(n->id, &ctl)) {
+            if (cancel) *ctl = SERVE_CTL_CANCEL;
+            else if (*ctl != SERVE_CTL_CANCEL) *ctl = SERVE_CTL_STOP;
+            return;
+        }
+        for (int k = 0; k < g_n_slots; k++) {   /* read, not started: a CANCEL ends it here, a STOP after its prompt */
+            G53MuxWait *w = &g_g53_mux_wait[k];
+            if (!w->queued || w->q.id != n->id) continue;
+            if (!cancel) { w->stop = 1; return; }   /* as alone: the prompt runs, the first decode step stops it */
+            serve_line("ERROR %llu CANCELLED\n", n->id);
+            free(w->q.payload); free(w->img.patches); memset(w, 0, sizeof *w);
+            return;
+        }
+        if (cancel) serve_line("ERROR %llu NOT_FOUND\n", n->id);
+        return;
+    }
+    if (!strcmp(verb, "BAD_FRAME")) serve_line("ERROR %llu BAD_FRAME\n", n->id);
+    /* IMAGE: in g_pending for the SUBMIT that names it */
+}
+static int serve_cancel_read(FILE *in, FILE *out, int (*ready)(void), unsigned long long id, int *input_eof) {
+    if (g_g53_mux) {   /* several turns: every command to its own, and this one's control word as it stands */
+        while (ready()) {
+            ServeReq n; char verb[16];
+            if (!serve_read_req(in, &n, verb, sizeof(verb))) { *input_eof = 1; break; }
+            g53_mux_take(&n, verb);
+        }
+        int *ctl = NULL;
+        return g53_mux_ctl_of(id, &ctl) ? *ctl : SERVE_CTL_NONE;
+    }
     int cancelled = 0, stopped = 0;
-    while (coli_serve_stdin_ready()) {
+    while (ready()) {
         ServeReq n; char verb[16];
-        if (!serve_read_req(&n, verb, sizeof(verb))) { *input_eof = 1; break; }
+        if (!serve_read_req(in, &n, verb, sizeof(verb))) { *input_eof = 1; break; }
         if (!strcmp(verb, "CANCEL")) {
             if (n.id == id) cancelled = 1;
-            else serve_line("ERROR %llu NOT_FOUND\n", n.id);
+            else { fprintf(out, "ERROR %llu NOT_FOUND\n", n.id); fflush(out); }
         } else if (!strcmp(verb, "STOP")) {
             if (n.id == id) stopped = 1;
         } else if (!strcmp(verb, "SUBMIT")) {
-            serve_line("ERROR %llu SLOT_BUSY\n", n.id);
+            fprintf(out, "ERROR %llu SLOT_BUSY\n", n.id); fflush(out);
             free(n.payload);
         } else if (!strcmp(verb, "BAD_FRAME")) {
-            serve_line("ERROR %llu BAD_FRAME\n", n.id);
+            fprintf(out, "ERROR %llu BAD_FRAME\n", n.id); fflush(out);
         }
         /* IMAGE non risponde niente, come nel ciclo principale. */
     }
     if (cancelled) return SERVE_CTL_CANCEL;
     return stopped ? SERVE_CTL_STOP : SERVE_CTL_NONE;
+}
+static int serve_cancel_pending(unsigned long long id, int *input_eof) {
+    return serve_cancel_read(stdin, stdout, coli_serve_stdin_ready, id, input_eof);
 }
 
 /* La stessa guardata, fra un pezzo di prefill e l'altro.
@@ -5009,37 +6072,228 @@ static int prefill_should_halt(void *arg) {
     return *w->ctl == SERVE_CTL_CANCEL;
 }
 
+/* ---- every prompt read, kept by content for later requests (prefix_store.h) -----------------
+ * The KDA recurrence cannot be wound back: a slot resumes only from the end of what it holds (or a
+ * pin of its own, whose rows must still be in the slot), so an agent's new conversation on the same
+ * system prompt and tools read its whole prompt again, and so did a conversation back after another
+ * took its slot or sent to another slot. The store keeps the full-attention layers' MLA latents and
+ * indexer keys and gates in blocks named by their tokens, shared by every prompt that starts with
+ * them, and checkpoints of the KDA layers' states and convolution windows where a prompt's messages
+ * start (<|system|>, <|user|>, <|assistant|>, <|observation|>) and where a turn ends. A request takes
+ * the deepest checkpoint its prompt starts with when it reaches further than its slot, in a fresh
+ * session (the chains take it from the host). COLI_PREFIX_STORE=0 off; COLI_PREFIX_STORE_MB,
+ * COLI_PREFIX_STORE_BLOCK as on qwen36. Not for a picture's prompt or a read-out (logprobs). */
+#include "prefix_store.h"
+static ColiPrefixStore g_glm_ps;
+static int g_glm_ps_init;
+static int glm53_ps_on(void) {
+    if (!g_glm_ps_init) { g_glm_ps_init = 1; coli_ps_init_env(&g_glm_ps, 0, compat_mem_available_gb() * 1024.0); }
+    return g_glm_ps.on;
+}
+/* the store's budget, decided when the engine plans its RAM: a tier's host pool leaves it (ram_later) */
+static size_t glm53_ps_plan(void) { glm53_ps_on(); return g_glm_ps.on ? g_glm_ps.budget : 0; }
+/* the full-attention layers' MLA latents, indexer keys and gates, by position; s NULL: the layout
+ * alone (a session's rows, no rows to copy) */
+static int glm53_ps_parts(const GModel *m, const GSession *s, ColiPsPart *parts) {
+    const Cfg *c = &m->c; int n = 0;
+    for (int i = 0; i < c->n_layers; i++) {
+        if (!c->is_full[i]) continue;
+        const GLayerState *st = s ? &s->layer[i] : NULL;
+        const int cap = s ? s->cap : g_slot_context;
+        parts[n++] = (ColiPsPart){st ? st->latent : NULL, (size_t)c->kv_lora * sizeof(float), cap, 1, 0, 1};
+        parts[n++] = (ColiPsPart){st ? st->ikeys : NULL, (size_t)c->index_hd * sizeof(float), cap, 1, 0, 1};
+        parts[n++] = (ColiPsPart){st ? st->igates : NULL, (size_t)c->index_hd * sizeof(float), cap, 1, 0, 1};
+    }
+    return n;
+}
+/* ids[0, P) as session s holds them now, with its KDA state (the chains' newest first) */
+static void glm53_ps_save(const GModel *m, const GSession *s, const int *ids, int P) {
+    if (!glm53_ps_on() || !s || P < g_glm_ps.B || s->filled != P) return;
+    ColiPsPart *parts = (ColiPsPart *)malloc((size_t)3 * m->c.n_layers * sizeof *parts + 1);
+    if (!parts) return;
+    const int np = glm53_ps_parts(m, s, parts);
+    Glm53PinState *st = NULL;
+    if (glm53_state_capture(m, &st, s)) {
+        const Cfg *c = &m->c;
+        size_t sb = sizeof *st;
+        for (int i = 0; i < c->n_layers; i++)
+            if (!c->is_full[i] && st->state[i])
+                sb += ((size_t)c->kda_heads * c->kda_hd * c->kda_hd + (size_t)3 * c->kda_proj * c->conv_k) * sizeof(float);
+        coli_ps_save(&g_glm_ps, ids, P, parts, np, st, sb, glm53_pin_state_free, compat_mem_available_gb() * 1024.0);
+    } else glm53_pin_state_free(st);
+    free(parts);
+}
+/* The deepest prefix the store holds of ids[0, n), when it reaches past `held` positions: the slot
+ * starts over on a fresh session that the rows and the state go into (its pins go, as a prompt the
+ * slot does not hold drops them). The positions the slot now holds; 0 when nothing. */
+static int glm53_ps_take(GModel *m, KVSlot *slot, const int *ids, const uint64_t *keys, int n, int held) {
+    if (!glm53_ps_on() || n < 2) return 0;
+    ColiPsPart *parts = (ColiPsPart *)malloc((size_t)3 * m->c.n_layers * sizeof *parts + 1);
+    if (!parts) return 0;
+    int nparts = glm53_ps_parts(m, NULL, parts);
+    if (!coli_ps_layout(&g_glm_ps, parts, nparts)) { free(parts); return 0; }
+    ColiPsHit h;
+    const int P = coli_ps_lookup(&g_glm_ps, ids, n, n - 1, 1, &h);
+    const Glm53PinState *st = P > 0 && h.ck >= 0 ? (const Glm53PinState *)g_glm_ps.ck[h.ck].state : NULL;
+    if (P <= held + coli_ps_min_gain(&g_glm_ps) || !st || st->n_layers != m->c.n_layers || P >= g_slot_context) {
+        coli_ps_hit_free(&h); free(parts); return 0;
+    }
+    slot_reset(m, slot);
+    slot->session = session_open(m, g_slot_context);
+    nparts = glm53_ps_parts(m, slot->session, parts);
+    coli_ps_load(&g_glm_ps, &h, parts, nparts);
+    free(parts);
+    glm53_state_restore(m, st, slot->session);
+    slot->session->filled = P;
+    slot_remember(slot, ids, keys, P);
+    if (getenv("COLI_PREFIX_LOG")) {
+        fprintf(stderr, "[PREFIX] %d of %d prompt tokens from the store (%d blocks of %d and a checkpoint; the slot held %d)\n",
+                P, n, h.depth, g_glm_ps.B, held);
+        fflush(stderr);
+    }
+    coli_ps_hit_free(&h);
+    return P;
+}
+/* where a prompt read from `from` keeps checkpoints (coli_ps_marks): where its messages start */
+static int glm53_ps_marks(const Tok *T, const int *ids, int np, int from, int *marks) {
+    static int opens[4], nopen = -1;
+    if (nopen < 0) {
+        static const char *names[] = {"<|system|>", "<|user|>", "<|assistant|>", "<|observation|>"};
+        nopen = 0;
+        for (size_t o = 0; o < sizeof names / sizeof *names; o++)
+            for (int k = 0; k < T->nsp; k++)
+                if (T->sp[k].len == (int)strlen(names[o]) && !memcmp(T->sp[k].str, names[o], (size_t)T->sp[k].len)) { opens[nopen++] = T->sp[k].id; break; }
+    }
+    if (!nopen || !glm53_ps_on()) return 0;
+    return coli_ps_marks(ids, np, from, g_glm_ps.B, opens, nopen, marks);
+}
+
 /* Genera per una richiesta e chiude col suo DONE.
  *
  * Ritorna -1 se stdin ha raggiunto EOF durante il turno, 0 altrimenti: il turno
  * e' comunque finito e il suo DONE e' gia' partito, ma serve_loop deve sapere
  * che dopo non c'e' piu' un gateway a cui rispondere e puo' uscire. */
-static int serve_one(GModel *m, Tok *tokenizer, ServeReq *q) {
+/* A turn of serve_one as data (g53_turn_start, _step, _finish): the single serve runs one start to finish, the
+ * multiplexed one (KV_SLOTS > 1, serve_mux) a step of each running turn in turn */
+typedef struct {
+    ServeReq q;
+    KVSlot *slot;
+    GSession *session;
+    int room, total, prompt_tokens, image_here, emitted, limited, budget, cached, common, shared, plain, pinned;
+    int n_vision, n_new, reused, rows, ctl, input_eof, keep_blank, in_blank, step;
+    /* the MTP head's drafts the main model verified in logits' rows 1..ndraft (rows ndraft + 1, the verify's first row at
+     * vstart); cur: the row the next pick reads, the drafts before it taken */
+    int draft[2], ndraft, cur, vstart;
+    unsigned long long s_drafts, s_accepted; double s_tdraft;
+    int *sequence; uint64_t *keys; float *resume, *vision, *vision_new, *logits;
+    double started, decode0, s_attn, s_ffn, s_disk, s_head; uint64_t s_fw; long s_hits, s_miss;   /* decode0: tok_s's clock */
+    const char *why, *rewind_setting;
+} G53Turn;
+/* may this step draft: the head on, one turn at a time (KV_SLOTS > 1 interleaves sessions on the chain's copies), the
+ * whole model here, not the Vulkan chain (no copies there), no GLM53_REWIND snapshot, the hidden of position filled - 1
+ * at hand, room for two rows */
+static int g53_mtp_ready(const GModel *m, const G53Turn *t) {
+    const GSession *s = t->session;
+    if (!m->mtp.on || g_g53_mux || t->keep_blank || m->layer_begin != 0 || m->layer_end != m->c.n_layers) return 0;
+    if (s->mtp_cpu && !m->mtp.cpu_ok) return 0;
+#ifdef COLI_VULKAN
+    if (g_vk_chain) return 0;
+#endif
+    return s->hrow_n > 0 && s->hrow_pos + s->hrow_n == s->filled && s->filled + 3 <= s->cap;
+}
+/* `next` at position p = filled: the head's draft of p + 1 from the pairs it lacks, a second of p + 2 where the head is
+ * sure of the first (on the CUDA chain: its block run again on its own draft and output), then the main model's rows for
+ * next and the drafts; NULL = no draft this step (the caller feeds next alone) */
+static float *g53_mtp_verify(GModel *m, G53Turn *t, int next) {
+    GSession *s = t->session;
+    const int p = s->filled, D = m->c.hidden;
+    if (s->mtp_from < 0 || s->mtp_done < s->hrow_pos || s->mtp_done > p - 1 + 1 || s->mtp_from > s->mtp_done)
+        s->mtp_from = s->mtp_done = s->hrow_pos;   /* a turn's first step, or pairs whose hidden is gone: a new window */
+    const double t0 = now_s();
+    int d = -1;
+    float prob = 0.f;
+    for (int tries = 0; tries < 2; tries++) {
+        const int rows = p - s->mtp_done;
+        if (rows < 1 || rows > 3) { s->mtp_from = s->mtp_done = p; return NULL; }
+        int tok[3];
+        for (int r = 0; r < rows; r++) tok[r] = t->sequence[s->mtp_done + r + 1];
+        const float *h = s->hrow + (size_t)(s->mtp_done - s->hrow_pos) * D;
+#ifndef COLI_CUDA
+        s->mtp_cpu = 1;
+#else
+        if (!s->mtp_cpu) {   /* the CUDA chain's head (its rows from the window's first at 0) */
+            d = g53u_mtp_draft(m, s, h, tok, rows, s->mtp_done - s->mtp_from, &prob);
+            if (d >= 0) break;
+            s->mtp_from = s->mtp_done = s->hrow_pos;   /* its rows gone, or the CPU's head from here on: a new window */
+            if (d == -1) s->mtp_cpu = 1;
+            continue;
+        }
+#endif
+        if (!m->mtp.cpu_ok) { m->mtp.t_draft += now_s() - t0; return NULL; }   /* no CUDA chain head: no drafts by default */
+        d = g53_mtp_run(m, s, h, tok, rows, s->mtp_done);
+        break;
+    }
+    s->mtp_done = p;
+    (void)prob;
+    if (d < 0) { m->mtp.t_draft += now_s() - t0; return NULL; }
+    int toks[3] = {next, d, -1}, nd = 1;
+#ifdef COLI_CUDA
+    if (!s->mtp_cpu && prob >= m->mtp.p2 && p + 3 <= s->cap) {   /* the head again, on its own draft and output */
+        const int d1[1] = {d};
+        const int d2 = g53u_mtp_draft(m, s, NULL, d1, 1, p - s->mtp_from, NULL);
+        if (d2 >= 0) { toks[2] = d2; nd = 2; }
+    }
+#endif
+    m->mtp.t_draft += now_s() - t0;
+    s->keep = p + 1; s->keep_cpu = 0;
+    const double tv = now_s();
+    float *fed = forward_span(m, s, toks, nd + 1, NULL, 0);
+    m->mtp.t_part[4] += now_s() - tv;
+    s->keep = 0;
+    if (!fed) return NULL;
+    m->mtp.verifies++;
+    t->draft[0] = toks[1]; t->draft[1] = toks[2]; t->ndraft = nd; t->cur = 0; t->vstart = p;
+    return fed;
+}
+/* the turn ends with drafts pending (row cur's pick not made): the session back to that row, its logits the tail's */
+static void g53_mtp_settle(GModel *m, G53Turn *t) {
+    if (t->ndraft <= 0) return;
+    g53_mtp_rollback(m, t->session, t->vstart, t->cur);
+    if (t->cur) memmove(t->logits, t->logits + (size_t)t->cur * m->c.vocab, (size_t)m->c.vocab * sizeof(float));
+    t->rows = 1; t->ndraft = 0; t->cur = 0;
+}
+static int g53_turn_start(GModel *m, Tok *tokenizer, ServeReq *q0, G53Turn *t) {
+    memset(t, 0, sizeof *t);
+    t->q = *q0;
+    ServeReq *q = &t->q;
     if (!q->plen) { serve_line("ERROR %llu EMPTY_PROMPT\n", q->id); return 0; }
+#ifdef COLI_VULKAN
+    g53c_retry();   /* a chain that stopped with the device alive comes back (vkc_chain_retry) */
+#endif
     g_temp = q->temp; g_topp = q->top_p > 0.0f ? q->top_p : 1.0f;
 
     if (q->slot < 0 || q->slot >= g_n_slots) {
         serve_line("ERROR %llu BAD_REQUEST\n", q->id);
         return 0;
     }
-    KVSlot *slot = &g_slots[q->slot];
-    const int room = g_slot_context;
-    int *sequence = malloc((size_t)room * sizeof(int));
-    if (!sequence) { serve_line("ERROR %llu BAD_REQUEST\n", q->id); return 0; }
-    int total = tok_encode(tokenizer, q->payload, q->plen, sequence, room);
-    const int prompt_tokens = total;
-    if (!total) {
-        free(sequence);
+    t->slot = &g_slots[q->slot];
+    t->room = g_slot_context;
+    t->sequence = malloc((size_t)t->room * sizeof(int));
+    if (!t->sequence) { serve_line("ERROR %llu BAD_REQUEST\n", q->id); return 0; }
+    t->total = tok_encode(tokenizer, q->payload, q->plen, t->sequence, t->room);
+    t->prompt_tokens = t->total;
+    if (!t->total) {
+        free(t->sequence);
         serve_line("ERROR %llu EMPTY_PROMPT\n", q->id);
         return 0;
     }
-    if (total >= room) {
+    if (t->total >= t->room) {
         /* The gateway turns CONTEXT_EXCEEDED into a 400 context_length_exceeded;
          * BAD_REQUEST reads as an engine fault, a 500 the client cannot act on.
          * tok_encode stops at `room`, so prompt_tokens is a lower bound. */
-        free(sequence);
+        free(t->sequence);
         serve_line("ERROR %llu CONTEXT_EXCEEDED prompt_tokens=%d requested=%d capacity=%d\n",
-                   q->id, total, q->max_tokens, room);
+                   q->id, t->total, q->max_tokens, t->room);
         return 0;
     }
     /* L'immagine annunciata per QUESTA richiesta, se c'e'. Entra nel
@@ -5047,31 +6301,31 @@ static int serve_one(GModel *m, Tok *tokenizer, ServeReq *q) {
      * posizione e' l'impronta dei byte arrivati (kv_image_key.h), cosi' due
      * foto diverse con gli stessi id non concordano su nessuna posizione
      * immagine, e la stessa foto rimandata concorda su tutte. */
-    const int image_here = g_pending.patches && g_pending.id == q->id;
-    if (image_here && !m->has_vision) {
+    t->image_here = g_pending.patches && g_pending.id == q->id;
+    if (t->image_here && !m->has_vision) {
         pending_clear();
-        free(sequence);
+        free(t->sequence);
         serve_line("ERROR %llu BAD_REQUEST\n", q->id);
         return 0;
     }
-    uint64_t *keys = malloc((size_t)room * sizeof(uint64_t));
-    if (!keys) { free(sequence); serve_line("ERROR %llu BAD_REQUEST\n", q->id); return 0; }
-    kv_keys_build(keys, sequence, total, m->c.image_token,
-                  image_here ? kv_image_key(kv_image_hash(g_pending.patches, g_pending.bytes,
+    t->keys = malloc((size_t)t->room * sizeof(uint64_t));
+    if (!t->keys) { free(t->sequence); serve_line("ERROR %llu BAD_REQUEST\n", q->id); return 0; }
+    kv_keys_build(t->keys, t->sequence, t->total, m->c.image_token,
+                  t->image_here ? kv_image_key(kv_image_hash(g_pending.patches, g_pending.bytes,
                                                           g_pending.grid_h, g_pending.grid_w))
                              : KV_IMAGE_KEY_NONE);
 
     /* Validation is complete. Let the gateway commit streaming headers and
      * send keepalives before prefix restoration or a potentially long prefill. */
-    serve_line("ACCEPT %llu %d\n", q->id, prompt_tokens);
-    const double started = now_s();
-    const double s_attn = m->t_attn, s_ffn = m->t_ffn, s_disk = m->t_disk, s_head = m->t_head;
-    const uint64_t s_fw = m->forwards;
-    int emitted = 0, limited = 0;
+    serve_line("ACCEPT %llu %d\n", q->id, t->prompt_tokens);
+    t->started = now_s();
+    t->s_attn = m->t_attn; t->s_ffn = m->t_ffn; t->s_disk = m->t_disk; t->s_head = m->t_head;
+    t->s_fw = m->forwards; t->s_hits = m->hits; t->s_miss = m->miss;
+    t->emitted = 0; t->limited = 0;
     /* 0 con logprobs>0 = "leggi e fermati" (modalita jev), non un default da
      * riempire: e' cosi che un menu chiuso non paga un passo di decodifica per
      * ogni opzione. Senza logprobs il comportamento e quello di prima. */
-    const int budget = q->max_tokens > 0 ? q->max_tokens
+    t->budget = q->max_tokens > 0 ? q->max_tokens
                      : (q->logprobs > 0 ? 0 : 256);
 
     /* Quanto di questo prompt e' gia' nella sessione.
@@ -5086,18 +6340,18 @@ static int serve_one(GModel *m, Tok *tokenizer, ServeReq *q) {
      * Si riusa solo se il prompt nuovo concorda su TUTTE le posizioni in cache
      * e ne ha almeno una in piu': lo stato ricorrente dei layer KDA non si
      * riavvolge, quindi una divergenza a meta' cache obbliga a rifare. */
-    const int cached = slot->session ? slot->session->filled : 0;
-    const int common = slot_shared(slot, keys, total);
-    int shared = 0;
-    if (cached > 0 && cached < total && common >= cached)
-        shared = cached;
+    t->cached = t->slot->session ? t->slot->session->filled : 0;
+    t->common = slot_shared(t->slot, t->keys, t->total);
+    t->shared = 0;
+    if (t->cached > 0 && t->cached < t->total && t->common >= t->cached)
+        t->shared = t->cached;
     /* Perche' il riuso e' andato com'e' andato, per la riga REUSE: "0 riusati"
      * da solo non distingue un prompt che diverge (un token perso, uno spazio
      * tolto dal gateway) da uno identico alla cache, che fallisce solo perche'
      * non resta nessun token da macinare. */
-    const char *why = cached == 0                        ? "cold"
-                    : total <= cached && common == total ? (total == cached ? "equal" : "shorter")
-                    : common < cached                    ? "diverged"
+    t->why = t->cached == 0                        ? "cold"
+                    : t->total <= t->cached && t->common == t->total ? (t->total == t->cached ? "equal" : "shorter")
+                    : t->common < t->cached                    ? "diverged"
                     :                                      "extend";
     /* Riprendere il turno appena finito senza macinare niente: il prompt e'
      * la sua storia esatta (tail) o la sua storia fino all'inizio dell'ultima
@@ -5107,31 +6361,37 @@ static int serve_one(GModel *m, Tok *tokenizer, ServeReq *q) {
      * id non la descrivono) e non con logprobs: la lettura ECHO vuole
      * macinare le posizioni che riporta. Si decide prima della fotografia,
      * che cambierebbe lo stato sotto. */
-    float *resume = NULL;
-    const int plain = !image_here && q->logprobs == 0;
-    if (plain && cached > 0 && common == total) {
-        if (total == cached && slot->tail_logit && slot->tail_len == cached) {
-            resume = slot->tail_logit;
-            slot->tail_logit = NULL;
-        } else if (slot->blank && slot->blank_len == total && total < cached &&
-                   (resume = malloc((size_t)m->c.vocab * sizeof(float)))) {
-            memcpy(resume, slot->blank_logit, (size_t)m->c.vocab * sizeof(float));
-            glm53_state_restore(m, slot->blank, slot->session);
-            slot->session->filled = total;
+    t->resume = NULL;
+    t->plain = !t->image_here && q->logprobs == 0;
+    if (t->plain && t->cached > 0 && t->common == t->total) {
+        if (t->total == t->cached && t->slot->tail_logit && t->slot->tail_len == t->cached) {
+            t->resume = t->slot->tail_logit;
+            t->slot->tail_logit = NULL;
+        } else if (t->slot->blank && t->slot->blank_len == t->total && t->total < t->cached &&
+                   (t->resume = malloc((size_t)m->c.vocab * sizeof(float)))) {
+            memcpy(t->resume, t->slot->blank_logit, (size_t)m->c.vocab * sizeof(float));
+            glm53_state_restore(m, t->slot->blank, t->slot->session);
+            t->slot->session->filled = t->total;
         }
-        if (resume) shared = total;
+        if (t->resume) t->shared = t->total;
     }
-    slot->tail_len = 0;
-    slot->blank_len = 0;
+    t->slot->tail_len = 0;
+    t->slot->blank_len = 0;
     /* Preserve a valid plain-text live extension. Logprob/image requests
      * retain the pin predictor and key-validation behavior. */
-    int pinned = resume ? 0 : slot_pin_for_request(m, slot, sequence, total,
-                                                  common, shared, !plain);
-    if (pinned > 0) { shared = pinned; why = "pin"; }
-    if (shared <= 0) {
-        slot_reset(m, slot);
-        slot->session = session_open(m, room);
-        shared = 0;
+    t->pinned = t->resume ? 0 : slot_pin_for_request(m, t->slot, t->sequence, t->total,
+                                                  t->common, t->shared, !t->plain);
+    if (t->pinned > 0) { t->shared = t->pinned; t->why = "pin"; }
+    /* the prompt the store holds further than the slot does: another conversation's on the same
+     * system prompt, this one's before another took the slot or on another slot (glm53_ps_take) */
+    if (t->plain && !t->resume) {
+        const int got = glm53_ps_take(m, t->slot, t->sequence, t->keys, t->total, t->shared);
+        if (got) { t->shared = got; t->pinned = 0; t->why = "store"; }
+    }
+    if (t->shared <= 0) {
+        slot_reset(m, t->slot);
+        t->slot->session = session_open(m, t->room);
+        t->shared = 0;
     }
     /* Gli embedding della torre. I segnaposto dentro il prefisso riusato sono
      * gia' stati macinati con QUESTA foto -- e' la chiave a dirlo -- quindi
@@ -5139,128 +6399,190 @@ static int serve_one(GModel *m, Tok *tokenizer, ServeReq *q) {
      * tutte, la torre non gira. Un prefisso che tiene piu' posizioni immagine
      * di quante la torre ne produca per questa griglia non descrive questa
      * foto: si riparte da capo, come prima di questa chiave. */
-    float *vision = NULL, *vision_new = NULL;
-    int n_vision = 0, n_new = 0;
-    if (image_here) {
-        int held = kv_keys_images(keys, shared);
-        const int wanted = kv_keys_images(keys, total);
+    t->vision = NULL; t->vision_new = NULL;
+    t->n_vision = 0; t->n_new = 0;
+    if (t->image_here) {
+        int held = kv_keys_images(t->keys, t->shared);
+        const int wanted = kv_keys_images(t->keys, t->total);
         if (!(wanted > 0 && held == wanted)) {
-            vision = vision_encode(m, g_pending.patches, g_pending.grid_h,
-                                   g_pending.grid_w, &n_vision);
-            if (held > n_vision) {
-                why = "image";
-                slot_reset(m, slot);
-                slot->session = session_open(m, room);
-                shared = 0;
+            t->vision = vision_encode(m, g_pending.patches, g_pending.grid_h,
+                                   g_pending.grid_w, &t->n_vision);
+            if (held > t->n_vision) {
+                t->why = "image";
+                slot_reset(m, t->slot);
+                t->slot->session = session_open(m, t->room);
+                t->shared = 0;
                 held = 0;
             }
-            vision_new = vision + (size_t)held * m->vision.config.out_hidden;
-            n_new = n_vision - held;
+            t->vision_new = t->vision + (size_t)held * m->vision.config.out_hidden;
+            t->n_new = t->n_vision - held;
         }
         pending_clear();
     }
 
-    const int reused = shared;
+    t->reused = t->shared;
     g_echo_k = q->logprobs; g_echo_id = q->logprobs > 0 ? q->id : 0;
-    g_echo_tok = tokenizer; g_echo_base = shared;
+    g_echo_tok = tokenizer; g_echo_base = t->shared;
     {   /* i logit dello scatto rimesso: predicono il primo token fresco */
-        int ps = coli_pin_best(&slot->pins, sequence, total);
-        g_echo_pin_logit = (pinned > 0 && shared == pinned && ps >= 0)
-                           ? slot->pins.slot[ps].logit : NULL;
+        int ps = coli_pin_best(&t->slot->pins, t->sequence, t->total);
+        g_echo_pin_logit = (t->pinned > 0 && t->shared == t->pinned && ps >= 0)
+                           ? t->slot->pins.slot[ps].logit : NULL;
     }
-    int rows = 1, ctl = SERVE_CTL_NONE, input_eof = 0;
-    PrefillWatch watch = { q->id, &ctl, &input_eof };
-    float *logits = resume ? resume
-                  : forward_prefill(m, slot->session, sequence + shared,
-                                    total - shared, vision_new, n_new, 0,
-                                    prefill_should_halt, &watch);
+    t->rows = 1; t->ctl = SERVE_CTL_NONE; t->input_eof = 0;
+    PrefillWatch watch = { q->id, &t->ctl, &t->input_eof };
+    t->logits = t->resume;
+    if (!t->resume) {
+        int at = t->shared, halted = 0;
+        if (t->plain) {   /* in pieces where its messages start, the state there kept for later requests */
+            int marks[2], nm = glm53_ps_marks(tokenizer, t->sequence, t->total, t->shared, marks);
+            for (int k = 0; k < nm && !halted; k++) {
+                float *lo = forward_prefill(m, t->slot->session, t->sequence + at, marks[k] - at, NULL, 0, 0,
+                                            prefill_should_halt, &watch);
+                if (!lo) { halted = 1; break; }
+                free(lo);
+                at = marks[k];
+                glm53_ps_save(m, t->slot->session, t->sequence, at);
+            }
+        }
+        if (!halted)
+            t->logits = forward_prefill(m, t->slot->session, t->sequence + at,
+                                     t->total - at, t->vision_new, t->n_new, 0,
+                                     prefill_should_halt, &watch);
+    }
     g_echo_k = 0; g_echo_id = 0;   /* la lettura riguarda il prefill, non la decodifica */
     /* Interrotto a meta' prefill: la sessione ha macinato solo `filled` token,
      * e da qui in poi `total` dice quello, cosi' la storia che slot_remember
      * scrive sotto e la riga CANCEL descrivono la cache vera. Un nuovo tentativo
      * dello stesso prompt ne e' allora un'estensione stretta e riusa il pezzo
      * gia' fatto. Il ciclo sotto esce al primo giro, senza toccare `logits`. */
-    if (ctl == SERVE_CTL_CANCEL)
-        total = slot->session->filled;      /* e niente fotografia di un prompt a meta' */
-    else if (q->pin && logits &&
-        !slot_pin_save(m, slot, sequence, total, logits) && getenv("GLM53_VERBOSE"))
+    if (t->ctl == SERVE_CTL_CANCEL)
+        t->total = t->slot->session->filled;      /* e niente fotografia di un prompt a meta' */
+    else if (q->pin && t->logits &&
+        !slot_pin_save(m, t->slot, t->sequence, t->total, t->logits) && getenv("GLM53_VERBOSE"))
         fprintf(stderr, "[PIN] fotografia non riuscita, si riparte da capo ogni volta\n");
     else if (q->pin)
-        fprintf(stderr, "[PIN] stato fotografato a %d token\n", total);
-    GSession *session = slot->session;
+        fprintf(stderr, "[PIN] stato fotografato a %d token\n", t->total);
+    t->session = t->slot->session;
     /* GLM53_REWIND=1 accende lo scatto della corsa di spazi, che costa un
      * buffer grande quanto lo stato KDA (~149 MiB, fuori da GLM53_EXPERT_GB)
      * e una sua copia per ogni corsa, non per ogni token. Spento di
      * default: lo pagherebbe ogni risposta, anche di chi non fa mai Continue. */
-    const char *rewind_setting = getenv("GLM53_REWIND");
-    const int keep_blank = q->logprobs == 0 && !image_here &&
-                           rewind_setting && atoi(rewind_setting);
-    int in_blank = 0;
-    for (int step = 0; step < budget; step++) {
-        /* #1332: una guardata a stdin per token. Il costo e' una select con
-         * timeout zero; il guadagno e' che il gateway smette di aspettare un
-         * turno che nessuno vuole piu'. In cima al ciclo, non in fondo: qui la
-         * sessione ha macinato esattamente `total` token, quindi la storia che
-         * slot_remember scrive sotto combacia con quello che la cache contiene
-         * davvero (`filled`). */
-        /* EOF NON chiude il turno: "EOF on stdin = graceful shutdown: in-flight
-         * requests finish first". Serviva solo a smettere di leggere, quindi da
-         * li' in poi non si legge piu': con la pipa chiusa
-         * coli_serve_stdin_ready resterebbe pronto per sempre, e ogni token
-         * pagherebbe una select e una fgets a vuoto. Il turno finisce qui sotto
-         * e il DONE parte lo stesso; e' serve_one a dire a serve_loop, col
-         * valore di ritorno, che dopo non c'e' piu' nessuno. */
-        /* Un CANCEL visto durante il prefill decide qui senza guardare di
-         * nuovo. Uno STOP invece si guarda lo stesso: un CANCEL arrivato dopo
-         * l'ultima guardata del prefill deve vincere, come vinceva quando
-         * arrivavano insieme a questo punto. */
-        if (ctl != SERVE_CTL_CANCEL && !input_eof) {
-            const int seen = serve_cancel_pending(q->id, &input_eof);
-            if (seen != SERVE_CTL_NONE) ctl = seen;
-        }
-        if (ctl != SERVE_CTL_NONE) break;
-        if (total >= room) { limited = 1; break; }
-        const float *row = logits + (size_t)(rows - 1) * m->c.vocab;
-        int next = sample_token(row, m->c.vocab);
-        char lptail[1024]; lptail[0] = 0;
-        if (q->logprobs > 0)
-            coli_logprob_tail(lptail, sizeof lptail, row, m->c.vocab, next, q->logprobs);
-        /* `logits` resta finche' non ne arriva uno nuovo: a ogni uscita dal
-         * ciclo descrive la posizione `filled`, ed e' quello che il turno dopo
-         * riprende se il suo prompt e' questa storia esatta. */
-        if (is_stop(next)) break;
-        keys[total] = (uint64_t)(uint32_t)next;
-        sequence[total++] = next;
-        emitted++;
-        char piece[512];
-        int written = tok_decode(tokenizer, &next, 1, piece, sizeof(piece) - 1);
-        if (q->logprobs > 0) serve_data_lp(q->id, piece, written, lptail);
-        else serve_data(q->id, piece, written);
-        if (step + 1 == budget) { limited = 1; break; }
-        /* Il primo token di soli spazi di una corsa: lo stato di adesso e la
-         * riga che l'ha scelto sono dove un Continue riprende se il gateway
-         * gli toglie la corsa in coda. Solo spazi ASCII: quello che
-         * str.rstrip() toglie in piu' (spazi Unicode, o spazi dentro un token
-         * con del testo) ritokenizza diverso e si rifa' da capo lo stesso. */
-        int blank = written > 0;
-        for (int i = 0; i < written && blank; i++)
-            blank = piece[i] == ' ' || piece[i] == '\n' || piece[i] == '\t' ||
-                    piece[i] == '\r' || piece[i] == '\v' || piece[i] == '\f';
-        if (keep_blank && blank && !in_blank) {
-            if (!slot->blank_logit)
-                slot->blank_logit = malloc((size_t)m->c.vocab * sizeof(float));
-            if (slot->blank_logit && glm53_state_capture(m, &slot->blank, session)) {
-                memcpy(slot->blank_logit, row, (size_t)m->c.vocab * sizeof(float));
-                slot->blank_len = session->filled;
-            }
-        }
-        in_blank = blank;
-        float *fed = forward_span(m, session, &next, 1, NULL, 0);
-        free(logits);
-        logits = fed;
-        rows = 1;
+    t->rewind_setting = getenv("GLM53_REWIND");
+    t->keep_blank = q->logprobs == 0 && !t->image_here &&
+                           t->rewind_setting && atoi(t->rewind_setting);
+    t->in_blank = 0;
+    t->step = 0;
+    t->decode0 = now_s();
+    t->ndraft = 0; t->cur = 0;
+    t->session->mtp_from = t->session->mtp_done = -1;   /* the head's rows start with this turn's decode */
+    t->s_drafts = m->mtp.drafts; t->s_accepted = m->mtp.accepted; t->s_tdraft = m->mtp.t_draft;
+    return 1;
+}
+static int g53_turn_step(GModel *m, Tok *tokenizer, G53Turn *t) {
+    ServeReq *q = &t->q;
+    if (t->step >= t->budget) return 0;
+    g_temp = q->temp; g_topp = q->top_p > 0.0f ? q->top_p : 1.0f;   /* this turn's (several run at once in serve_mux) */
+    /* #1332: una guardata a stdin per token. Il costo e' una select con
+     * timeout zero; il guadagno e' che il gateway smette di aspettare un
+     * turno che nessuno vuole piu'. In cima al ciclo, non in fondo: qui la
+     * sessione ha macinato esattamente `total` token, quindi la storia che
+     * slot_remember scrive sotto combacia con quello che la cache contiene
+     * davvero (`filled`). */
+    /* EOF NON chiude il turno: "EOF on stdin = graceful shutdown: in-flight
+     * requests finish first". Serviva solo a smettere di leggere, quindi da
+     * li' in poi non si legge piu': con la pipa chiusa
+     * coli_serve_stdin_ready resterebbe pronto per sempre, e ogni token
+     * pagherebbe una select e una fgets a vuoto. Il turno finisce qui sotto
+     * e il DONE parte lo stesso; e' serve_one a dire a serve_loop, col
+     * valore di ritorno, che dopo non c'e' piu' nessuno. */
+    /* Un CANCEL visto durante il prefill decide qui senza guardare di
+     * nuovo. Uno STOP invece si guarda lo stesso: un CANCEL arrivato dopo
+     * l'ultima guardata del prefill deve vincere, come vinceva quando
+     * arrivavano insieme a questo punto. */
+    if (t->ctl != SERVE_CTL_CANCEL && !t->input_eof) {
+        const int seen = serve_cancel_pending(q->id, &t->input_eof);
+        if (seen != SERVE_CTL_NONE) t->ctl = seen;
     }
-    free(vision);
+    if (t->ctl != SERVE_CTL_NONE) return 0;
+    if (t->total >= t->room) { t->limited = 1; return 0; }
+    /* a verify's rows (draft >= 0): the first is this pick's; the second the next one's when the pick is the draft */
+    const float *row = t->logits + (size_t)(t->ndraft > 0 ? t->cur : t->rows - 1) * m->c.vocab;
+    double tk = g53p_on() && t->step ? now_s() : 0;   /* G53_PHASES: the pick, its text out */
+    int next = sample_token_rng(row, m->c.vocab, q->has_seed ? &q->rng : NULL);
+    char lptail[1024]; lptail[0] = 0;
+    if (q->logprobs > 0)
+        coli_logprob_tail(lptail, sizeof lptail, row, m->c.vocab, next, q->logprobs);
+    /* `logits` resta finche' non ne arriva uno nuovo: a ogni uscita dal
+     * ciclo descrive la posizione `filled`, ed e' quello che il turno dopo
+     * riprende se il suo prompt e' questa storia esatta. */
+    if (is_stop(next)) return 0;
+    int accepted = 0;
+    if (t->ndraft > 0) {
+        m->mtp.drafts++;
+        if (next == t->draft[t->cur]) {   /* the session holds it already; the next row is the next pick's */
+            accepted = 1; m->mtp.accepted++;
+            if (++t->cur == t->ndraft) {   /* every draft taken: the last row's pick has no draft */
+                memmove(t->logits, t->logits + (size_t)t->cur * m->c.vocab, (size_t)m->c.vocab * sizeof(float));
+                t->rows = 1; t->ndraft = 0; t->cur = 0;
+            }
+        } else {   /* the rows after this one go */
+            g53_mtp_rollback(m, t->session, t->vstart, t->cur);
+            t->rows = 1; t->ndraft = 0; t->cur = 0;
+        }
+    }
+    t->keys[t->total] = (uint64_t)(uint32_t)next;
+    t->sequence[t->total++] = next;
+    t->emitted++;
+    char piece[512];
+    int written = tok_decode(tokenizer, &next, 1, piece, sizeof(piece) - 1);
+    if (q->logprobs > 0) serve_data_lp(q->id, piece, written, lptail);
+    else serve_data(q->id, piece, written);
+    if (t->step + 1 == t->budget) { t->limited = 1; return 0; }
+    /* Il primo token di soli spazi di una corsa: lo stato di adesso e la
+     * riga che l'ha scelto sono dove un Continue riprende se il gateway
+     * gli toglie la corsa in coda. Solo spazi ASCII: quello che
+     * str.rstrip() toglie in piu' (spazi Unicode, o spazi dentro un token
+     * con del testo) ritokenizza diverso e si rifa' da capo lo stesso. */
+    int blank = written > 0;
+    for (int i = 0; i < written && blank; i++)
+        blank = piece[i] == ' ' || piece[i] == '\n' || piece[i] == '\t' ||
+                piece[i] == '\r' || piece[i] == '\v' || piece[i] == '\f';
+    if (t->keep_blank && blank && !t->in_blank) {
+        if (!t->slot->blank_logit)
+            t->slot->blank_logit = malloc((size_t)m->c.vocab * sizeof(float));
+        if (t->slot->blank_logit && glm53_state_capture(m, &t->slot->blank, t->session)) {
+            memcpy(t->slot->blank_logit, row, (size_t)m->c.vocab * sizeof(float));
+            t->slot->blank_len = t->session->filled;
+        }
+    }
+    t->in_blank = blank;
+    if (tk) G53P_MARK(G53P_PICK, tk);
+    if (accepted) { t->step++; return 1; }   /* the verify fed it: no forward */
+    float *fed = g53_mtp_ready(m, t) ? g53_mtp_verify(m, t, next) : NULL;
+    if (fed) { free(t->logits); t->logits = fed; t->rows = t->ndraft + 1; t->step++; return 1; }
+    fed = forward_span(m, t->session, &next, 1, NULL, 0);
+    free(t->logits);
+    t->logits = fed;
+    t->rows = 1;
+    t->step++;
+    return 1;
+}
+static int g53_turn_finish(GModel *m, Tok *tokenizer, G53Turn *t) {
+    ServeReq *q = &t->q;
+    (void)tokenizer;
+    g53_mtp_settle(m, t);
+    if (m->mtp.on && m->mtp.drafts > t->s_drafts) {
+        const unsigned long long nd = m->mtp.drafts - t->s_drafts, na = m->mtp.accepted - t->s_accepted;
+        fprintf(stderr, "[glm53] MTP turn: %llu drafts, %llu accepted (%.0f%%), %.2f ms a draft on the head\n", nd, na,
+                100.0 * na / nd, 1e3 * (m->mtp.t_draft - t->s_tdraft) / nd);
+        if (getenv("GLM53_MTP_PROF")) {   /* since the start: eh_proj, attention, MoE, head, a verify's forward, ms each */
+            const double v = (double)(m->mtp.verifies ? m->mtp.verifies : 1);
+            fprintf(stderr, "[glm53] MTP parts (ms a step): eh %.2f attention %.2f moe %.2f head %.2f verify %.2f\n",
+                    1e3 * m->mtp.t_part[0] / v, 1e3 * m->mtp.t_part[1] / v, 1e3 * m->mtp.t_part[2] / v,
+                    1e3 * m->mtp.t_part[3] / v, 1e3 * m->mtp.t_part[4] / v);
+        }
+    }
+    free(t->vision);
     /* Il turno dopo riprende da qui se il suo prompt e' questa storia esatta.
      * Dopo un prefill interrotto `logits` e' NULL e non c'e' niente da
      * riprendere: il nuovo tentativo estende quello che e' stato macinato.
@@ -5270,14 +6592,21 @@ static int serve_one(GModel *m, Tok *tokenizer, ServeReq *q) {
      * embedding che non ha mandato. `image_here`, non `n_vision == 0`: una
      * foto riusata per intero dal prefisso non fa girare la torre, ma il
      * turno resta un turno con immagine. */
-    free(slot->tail_logit);
-    slot->tail_logit = image_here ? NULL : logits;
-    slot->tail_len = slot->tail_logit ? session->filled : 0;
-    if (!slot->tail_logit) free(logits);
-    logits = NULL;
+    free(t->slot->tail_logit);
+    t->slot->tail_logit = t->image_here ? NULL : t->logits;
+    t->slot->tail_len = t->slot->tail_logit ? t->session->filled : 0;
+    if (!t->slot->tail_logit) free(t->logits);
+    t->logits = NULL;
     /* La sessione resta allo slot per il turno dopo, con la sequenza che ha
      * davvero macinato: prompt piu' quello che ha generato. */
-    slot_remember(slot, sequence, keys, total);
+    slot_remember(t->slot, t->sequence, t->keys, t->total);
+    /* the conversation as the turn left it, for its next turn after another took the slot or on
+     * another slot (one of COLI_PARK_MIN tokens at least, 1024 unset) */
+    if (t->plain && t->ctl != SERVE_CTL_CANCEL) {
+        const char *mn = getenv("COLI_PARK_MIN");
+        const int least = mn && atoi(mn) > 0 ? atoi(mn) : 1024;
+        if (t->session->filled >= least) glm53_ps_save(m, t->session, t->sequence, t->session->filled);
+    }
     /* Quanto prefisso lo slot ha risparmiato.
      *
      * Su STDERR, non nel protocollo. La specifica dice che un server ignora le
@@ -5301,8 +6630,8 @@ static int serve_one(GModel *m, Tok *tokenizer, ServeReq *q) {
      * riusato (o no) il suo prefisso, e un turno che non lascia righe non si
      * puo' confrontare con quello che lo riprende. */
     if (getenv("GLM53_VERBOSE"))
-        fprintf(stderr, "REUSE %llu %d %d %d %d %s\n", q->id, reused, prompt_tokens,
-                cached, common < cached ? common : cached, why);
+        fprintf(stderr, "REUSE %llu %d %d %d %d %s\n", q->id, t->reused, t->prompt_tokens,
+                t->cached, t->common < t->cached ? t->common : t->cached, t->why);
     /* Il turno e' stato interrotto: si risponde col frame che il gateway
      * aspetta per rilasciare l'ammissione dello scheduler (openai_server.py
      * accetta ERROR <id> CANCELLED oppure un DONE, ma il DONE direbbe al
@@ -5313,52 +6642,171 @@ static int serve_one(GModel *m, Tok *tokenizer, ServeReq *q) {
      * scritta sopra e' esattamente quella, quindi il turno dopo puo' ancora
      * riusare il prefisso. Buttarlo costerebbe un prefill intero per punire
      * un client che ha cambiato idea. */
-    if (ctl == SERVE_CTL_CANCEL) {
+    if (t->ctl == SERVE_CTL_CANCEL) {
         /* Fin dove e' arrivato il motore: il client ne ha ricevuti al massimo
          * `emitted`, e quanti ne mancano si legge solo dal suo lato. Durante il
          * prefill `filled` conta solo il prefisso completato; durante la decodifica
          * filled == prompt + emitted. Un nuovo tentativo riusa la cache solo se
          * il prompt ne contiene tutto il prefisso e almeno un token in piu'. */
         if (getenv("GLM53_VERBOSE"))
-            fprintf(stderr, "CANCEL %llu %d %d %d\n", q->id, prompt_tokens,
-                    emitted, session->filled);
+            fprintf(stderr, "CANCEL %llu %d %d %d\n", q->id, t->prompt_tokens,
+                    t->emitted, t->session->filled);
         /* Un turno con un'immagine interrotto a meta' prefill lascerebbe nella
          * storia solo gli id dei segnaposto, e gli id non dicono quale
          * immagine: una richiesta dopo con gli stessi id e senza IMAGE
          * riuserebbe righe fatte da embedding che non ha mandato. Si butta. */
-        if (n_vision > 0) slot_reset(m, slot);
+        if (t->n_vision > 0) slot_reset(m, t->slot);
         serve_line("ERROR %llu CANCELLED\n", q->id);
-        free(sequence);
-        free(keys);
-        return input_eof ? -1 : 0;
+        free(t->sequence);
+        free(t->keys);
+        return t->input_eof ? -1 : 0;
     }
     /* ctl == SERVE_CTL_STOP non esce qui: cade nel DONE qui sotto, che e' il
      * "normal successful DONE path" del protocollo, con STAT, PROF e HITS di un
      * turno che il client ha ricevuto per intero. `limited` resta 0 -- non e'
      * stato il limite di token a fermarlo -- e la storia e' gia' stata scritta
      * sopra, quindi lo slot resta quello che e'. */
-    const double elapsed = now_s() - started;
+    const double now = now_s(), elapsed = now - t->started, dec = now - t->decode0;
+    const long th = m->hits - t->s_hits, tm = m->miss - t->s_miss;   /* this turn's share, not the process's */
     hits_emit(m);
     {
-        const double disk = m->t_disk - s_disk, ffn = m->t_ffn - s_ffn;
+        const double disk = m->t_disk - t->s_disk, ffn = m->t_ffn - t->s_ffn;
         serve_line("PROF %.3f %d %d %.3f %.3f %.3f %.3f %.3f %llu\n", elapsed,
-                   prompt_tokens, emitted, disk, 0.0, ffn > disk ? ffn - disk : 0.0,
-                   m->t_attn - s_attn, m->t_head - s_head,
-                   (unsigned long long)(m->forwards - s_fw));
+                   t->prompt_tokens, t->emitted, disk, 0.0, ffn > disk ? ffn - disk : 0.0,
+                   m->t_attn - t->s_attn, m->t_head - t->s_head,
+                   (unsigned long long)(m->forwards - t->s_fw));
     }
-    serve_line("DONE %llu STAT %d %.2f %.1f %.1f %d %d\n", q->id, emitted,
-               elapsed > 0 ? emitted / elapsed : 0.0,
-               m->miss + m->hits ? 100.0 * m->hits / (double)(m->hits + m->miss) : 0.0,
-               rss_gb(), prompt_tokens, limited);
+    serve_line("DONE %llu STAT %d %.2f %.1f %.1f %d %d cached=%d\n", q->id, t->emitted,
+               dec > 0 ? t->emitted / dec : 0.0,
+               th + tm ? 100.0 * th / (double)(th + tm) : 0.0,
+               rss_gb(), t->prompt_tokens, t->limited, t->reused);
+    if (t->emitted > 0)   /* the turn's disk: the layers' wait for expert reads (fetch-ahead's included), the reads */
+        fprintf(stderr, "[glm53] disk: %.2f ms a token waited, %.2f expert reads a token (prompt included)\n",
+                1e3 * (m->t_disk - t->s_disk) / t->emitted, (double)(m->miss - t->s_miss) / t->emitted);
+    if (t->emitted > 0 && g53p_on()) {   /* G53_PHASES: a decode token's parts, ms (every turn's under KV_SLOTS > 1) */
+        static const char *nm[G53P_N] = {"frame", "route", "lookahead", "issue", "cpu", "join", "sum", "tail", "head", "edge", "pick"};
+        double all = 0; char line[512]; int o = 0;
+        for (int k = 0; k < G53P_N; k++) all += g53p_t[k];
+        for (int k = 0; k < G53P_N && o < (int)sizeof line - 40; k++)
+            o += snprintf(line + o, sizeof line - o, " %s %.2f", nm[k], 1e3 * g53p_t[k] / t->emitted);
+        fprintf(stderr, "[glm53] phases (ms a token):%s; %.2f of %.2f\n", line, 1e3 * all / t->emitted, 1e3 * elapsed / t->emitted);
+    }
+    memset(g53p_t, 0, sizeof g53p_t);
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
     glm53_vk_report(m, "turn");
+    if (g_g53fa_steps && t->emitted > 0) {   /* G53_FETCH_AHEAD: a decode step's misses read during the layer */
+        fprintf(stderr, "[glm53] fetch-ahead: %.2f reads a token in %.2f of %d layers, waited %.2f ms a token\n",
+                (double)g_g53fa_reads / t->emitted, (double)g_g53fa_steps / t->emitted, m->c.n_layers - m->c.first_dense,
+                1e3 * g_g53fa_wait_s / t->emitted);
+        g_g53fa_reads = g_g53fa_steps = 0; g_g53fa_wait_s = 0.0;
+    }
+    if (g_g53la_steps && t->emitted > 0) {   /* G53_LOOKAHEAD: its reads and the ledger's precision this turn */
+        fprintf(stderr, "[glm53] look-ahead: %.2f reads a token, %.2f of them used", (double)g_g53la_reads / t->emitted, (double)g_g53la_used / t->emitted);
+        if (g_g53_el.on && g_g53_el.scored) {
+            fprintf(stderr, " | ledger %.1f%% of %llu predictions chosen | router", 100.0 * (double)g_g53_el.hits / (double)g_g53_el.scored, g_g53_el.scored);
+            for (int r = 0; r < g_g53_el.topk; r++) fprintf(stderr, " %.2f", el_p(&g_g53_el, EL_ROUTER, r));
+            fprintf(stderr, " | repeat");
+            for (int r = 0; r < g_g53_el.topk; r++) fprintf(stderr, " %.2f", el_p(&g_g53_el, EL_REPEAT, r));
+            g_g53_el.scored = g_g53_el.hits = g_g53_el.planned = 0;
+        }
+        fprintf(stderr, "\n");
+        g_g53la_reads = g_g53la_used = g_g53la_steps = 0;
+    }
+#endif
+#ifdef COLI_CUDA
+    g53u_report();
 #endif
 #ifdef COLI_VULKAN
     g53c_report();   /* the dense chain's line, when it ran */
 #endif
-    free(sequence);
-    free(keys);
-    return input_eof ? -1 : 0;
+    free(t->sequence);
+    free(t->keys);
+    return t->input_eof ? -1 : 0;
+}
+static int serve_one(GModel *m, Tok *tokenizer, ServeReq *q) {
+    G53Turn t;
+    if (!g53_turn_start(m, tokenizer, q, &t)) return 0;
+    while (g53_turn_step(m, tokenizer, &t)) {}
+    return g53_turn_finish(m, tokenizer, &t);
+}
+static int g53_mux_ctl_of(unsigned long long id, int **ctl) {
+    G53Turn *t = (G53Turn *)g_g53_mux_turns;
+    for (int k = 0; t && k < g_n_slots; k++)
+        if (g_g53_mux_on[k].active && t[k].q.id == id) { *ctl = &t[k].ctl; return 1; }
+    return 0;
+}
+/* the multiplexed serve: returns 1 when stdin ended with every turn served */
+static int serve_mux(GModel *m, Tok *tokenizer) {
+    G53Turn *turns = calloc((size_t)g_n_slots, sizeof *turns);
+    if (!turns) { fprintf(stderr, "[serve] out of memory\n"); exit(1); }
+    g_g53_mux_turns = turns;
+    int input_eof = 0;
+    fprintf(stderr, "[glm53] serving %d conversations at once (KV_SLOTS): a decode step of each in turn\n", g_n_slots);
+    for (;;) {
+#ifdef COLI_VULKAN
+        int idle = 1;
+        for (int k = 0; k < g_n_slots; k++) idle &= !g_g53_mux_on[k].active;
+        if (idle) vkc_restart_if_lost("glm53");   /* a device lost for real: a fresh engine (the gateway) */
+#endif
+        /* the requests read: each starts (its prompt) in its slot */
+        for (int k = 0; k < g_n_slots; k++) {
+            G53MuxWait *w = &g_g53_mux_wait[k];
+            if (!w->queued || g_g53_mux_on[k].active) continue;
+            ServeReq q = w->q;
+            PendingImage keep = g_pending;
+            const int stop = w->stop;
+            g_pending = w->img;
+            w->queued = 0; w->stop = 0; memset(&w->img, 0, sizeof w->img);
+            g_g53_mux_on[k].active = 1;
+            if (!g53_turn_start(m, tokenizer, &q, &turns[k])) { g_g53_mux_on[k].active = 0; free(q.payload); }
+            else if (stop && turns[k].ctl != SERVE_CTL_CANCEL) turns[k].ctl = SERVE_CTL_STOP;
+            if (g_pending.patches && g_pending.id == q.id) pending_clear();   /* not taken: it was this one's */
+            if (!g_pending.patches) g_pending = keep; else free(keep.patches);
+            input_eof |= turns[k].input_eof;
+        }
+        /* a decode step of each running turn */
+        int running = 0;
+        for (int k = 0; k < g_n_slots; k++) {
+            if (!g_g53_mux_on[k].active) continue;
+            G53Turn *t = &turns[k];
+            if (g53_turn_step(m, tokenizer, t)) { running++; input_eof |= t->input_eof; continue; }
+            input_eof |= t->input_eof;
+            g53_turn_finish(m, tokenizer, t);
+            g_g53_mux_on[k].active = 0;
+            free(t->q.payload); t->q.payload = NULL;
+            emap_emit(m);
+        }
+        if (running) { g_g53_mux_rounds++; g_g53_mux_rows += (unsigned long long)running; }
+        int queued = 0, active = 0;
+        for (int k = 0; k < g_n_slots; k++) { queued += g_g53_mux_wait[k].queued; active += g_g53_mux_on[k].active; }
+        if (active || queued) {   /* commands in between, without waiting */
+            if (!input_eof) {
+                int seen = 0;
+                while (coli_serve_stdin_ready()) {
+                    ServeReq n; char verb[16];
+                    if (!serve_read_req(stdin, &n, verb, sizeof(verb))) { input_eof = 1; break; }
+                    g53_mux_take(&n, verb); seen++;
+                }
+                (void)seen;
+            }
+            continue;
+        }
+        if (input_eof) break;   /* stdin over and every turn served */
+        ServeReq n; char verb[16];
+        if (!serve_read_req(stdin, &n, verb, sizeof(verb))) break;   /* idle: wait for a command */
+        g53_mux_take(&n, verb);
+    }
+    fprintf(stderr, "[glm53] KV_SLOTS=%d: %llu decode steps, %llu rows (%.2f a step: a turn's step each)\n", g_n_slots,
+            g_g53_mux_rounds, g_g53_mux_rows, g_g53_mux_rounds ? (double)g_g53_mux_rows / (double)g_g53_mux_rounds : 0.0);
+#ifdef COLI_VULKAN
+    g53c_places_report();
+#endif
+#ifdef COLI_CUDA
+    g53u_places_report();
+#endif
+    g_g53_mux_turns = NULL;
+    free(turns);
+    return 1;
 }
 
 /* --- Dashboard: Brain e Profile ------------------------------------------
@@ -5413,7 +6861,8 @@ static void emap_emit(GModel *m) {
             if (m->ecache) { const LCache *cache = &m->ecache[i];
                 for (int j = 0; j < cache->n; j++) if (cache->s[j].eid == e) { tier = 1; break; } }
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
-            if (XT(resident)(i, e)) tier = 2;
+            int held = XT(map_tier)(i, e);   /* 2 on the device, 1 in its host pool (RAM) */
+            if (held) tier = held;
 #endif
             const int b = tier << 6;            /* nessun contatore di calore qui: heat = 0 */
             hex[w++] = "0123456789abcdef"[b >> 4]; hex[w++] = "0123456789abcdef"[b & 15];
@@ -5545,9 +6994,65 @@ static size_t g53_tier_dense_bytes(const GModel *m) {
 #ifdef COLI_VULKAN
     if (!xt_cuda())   /* a partial chain: nothing more of the trunk goes up, but the chain's first
                        * forward allocates its scratch and the N layers' MLA caches */
-        return g_g53_partial ? g_g53c_lazy : g_vk_dense && !coli_vk_dense_device_only() ? glm53_dense_dev_bytes(m) : 0;
+        return g_g53_partial ? g_g53c_lazy : (g_vk_dense && !coli_vk_dense_device_only() ? glm53_dense_dev_bytes(m) : 0) +
+               (coli_kv_plan() ? g_g53c_mir_sum : 0);   /* planned: a whole chain's MLA mirrors too (coli_kv_plan.h) */
 #endif
     (void)m; return 0;
+}
+/* a serve slot's context as slots_init will read it (GLM53_MAXT, 8192) */
+static int g53_slot_ctx_env(void) {
+    const char *mt = getenv("GLM53_MAXT");
+    int t = mt ? atoi(mt) : 8192;
+    return t < 64 ? 64 : t;
+}
+/* KV_SLOTS > 1 with the multiplexed serve and COLI_KV_PLAN: the sessions' places past the chain's own, kept out of
+ * the expert tier's budget when it is sized: as many as half the device's free memory holds then (qwen38's and
+ * deepseek_v41's rule), a place at a slot's context. Read before slots_init, as it reads them. The chains admit a
+ * planned place leaving 64 MiB free instead of 512 (glm53_chain.h, glm53_cuchain.h), and a Vulkan chain's prompt
+ * chunks leave the room too (vkc_set_places_room). Without it the tier took the device's memory and one session
+ * held the only place: GLM-5.3 Flash at 16384 positions, 4 conversations, about 900 hand-overs in 4 answers. */
+static size_t g53_places_plan_bytes(const GModel *m) {
+    const char *ks = getenv("KV_SLOTS"), *mx = getenv("GLM53_MUX");
+    int n = ks ? atoi(ks) : 1;
+    if (n > GLM53_MAX_SLOTS) n = GLM53_MAX_SLOTS;
+    if (n < 2 || (mx && *mx == '0') || !coli_kv_plan()) return 0;
+    size_t fr = 0;
+#ifdef COLI_CUDA
+    if (xt_cuda()) {
+        if (!g53u_wanted(m)) return 0;
+        size_t tot = 0; coli_cuda_mem_info(coli_cuda_device_at(0), &fr, &tot);
+    }
+#endif
+#ifdef COLI_VULKAN
+    if (!xt_cuda()) {
+        if (!g_vk_ready || g_g53_partial) return 0;   /* a partial chain keeps no places */
+        fr = vkc_dev_avail();
+    }
+#endif
+    if (!fr) return 0;
+    const Cfg *c = &m->c; const size_t rows = (size_t)g53_slot_ctx_env();
+    /* the latent's element as the chain will take it (COLI_VK_KV16, COLI_CUDA_KV16: float16 where the device does) */
+    size_t le = 4;
+#ifdef COLI_CUDA
+    if (xt_cuda()) le = g53u_lat16_want(c) ? 2 : 4;
+#endif
+#ifdef COLI_VULKAN
+    if (!xt_cuda()) le = g53c_lat16_want(c) ? 2 : 4;
+#endif
+    size_t per = 0;
+    for (int i = 0; i < c->n_layers; i++)
+        per += c->is_full[i] ? rows * c->kv_lora * le + rows * 2 * (size_t)c->index_hd * 4 + (rows / c->index_kpool + 1) * c->index_hd * 4
+                             : (size_t)3 * c->kda_proj * c->conv_k * 4 + (size_t)c->kda_heads * c->kda_hd * c->kda_hd * 4;
+    const size_t margin = (size_t)512 << 20, avail = fr / 2;
+    int p = 1;
+    while (p < n && (size_t)p * per + margin <= avail) p++;
+    g_g53_places_plan = p;
+    fprintf(stderr, "[glm53] KV plan: %d of KV_SLOTS=%d sessions keep their state on the device, %.2f GiB each\n",
+            p, n, per / 1073741824.0);
+#ifdef COLI_VULKAN
+    if (!xt_cuda()) vkc_set_places_room((size_t)(p - 1) * per);
+#endif
+    return (size_t)(p - 1) * per;
 }
 /* The state a serve allocates once it runs: every slot's session at GLM53_MAXT
  * (session_open's latent, index keys and gates; the KDA layers' state), which the
@@ -5621,13 +7126,19 @@ static void glm53_vk_tier_start(GModel *m) {
                         .max_rows = GLM53_VK_ROWS * c->topk,
                         .ram_reserve = (size_t)cap * (size_t)sparse * (size_t)m->e_slot,
                         .ram_floor = (size_t)c->topk * (size_t)sparse * (size_t)m->e_slot, .ram_given = glm53_ram_given,
-                        .ram_later = g53_state_later(m),
+                        .ram_later = g53_state_later(m) + glm53_ps_plan(),
                         /* a partial chain: nothing more of the trunk goes up, but the chain's first
                          * forward allocates its scratch and the N layers' MLA caches */
                         .dense_bytes = g53_tier_dense_bytes(m),
+#ifdef COLI_CUDA
+                        /* the CUDA chain's own room past the dense matrices (glm53_cuchain.h) */
+                        .chain_bytes = xt_cuda() && g53u_wanted(m) ? g53u_plan_bytes(m, getenv("GLM53_MAXT") ? atoi(getenv("GLM53_MAXT")) : 8192) : 0,
+#endif
                         .in_ram = glm53_in_ram, .ram_ctx = m,
                         .load = glm53_vk_load, .release = glm53_vk_unhold, .load_ctx = m,
-                        .load_batch = glm53_vk_load_batch};
+                        .load_batch = glm53_vk_load_batch,
+                        .cpu_plan = g53i_plan, .cpu_idle = g53i_idle};
+        vc.chain_bytes += g53_places_plan_bytes(m);   /* KV_SLOTS > 1: the sessions' places past the chain's own */
 #ifdef COLI_VULKAN
         if (!xt_cuda()) atexit(coli_vk_shutdown);   /* before the tier's start, which makes the expert batch's pipelines and can still refuse (no room): the device goes at exit either way, after the tier's teardown */
 #endif
@@ -5651,7 +7162,7 @@ static void glm53_vk_tier_start(GModel *m) {
                     expert_read(m, pl[i], pe[i], &tmp);
                     VktExpertSrc src = glm53_slot_src(m, pl[i], &tmp);
                     XT(put)(pl[i], pe[i], &src);
-                    free(tmp.own); free(tmp.vk_rows);
+                    g53_slot_free(&tmp); free(tmp.vk_rows);
                 }
                 XT(put_done)();
                 m->hits = hits; m->miss = miss; m->ebytes = eb;
@@ -5689,7 +7200,17 @@ static void glm53_cu_tier_start(GModel *m) {
     if (!coli_cuda_init(&dev, 1)) { fprintf(stderr, "[CUDA] glm53: no CUDA device, the routed experts stay on the CPU\n"); return; }
     g_g53_cu = 1;
     xt_use_cuda(1);
-    g_g53_cud = cud_open("glm53", coli_cuda_device_at(0), glm53_cu_dense_bytes(m));   /* the tier leaves it room */
+    /* the CUDA chain (glm53_cuchain.h) runs every layer on the card and wants every dense matrix
+     * there: all of it with the chain's own bytes where they fit, as colibri.c and kimi_k3.c open
+     * theirs; else cu_dense.h's half of the free memory, and the tier leaves either room. A V100 of
+     * 16 GB kept GLM-5.3-Flash UD-Q4_K_XL's 8.11 GiB on the CPU under the half alone, and the chain,
+     * which runs only with every matrix on the card, stayed off: the CPU ran the layers (#2608). */
+    const int dev0 = coli_cuda_device_at(0);
+    const size_t dense = glm53_cu_dense_bytes(m);
+    g_g53_cud = 0;
+    if (g53u_possible(m))
+        g_g53_cud = cud_open_whole("glm53", dev0, dense, g53u_plan_bytes(m, getenv("GLM53_MAXT") ? atoi(getenv("GLM53_MAXT")) : 8192));
+    if (!g_cud.on) g_g53_cud = cud_open("glm53", dev0, dense);
     glm53_vk_tier_start(m);
     if (!cut_ready()) { xt_use_cuda(0); g_g53_cu = 0; g_cud.on = 0; }
 }
@@ -5703,14 +7224,24 @@ static void serve_loop(GModel *m, Tok *tokenizer) {
     serve_line("\x01\x01READY\x01\x01\n");
     /* Fra READY e STAT: il gateway lo legge nella stretta di mano, quindi sa
      * che modalita' serve prima della prima richiesta (docs/serve_protocol.md). */
-    serve_line("CAPS vision=%d\n", m->has_vision ? 1 : 0);
+    /* KV_SLOTS > 1: every conversation at once (serve_mux), concurrent=KV_SLOTS; GLM53_MUX=0 one request at a time
+     * over them (serve_cancel_read answers SLOT_BUSY to a second), concurrent=1: the gateway keeps the others queued */
+    {
+        const char *mx = getenv("GLM53_MUX");
+        g_g53_mux = g_n_slots > 1 && !(mx && *mx == '0');
+    }
+    serve_line("CAPS vision=%d concurrent=%d\n", m->has_vision ? 1 : 0, g_g53_mux ? g_n_slots : 1);
     serve_line("STAT 0 0.00 0.0 %.1f\n", rss_gb());
     /* La griglia va DOPO READY: il lettore di boot del server scarta tutto
      * fino al sentinel, e colibri.c fa lo stesso (READY, STAT, poi EMAP). */
     emap_emit(m);
+    if (g_g53_mux) { serve_mux(m, tokenizer); coli_ps_report(&g_glm_ps); return; }
     for (;;) {
         ServeReq q; char verb[16];
-        if (!serve_read_req(&q, verb, sizeof(verb))) break;   /* EOF: si esce */
+#ifdef COLI_VULKAN
+vkc_restart_if_lost("glm53");   /* a device lost for real: a fresh engine (the gateway) */
+#endif
+        if (!serve_read_req(stdin, &q, verb, sizeof(verb))) break;   /* EOF: si esce */
         if (!strcmp(verb, "SUBMIT")) {
             /* < 0: stdin e' finito mentre il turno girava. Il turno e' stato
              * servito per intero (e' la regola: "in-flight requests finish
@@ -5747,10 +7278,12 @@ static void serve_loop(GModel *m, Tok *tokenizer) {
          * aspetti una risposta: il gateway manda STOP e poi continua a leggere
          * fino al DONE, non si mette in attesa di un ack. */
     }
+    coli_ps_report(&g_glm_ps);
 }
 
 #ifndef GLM53_NO_MAIN
 int main(int argc, char **argv) {
+    coli_env_sycl_aliases();   /* a SYCL build: COLI_SYCL<x> is read as COLI_CUDA<x>; first, before the OpenMP re-exec */
 #if defined(COLI_CUDA) && defined(COLI_VULKAN)
     {   /* A build with both backends runs on Vulkan, the same card, when CUDA was asked for
          * (COLI_CUDA=1) and COLI_VULKAN was not set: the dense chain runs a layer's work on the card in one
@@ -5764,6 +7297,8 @@ int main(int argc, char **argv) {
         }
     }
 #endif
+    coli_env_check(CE_GLM53, "glm53");
+    coli_env_dump(CE_GLM53, "glm53");
     /* Physical-core team sizing, the same shared helper colibri/inkling/
      * kimi_k3/olmoe/deepseek-v41 call. This engine has no OpenMP sizing of its
      * own, so on an SMT host it ran one thread per logical CPU; #718 measured
@@ -5987,6 +7522,9 @@ int main(int argc, char **argv) {
                model.hits, model.miss, (unsigned long long)model.ebytes);
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
     glm53_vk_report(&model, "run");
+#endif
+#ifdef COLI_CUDA
+    g53u_report();
 #endif
 #ifdef COLI_VULKAN
     g53c_report();

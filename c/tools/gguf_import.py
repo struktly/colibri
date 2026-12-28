@@ -23,17 +23,24 @@ Supported architectures: qwen35moe (Qwen3.5 / Qwen3.6 MoE -> qwen36 engine), qwe
 dense models -> qwen36 engine), qwen3moe (Qwen3 MoE, Qwen3-Coder -> qwen36 engine), qwen3 (the dense
 Qwen3 -> qwen36 engine), flint (Flint -> qwen36 engine), muse-spark (Muse Spark Open -> qwen36
 engine), lfm3 (LFM3-VL's text model -> qwen36 engine), qwen4exp (Qwen3.8-Flash-Next -> qwen38 engine), deepseek4 (DeepSeek V4
-Flash -> deepseek_v4 engine), inkling (Inkling -> inkling engine), glm5-next (GLM-5.3-Flash ->
+Flash -> deepseek_v4 engine), inkling (Inkling -> inkling engine), inkling2 (Inkling-2-Small and
+unsloth's Inkling-2-Mini files -> inkling engine), inkling2_loop (Inkling-2-Mini as mainline llama.cpp
+lays it out, unsloth's Mainline_Support files -> inkling engine), glm5-next (GLM-5.3-Flash ->
 glm53 engine), glm-dsa (GLM-5.2 / GLM-5.3 -> colibri engine), mimo2 (MiMo-V2.6 -> mimo engine),
 deepseek41 (DeepSeek V4.1 Flash, files with the config whole and the published K-quant and IQ ones ->
-deepseek_v41 engine), olmoe (OLMoE -> olmoe engine).
+deepseek_v41 engine), olmoe (OLMoE -> olmoe engine). Qwen-Image-2.1's denoiser (unsloth's GGUFs, no
+metadata: recognized by its tensors -> qwenimage engine), with a Qwen3-VL-8B-Instruct GGUF as its
+text encoder (--text-encoder) and the VAE's safetensors (--vae).
 
 Usage:
   python3 tools/gguf_import.py MODEL.gguf OUT_DIR [--mode link|copy]
   (MODEL may be the first part of a split model: NAME-00001-of-000NN.gguf)
+  python3 tools/gguf_import.py qwen-image-2.1-Q4_K_M.gguf OUT_DIR \
+          [--text-encoder Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf] [--vae qwen_image_2.1_vae_bf16.safetensors]
 """
 import argparse
 import json
+import math
 import os
 import re
 import struct
@@ -50,6 +57,38 @@ GGML_I8 = 24
 
 
 # ------------------------------------------------------------------ reading
+def ngram_tables(first):
+    """The n-gram tables beside a split model's first part or in its ngram/ folder (*ngram*.gguf)."""
+    folder = Path(first).parent
+    found = {p.resolve() for d in (folder, folder / "ngram") if d.is_dir() for p in d.glob("*ngram*.gguf")}
+    return sorted(found)
+
+
+def link_ngram_part(part, tables):
+    """ISTA-DASLab's Qwen4 GGUFs ship the n-gram table, the last part of a build in llama.cpp's Qwen4
+    layout, once for every build (ngram/*-ngram-BF16.gguf or -Q8_0.gguf) and ask for it to be linked
+    under the build's part name. With the part missing and one table there (two: the BF16 one, the
+    precision of the checkpoint), it is linked so; the engines open the parts by their names."""
+    if not tables:
+        return None
+    pick = tables[0] if len(tables) == 1 else next((t for t in tables if "bf16" in t.name.lower()), None)
+    if pick is None:
+        return None
+    try:
+        os.link(pick, part)            # the same volume: no copy, and no privilege asked on Windows
+    except OSError:
+        try:
+            os.symlink(pick, part)
+        except OSError as e:
+            print(f"[gguf] could not link {pick.name} as {part.name} in {part.parent}: {e}. "
+                  f"A folder on exFAT or FAT takes neither hard links nor symlinks: link or copy the table "
+                  f"to that name by hand, or put the model on a disk that does.", file=sys.stderr)
+            return None
+    print(f"[gguf] {part.name}: the n-gram table {pick.name} linked under the part's name"
+          + (f" (of {len(tables)} tables, the BF16 one)" if len(tables) > 1 else ""), file=sys.stderr)
+    return pick
+
+
 def split_parts(path):
     """[path] or every part of a NAME-00001-of-000NN.gguf split, in order."""
     m = re.match(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", str(path))
@@ -57,6 +96,9 @@ def split_parts(path):
         return [Path(path)]
     n = int(m.group(3))
     parts = [Path(f"{m.group(1)}-{i:05d}-of-{n:05d}.gguf") for i in range(1, n + 1)]
+    missing = [p for p in parts if not p.is_file()]
+    if missing == parts[-1:] and n > 1:   # only the last part: an n-gram table shipped apart
+        link_ngram_part(parts[-1], ngram_tables(parts[0]))
     missing = [str(p) for p in parts if not p.is_file()]
     if missing:
         sys.exit(f"split model is incomplete, missing: {', '.join(missing)}")
@@ -491,6 +533,117 @@ def inkling_config(meta, tensors, overrides=None):
     return cfg, layers
 
 
+def inkling2_config(meta, tensors, overrides=None):
+    """Inkling-2 (llama.cpp's inkling2: Inkling-2-Small, Inkling-2-Mini) as the inkling engine's
+    config.json, in the flat shape transformers saves (inkling2_text, inkling2_loop_text): the engine
+    reads every Inkling-2 tensor by the checkpoint's own names (model.llm.*), which st_gguf.h gives
+    the GGUF's. A global layer every attn_res.block_size layers, from sliding_window_pattern. Two
+    generations of metadata: Inkling-2-Small's files (d_rel, qk_clip_threshold, mlp_gate_softcap, ...)
+    and the later one (attention.relative_length, attention.qk_clip, activation.situ_beta, ...).
+    Inkling-2-Mini's loop (num_loops, loop.core_start/core_end/gate_rank): block_count counts the
+    layers as they run, the loop's passes included; the checkpoint's layers are fewer."""
+    p = "inkling2."
+    def get(*keys, default=None):
+        for k in keys:
+            if (p + k) in meta: return meta[p + k]
+        if default is not None: return default
+        sys.exit(f"GGUF metadata lacks {p + keys[0]}")
+    blocks = int(get("block_count"))
+    passes = int(get("num_loops", default=1))
+    ls, le = int(get("loop.core_start", default=0)), int(get("loop.core_end", default=0))
+    if passes > 1 and not (0 < ls < le):
+        sys.exit(f"GGUF metadata: a loop of {passes} passes over layers {ls}..{le}")
+    layers = blocks - (passes - 1) * (le - ls) if passes > 1 else blocks
+    if layers <= 0:
+        sys.exit(f"GGUF metadata: block_count {blocks} with a loop of {passes} passes over {le - ls} layers")
+    # the per-layer arrays run in application order (a loop's passes one after the other): the
+    # checkpoint's layer i is application i before the loop's end, i + (passes - 1) * (end - start) after
+    app = [i if passes <= 1 or i < le else i + (passes - 1) * (le - ls) for i in range(layers)]
+    def per_layer(v, what):
+        if not isinstance(v, (list, tuple)):
+            return [v] * layers
+        if len(v) >= blocks:   # longer: a drafter's layers after the model's (the arrays sliced before)
+            return [v[a] for a in app]
+        if len(v) == layers:
+            return list(v)
+        sys.exit(f"GGUF metadata: {what} has {len(v)} layers, not {layers} or {blocks}")
+    local = [bool(x) for x in per_layer(get("attention.sliding_window_pattern"), "sliding_window_pattern")]
+    kv = [int(x) for x in per_layer(get("attention.head_count_kv"), "head_count_kv")]
+    kv_local = next((kv[i] for i in range(layers) if local[i]), kv[0])
+    kv_global = next((kv[i] for i in range(layers) if not local[i]), kv[0])
+    heads = get("attention.head_count")
+    heads = int(heads[0]) if isinstance(heads, (list, tuple)) else int(heads)
+    head_dim = int(get("attention.key_length"))
+    emb = tensors.get("token_embd.weight") or sys.exit("GGUF has no token_embd.weight")
+    vocab = int(meta.get(p + "vocab_size", emb["dims"][1]))
+    eos = int(meta.get("tokenizer.ggml.eos_token_id", 200006))
+    cfg = {
+        "architectures": ["Inkling2LoopForCausalLM" if passes > 1 else "Inkling2ForCausalLM"],
+        "model_type": "inkling2_loop_text" if passes > 1 else "inkling2_text",
+        "hidden_size": int(get("embedding_length")),
+        "num_hidden_layers": layers,
+        "moe_intermediate_size": int(get("expert_feed_forward_length")),
+        "num_attention_heads": heads, "swa_num_attention_heads": heads,
+        "num_key_value_heads": kv_global, "swa_num_key_value_heads": kv_local,
+        "head_dim": head_dim, "swa_head_dim": int(get("attention.key_length_swa", default=head_dim)),
+        "sliding_window_size": int(get("attention.sliding_window")),
+        "layer_types": ["hybrid_sliding" if local[i] else "hybrid" for i in range(layers)],
+        "d_rel": int(get("d_rel", "attention.relative_length")),
+        "rel_extent": int(get("rel_extent", "attention.relative_extent")),
+        "conv_kernel_size": int(get("shortconv_kernel", "shortconv.l_cache")),
+        "n_routed_experts": int(get("expert_count")),
+        "num_experts_per_tok": int(get("expert_used_count")),
+        "route_scale": float(meta.get(p + "expert_weights_scale", 1.0)),
+        "scoring_func": "sigmoid",
+        "log_scaling_n_floor": int(get("log_scaling_n_floor", "attention.log_scale_floor", default=0)),
+        "log_scaling_alpha": float(get("log_scaling_alpha", "attention.log_scale_alpha", default=0.0)),
+        "qk_l2_clip_threshold": float(get("qk_clip_threshold", "attention.qk_clip")),
+        "rel_l2_clip_threshold": float(get("rel_clip_threshold", "attention.relative_clip")),
+        "n_layers_per_attn_res_block": int(get("attn_res.block_size")),
+        "mlp_gate_softcap": float(get("mlp_gate_softcap", "activation.situ_beta")),
+        "mlp_up_softcap": float(get("mlp_up_softcap", "activation.situ_linear_beta")),
+        "final_logit_softcapping": float(get("final_logit_softcapping")),
+        "rms_norm_eps": float(meta.get(p + "attention.layer_norm_rms_epsilon", 1e-6)),
+        "vocab_size": vocab,
+        "unpadded_vocab_size": int(get("unpadded_vocab_size", "vocab_size_unpadded", default=vocab)),
+        "max_position_embeddings": int(meta.get(p + "context_length", 1048576)),
+        "eos_token_id": eos,
+    }
+    if passes > 1:
+        cfg.update({"loop_layer_index_start": ls, "loop_layer_index_end": le, "loop_num_passes": passes,
+                    "loop_gate_rank": int(get("loop.gate_rank"))})
+    return cfg, layers
+
+
+#: inkling2_loop's metadata names that differ from inkling2's (the rest are inkling2's under the
+#: inkling2_loop prefix)
+INK2_LOOP_KEYS = {"loop.count": "num_loops", "loop.start": "loop.core_start", "loop.end": "loop.core_end"}
+
+
+def inkling2_loop_config(meta, tensors, overrides=None):
+    """Inkling-2-Mini as mainline llama.cpp lays it out (inkling2_loop: unsloth's Mainline_Support
+    files, the same tensors as their inkling2 ones byte for byte). Its metadata is inkling2's under
+    inkling2_loop.*, with the loop as loop.count/start/end and block_count and the per-layer arrays
+    counting the checkpoint's layers, not the passes; st_gguf.h reads its tensors' names (the loop's
+    gates loop_{q,k,v,ffn}_ctrl_*, a loop layer's four message queries in blk.N.loop_msg_query)."""
+    p = "inkling2_loop."
+    if meta.get(p + "loop.varying"):
+        sys.exit("GGUF metadata: inkling2_loop.loop.varying is set (weights that change between the loop's passes), "
+                 "which Inkling-2-Mini does not have: not supported")
+    view = {k: v for k, v in meta.items() if not k.startswith(p)}
+    for k, v in meta.items():
+        if k.startswith(p):
+            view["inkling2." + INK2_LOOP_KEYS.get(k[len(p):], k[len(p):])] = v
+    passes = int(view.get("inkling2.num_loops", 1))
+    ls, le = int(view.get("inkling2.loop.core_start", 0)), int(view.get("inkling2.loop.core_end", 0))
+    if passes > 1 and 0 < ls < le:   # inkling2_config's block_count counts the layers as they run
+        view["inkling2.block_count"] = int(view["inkling2.block_count"]) + (passes - 1) * (le - ls)
+        missing = [i for i in range(ls, le) if f"blk.{i}.loop_msg_query.weight" not in tensors]
+        if missing:
+            sys.exit(f"GGUF: the loop's layer {missing[0]} has no loop_msg_query.weight")
+    return inkling2_config(view, tensors, overrides)
+
+
 def glm5next_config(meta, tensors, overrides=None):
     """GLM-5.3-Flash (llama.cpp's glm5-next) as the glm53 engine's config.json, the shape of
     zai-org's (Glm5NextForConditionalGeneration, its text_config). head_count_kv marks the MLA
@@ -548,11 +701,38 @@ def glm5next_config(meta, tensors, overrides=None):
     return {"architectures": ["Glm5NextForConditionalGeneration"], "model_type": "glm5_next", "text_config": text}, layers
 
 
+def glmdsa_shared(tensors, readers, layers):
+    """Each layer's indexer as the model has it: its own ("full") where its weights are in the
+    file and not the layer before's byte for byte. unsloth's GLM-5.3 files hold a shared layer's
+    weights as a copy of the full layer's it reuses (zai-org's config: indexer_types, the full
+    layers every index_topk_freq), and such a layer reuses that layer's selection ("shared")."""
+    full = [f"blk.{i}.indexer.attn_q_b.weight" in tensors for i in range(layers)]
+    if not readers:
+        return full
+
+    def blob(i):
+        out = []
+        for k in ("attn_k.weight", "proj.weight", "k_norm.weight"):
+            t = tensors.get(f"blk.{i}.indexer.{k}")
+            if t is None:
+                return None
+            out.append(readers[t["part"]].read_tensor(t))
+        return out
+    prev = blob(0) if full[0] else None
+    for i in range(1, layers):
+        cur = blob(i) if full[i] else None
+        if cur is not None and cur == prev:
+            full[i] = False
+        prev = cur
+    return full
+
+
 def glmdsa_config(meta, tensors, overrides=None):
     """GLM-5.2 / GLM-5.3 (llama.cpp's glm-dsa) as the colibri engine's config.json, the shape
     of zai-org's (GlmMoeDsaForCausalLM). The NextN block counts in block_count only where the
-    file holds it; a layer whose indexer weights are in the file indexes on its own ("full"),
-    one without reuses the previous selection ("shared")."""
+    file holds it; a layer whose indexer weights are in the file, and not a copy of the layer
+    before's (overrides["readers"] reads them: glmdsa_shared), indexes on its own ("full"), one
+    without reuses the previous selection ("shared")."""
     p = "glm-dsa."
     need = lambda k: meta[p + k] if (p + k) in meta else sys.exit(f"GGUF metadata lacks {p + k}")
     blocks = int(need("block_count"))
@@ -585,7 +765,7 @@ def glmdsa_config(meta, tensors, overrides=None):
         "max_position_embeddings": int(meta.get(p + "context_length", 202752)),
         "index_topk": int(need("attention.indexer.top_k")), "index_n_heads": int(need("attention.indexer.head_count")),
         "index_head_dim": int(need("attention.indexer.key_length")),
-        "indexer_types": ["full" if f"blk.{i}.indexer.attn_q_b.weight" in tensors else "shared" for i in range(layers)],
+        "indexer_types": ["full" if f else "shared" for f in glmdsa_shared(tensors, (overrides or {}).get("readers"), layers)],
         "num_nextn_predict_layers": nextn if has_mtp else 0,
         "tie_word_embeddings": "output.weight" not in tensors,
         "bos_token_id": meta.get("tokenizer.ggml.bos_token_id"), "eos_token_id": meta.get("tokenizer.ggml.eos_token_id"),
@@ -646,6 +826,119 @@ def mistral_large4_config(meta, tensors, overrides=None):
         "tie_word_embeddings": "output.weight" not in tensors,
         "bos_token_id": meta.get("tokenizer.ggml.bos_token_id"), "eos_token_id": meta.get("tokenizer.ggml.eos_token_id"),
     }
+    return cfg, layers
+
+
+def nemochonk_config(meta, tensors, overrides=None):
+    """Mistral's NemoChonk (Mistral 5 Nano) as the nemochonk engine reads it: config.json for the planner
+    (the snapshot's keys) and params.json in Mistral's shape (nemochonk_params). The layer pattern from the
+    blocks: a GDP mixer where the block has no KV head, attention where it has one; a dense FFN where
+    feed_forward_length is set, a MoE where expert_feed_forward_length is, none where neither is."""
+    p = "nemochonk."
+    need = lambda k: meta[p + k] if (p + k) in meta else sys.exit(f"GGUF metadata lacks {p + k}")
+    layers = int(need("block_count"))
+    per = lambda k: [int(x) for x in need(k)][:layers] if isinstance(need(k), (list, tuple)) else [int(need(k))] * layers
+    kv, ff, eff = per("attention.head_count_kv"), per("feed_forward_length"), per("expert_feed_forward_length")
+    pattern = "".join(("*" if kv[i] else "M") + ("E" if eff[i] else "-" if ff[i] else "") for i in range(layers))
+    heads, dk = int(need("ssm.time_step_rank")), int(need("ssm.state_size"))
+    inner = int(need("ssm.inner_size"))
+    k0 = tensors.get("blk.0.attn_k.weight") or next((v for n, v in tensors.items() if n.endswith(".attn_k.weight") and not kv[int(n.split(".")[1])]), None)
+    hh = k0["dims"][1] // (heads * dk) if k0 else 3
+    emb = tensors.get("token_embd.weight") or sys.exit("GGUF has no token_embd.weight")
+    vocab = int(meta.get(p + "vocab_size", emb["dims"][1]))
+    params = {
+        "dim": int(need("embedding_length")), "n_layers": len(pattern), "head_dim": int(need("attention.key_length")),
+        "hidden_dim": max(ff), "n_heads": int(need("attention.head_count")), "n_kv_heads": max(kv),
+        "rope_theta": float(meta.get(p + "rope.freq_base", 10000.0)),
+        "norm_eps": float(meta.get(p + "attention.layer_norm_rms_epsilon", 1e-5)), "vocab_size": vocab,
+        "max_position_embeddings": int(meta.get(p + "context_length", 1048576)),
+        "dsa": {"topk": int(need("attention.indexer.top_k")), "n_heads": int(need("attention.indexer.head_count")),
+                "head_dim": int(need("attention.indexer.key_length")),
+                "norm_eps": float(meta.get(p + "attention.layer_norm_epsilon", 1e-6))},
+        "moe": {"num_experts": int(need("expert_count")), "num_experts_per_tok": int(need("expert_used_count")),
+                "routed_scale": float(need("expert_weights_scale")), "expert_hidden_dim": max(eff),
+                "num_shared_experts": int(meta.get(p + "expert_shared_count", 1)),
+                "expert_latent_dim": int(need("moe_latent_size")),
+                "router_bias_space": str(meta.get(p + "router_bias_space", "score"))},
+        "gdp": {"n_qk_heads": heads, "n_v_heads": heads, "qk_head_dim": dk, "v_head_dim": inner // heads,
+                "conv_kernel_size": int(meta.get(p + "ssm.conv_kernel", 4)), "num_householder": hh},
+        # the GGUF has the retention computed (hc_*_mix's diagonal): max_forget only shapes the snapshot's logits
+        "residual": {"wide_residual": {"num_residuals": int(need("hyper_connection.count")),
+                                       "retention": {"max_forget": 0.1}}},
+        "squared_relu_tanh_clamp_scale": 16.0,   # Mistral's ClampedReLU2 (the GGUF does not carry it)
+        "hybrid_layer_pattern": pattern,
+    }
+    cfg = {
+        "architectures": ["NemoChonkForCausalLM"], "model_type": "nemochonk",
+        "hidden_size": params["dim"], "num_hidden_layers": layers,
+        "num_attention_layers": sum(1 for x in kv if x), "num_moe_layers": sum(1 for x in eff if x),
+        "num_attention_heads": params["n_heads"], "num_key_value_heads": max(kv), "head_dim": params["head_dim"],
+        "vocab_size": vocab, "max_position_embeddings": params["max_position_embeddings"],
+        "n_routed_experts": params["moe"]["num_experts"], "num_experts_per_tok": params["moe"]["num_experts_per_tok"],
+        "moe_intermediate_size": max(eff), "moe_latent_size": params["moe"]["expert_latent_dim"],
+        "index_head_dim": params["dsa"]["head_dim"], "index_topk": params["dsa"]["topk"],
+        "linear_num_heads": heads, "linear_key_head_dim": dk, "linear_value_head_dim": inner // heads,
+        "num_nextn_predict_layers": 0,
+        "bos_token_id": meta.get("tokenizer.ggml.bos_token_id"), "eos_token_id": meta.get("tokenizer.ggml.eos_token_id"),
+        "nemochonk_params": params,
+    }
+    return cfg, layers
+
+
+def ergo_config(meta, tensors, overrides=None):
+    """Amazon Ergo as the ergo engine's config.json, the release's shape, from llama.cpp's GGUFs and
+    from antirez's DwarfStar one (antirez/ergo-gguf): the layer kinds from llama.cpp's sliding-window
+    pattern (true = sliding, false = global, no RoPE) or from DwarfStar's global period (every
+    period-th layer global); the residual gates folded in llama.cpp's (attn_resid_scale), as
+    released in DwarfStar's (attn_residual)."""
+    p = "ergo."
+    need = lambda k: meta[p + k] if (p + k) in meta else sys.exit(f"GGUF metadata lacks {p + k}")
+    layers = int(need("block_count"))
+    if p + "attention.sliding_window_pattern" in meta:
+        pattern = [bool(x) for x in meta[p + "attention.sliding_window_pattern"]][:layers]
+    elif p + "attention.global_period" in meta:
+        period = int(meta[p + "attention.global_period"])
+        pattern = [(i + 1) % period != 0 for i in range(layers)] if period > 0 else []
+    else:
+        sys.exit("GGUF metadata lacks ergo.attention.sliding_window_pattern or ergo.attention.global_period")
+    if len(pattern) != layers:
+        sys.exit("ergo: the sliding-window pattern does not list every layer")
+    folded = "blk.0.attn_resid_scale.weight" in tensors
+    if not folded and "blk.0.attn_residual.weight" not in tensors:
+        sys.exit("ergo: neither llama.cpp's residual scales (attn_resid_scale) nor the released gates (attn_residual)")
+    emb = tensors.get("token_embd.weight") or sys.exit("GGUF has no token_embd.weight")
+    hidden, heads = int(need("embedding_length")), int(need("attention.head_count"))
+    if int(need("attention.key_length")) * heads != hidden:
+        sys.exit("ergo: the head dim is not hidden_size / heads")
+    cfg = {
+        "architectures": ["ErgoForCausalLM"], "model_type": "ergo",
+        "vocab_size": int(emb["dims"][1]), "hidden_size": hidden, "head_dim": hidden // heads,
+        "num_hidden_layers": layers, "num_attention_heads": heads,
+        "num_key_value_heads": int(need("attention.head_count_kv")),
+        "num_dense_blocks": int(meta.get(p + "leading_dense_block_count", 1)),
+        "first_dense_intermediate_size": int(need("feed_forward_length")),
+        "moe_intermediate_size": int(need("expert_feed_forward_length")),
+        "intermediate_size": int(need("expert_feed_forward_length")),
+        "shared_intermediate_size": int(need("expert_shared_feed_forward_length")),
+        "num_experts": int(need("expert_count")), "num_experts_per_tok": int(need("expert_used_count")),
+        "moe_routed_scaling_factor": float(need("expert_weights_scale")),
+        "rms_norm_eps": float(need("attention.layer_norm_rms_epsilon")),
+        "rope_theta": float(need("rope.freq_base")),
+        "local_attention_window": int(need("attention.sliding_window")),
+        "layer_types": ["sliding_attention" if pattern[i] else "full_attention" for i in range(layers)],
+        "max_position_embeddings": int(meta.get(p + "context_length", 1048576)),
+        "tie_word_embeddings": "output.weight" not in tensors,
+        "bos_token_id": meta.get("tokenizer.ggml.bos_token_id"), "eos_token_id": meta.get("tokenizer.ggml.eos_token_id"),
+    }
+    if folded:
+        # llama.cpp's converter folds each residual gate: the norm after a branch times sig(w), and
+        # the residual's scale sqrt(1 + sig(w)) * exp(-softplus(w) / 2) as the tensor (checked on
+        # the IQ2_XXS GGUF against the release: within 4e-7)
+        cfg["residual_gates"] = "folded"
+    if p + "expert_preload_order" in meta:
+        # DwarfStar's calibrated hot experts, layer * experts + expert, hottest first: the engine's
+        # warm start when no history of its own is there yet
+        cfg["expert_preload_order"] = [int(x) for x in meta[p + "expert_preload_order"]]
     return cfg, layers
 
 
@@ -946,10 +1239,11 @@ def olmoe_config(meta, tensors, overrides=None):
 
 
 def qwen4exp_config(meta, tensors, overrides=None):
-    """Qwen3.8-Flash-Next (llama.cpp's qwen4exp) as the qwen38 engine's config.json. The
-    PLE table is one tensor here (per_layer_token_embd), so split_ngram_parts is 1; its
-    hash constants stay in the GGUF metadata, where the engine reads them."""
-    p = "qwen4exp."
+    """Qwen3.8-Flash-Next / Qwen4-35B-A3B (llama.cpp's qwen4exp / qwen4moe) as the qwen38
+    engine's config.json. The PLE table is one tensor here (per_layer_token_embd), so
+    split_ngram_parts is 1; its hash constants stay in the GGUF metadata, where the engine
+    reads them."""
+    p = "qwen4moe." if "qwen4moe.block_count" in meta else "qwen4exp."
     overrides = overrides or {}
     need = lambda k: meta[p + k] if (p + k) in meta else sys.exit(f"GGUF metadata lacks {p + k}")
     n_mtp = int(meta.get(p + "nextn_predict_layers", 0))
@@ -980,9 +1274,15 @@ def qwen4exp_config(meta, tensors, overrides=None):
     ngram, per = int(need("ple.ngram_size")), int(need("ple.heads_per_ngram"))
     row = int(need("embedding_length_per_layer_input"))
     theta = float(meta.get(p + "rope.freq_base", 10000000.0))
+    is_qwen4_moe = (
+        p == "qwen4moe."
+        or "Qwen4 Jinja chat template" in str(meta.get("tokenizer.chat_template") or "")
+        or str(meta.get("general.basename") or "").lower() == "qwen4"
+        or str(meta.get("general.name") or "").lower().startswith("qwen4")
+    )
     cfg = {
-        "model_type": "qwen4_exp_text",
-        "architectures": ["Qwen4ExpForCausalLM"],
+        "model_type": "qwen4_moe_text" if is_qwen4_moe else "qwen4_exp_text",
+        "architectures": ["Qwen4MoeForCausalLM" if is_qwen4_moe else "Qwen4ExpForCausalLM"],
         "hidden_size": int(need("embedding_length")),
         "num_hidden_layers": layers,
         "vocab_size": int(emb["dims"][1]),
@@ -1026,8 +1326,166 @@ def qwen4exp_config(meta, tensors, overrides=None):
     return cfg, layers
 
 
-COPY_UNREAD = {"qwen4exp"}   # their engine does not read the colibri container (copy mode)
-ARCHES = {"qwen35moe": qwen35moe_config, "qwen35": qwen35_config, "qwen3moe": qwen3moe_config, "qwen3": qwen3_config, "flint": flint_config, "muse-spark": muse_config, "lfm3": lfm3_config, "deepseek4": deepseek4_config, "inkling": inkling_config, "glm5-next": glm5next_config, "glm-dsa": glmdsa_config, "mistral-large4": mistral_large4_config, "mimo2": mimo2_config, "deepseek41": deepseek41_config, "kimi-k3": kimik3_config, "olmoe": olmoe_config, "qwen4exp": qwen4exp_config}
+def hy_v4_flash_config(meta, tensors, overrides=None):
+    """Tencent Hy4-Flash (hy_v4_flash): iHC + hybrid Gated-MLA/DSA + SWA + Engram + LatentMoE.
+    Supports all standard GGUFs, AngelSlim GGUFs (Q4_K_M, Q3_K, IQ2_AH, SPARK-4Bit, SPARK-4Bit-Fast),
+    pruned-expert builds (Prune25), and builds with optional MTP/NextN blocks (MTP_Q8_0)."""
+    p = "hy_v4_flash."
+    need = lambda k: meta[p + k] if (p + k) in meta else sys.exit(f"GGUF metadata lacks {p + k}")
+    n_mtp = int(meta.get(p + "nextn_predict_layers", 0))
+    layers = int(need("block_count")) - n_mtp
+    emb = tensors.get("token_embd.weight") or sys.exit("GGUF has no token_embd.weight")
+    swa_raw = list(need("attention.sliding_window_pattern"))
+    if len(swa_raw) < layers:
+        sys.exit(f"{p}attention.sliding_window_pattern has {len(swa_raw)} entries for {layers} layers")
+    swa_pattern = [1 if bool(v) else 0 for v in swa_raw[:layers]]
+    hc_raw = need("attention.head_count")
+    if isinstance(hc_raw, list):
+        sparse_heads = [int(hc_raw[i]) for i in range(layers) if not swa_pattern[i]]
+        swa_heads = [int(hc_raw[i]) for i in range(layers) if swa_pattern[i]]
+        n_head = sparse_heads[0] if sparse_heads else int(hc_raw[0])
+        n_head_swa = swa_heads[0] if swa_heads else n_head
+    else:
+        n_head = int(hc_raw)
+        n_head_swa = n_head
+    qk_dim = int(need("attention.key_length_mla"))
+    v_dim = int(need("attention.value_length_mla"))
+    rope_dim = int(need("rope.dimension_count"))
+    ff_raw = meta.get(p + "feed_forward_length", 0)
+    inter = int(ff_raw[0] if isinstance(ff_raw, list) else ff_raw)
+    exp_ff_raw = need("expert_feed_forward_length")
+    moe_inter = int(exp_ff_raw[0] if isinstance(exp_ff_raw, list) else exp_ff_raw)
+    clamp_raw = meta.get(p + "swiglu_clamp_exp", 10.0)
+    if isinstance(clamp_raw, list):
+        nonzero = [float(x) for x in clamp_raw if float(x) > 0.0]
+        swiglu_limit = nonzero[0] if nonzero else 0.0
+    else:
+        swiglu_limit = float(clamp_raw)
+    lead_dense = int(meta.get(p + "leading_dense_block_count", 1))
+    theta_sparse = float(meta.get(p + "rope.freq_base", 10000000.0))
+    theta_swa = float(meta.get(p + "rope.freq_base_swa", 10000.0))
+    idx_topk = int(meta.get(p + "attention.indexer.top_k", 0))
+    idx_kpool = int(meta.get(p + "attention.indexer.kpool", 4))
+    text = {
+        "architectures": ["HYV4FlashForCausalLM"],
+        "model_type": "hy_v4_flash",
+        "vocab_size": int(emb["dims"][1]),
+        "hidden_size": int(need("embedding_length")),
+        "num_hidden_layers": layers,
+        "first_k_dense_replace": lead_dense,
+        "intermediate_size": inter,
+        "moe_intermediate_size": moe_inter,
+        "num_attention_heads": n_head,
+        "swa_num_attention_heads": n_head_swa,
+        "num_key_value_heads": n_head,
+        "q_lora_rank": int(need("attention.q_lora_rank")),
+        "kv_lora_rank": int(need("attention.kv_lora_rank")),
+        "qk_head_dim": qk_dim,
+        "qk_nope_head_dim": qk_dim - rope_dim,
+        "qk_rope_head_dim": rope_dim,
+        "v_head_dim": v_dim,
+        "swa_qk_head_dim": qk_dim,
+        "swa_qk_nope_head_dim": qk_dim - rope_dim,
+        "swa_qk_rope_head_dim": rope_dim,
+        "swa_v_head_dim": v_dim,
+        "sliding_window": int(need("attention.sliding_window")),
+        "swa_pattern": swa_pattern,
+        "layer_types": ["sliding_attention" if s else "deepseek_sparse_attention" for s in swa_pattern],
+        "mlp_layer_types": ["dense" if i < lead_dense else "sparse" for i in range(layers)],
+        "rms_norm_eps": float(meta.get(p + "attention.layer_norm_rms_epsilon", 1e-5)),
+        "max_position_embeddings": int(meta.get(p + "context_length", 1048576)),
+        "rope_parameters": {
+            "deepseek_sparse_attention": {"rope_type": "default", "rope_theta": theta_sparse},
+            "sliding_attention": {"rope_type": "default", "rope_theta": theta_swa},
+        },
+        "enable_ihc": True,
+        "hc_mult": int(need("hyper_connection.count")),
+        "hc_eps": float(meta.get(p + "hyper_connection.epsilon", 1e-6)),
+        "hc_magnitude": float(meta.get(p + "hyper_connection.magnitude", 2.0)),
+        "gated_mla": True,
+        "learnable_sink": True,
+        "sandwich_norm": True,
+        "use_mla": True,
+        "n_routed_experts": int(need("expert_count")),
+        "num_experts_per_tok": int(need("expert_used_count")),
+        "n_shared_experts": int(meta.get(p + "expert_shared_count", 1)),
+        "routed_expert_hidden_size": int(meta.get(p + "expert_latent_length", 0)),
+        "routed_scaling_factor": float(meta.get(p + "expert_weights_scale", 1.0)),
+        "norm_topk_prob": bool(meta.get(p + "expert_weights_norm", True)),
+        "moe_router_use_sigmoid": True,
+        "moe_router_enable_expert_bias": True,
+        "swiglu_limit": swiglu_limit,
+        "hidden_act": "silu",
+        "tie_word_embeddings": "output.weight" not in tensors,
+        "num_nextn_predict_layers": n_mtp,
+        "use_dsa": idx_topk > 0,
+        "use_compressed_indexer": idx_topk > 0,
+        "index_topk": idx_topk,
+        "index_n_heads": int(meta.get(p + "attention.indexer.head_count", 16)),
+        "index_head_dim": int(meta.get(p + "attention.indexer.key_length", 128)),
+        "compressed_indexer_compress_ratio": idx_kpool,
+        "compressed_indexer_group_topk": idx_topk // idx_kpool if idx_kpool > 0 else 0,
+        "compressed_indexer_candidate_topk": idx_topk,
+        "compressed_indexer_select_tail": bool(meta.get(p + "attention.indexer.kpool_select_tail", True)),
+    }
+    if p + "ple.layers" in meta:
+        ple_layers = [int(x) for x in meta[p + "ple.layers"]]
+        n_head_ng = int(need("ple.heads_per_ngram"))
+        head_dim_ng = int(need("embedding_length_per_layer_input"))
+        text.update({
+            "engram_layer_ids": [i + 1 for i in ple_layers],
+            "engram_max_ngram_size": int(need("ple.ngram_size")),
+            "engram_n_head_per_ngram": n_head_ng,
+            "engram_n_embed_per_ngram": n_head_ng * head_dim_ng,
+            "engram_pad_id": int(meta.get(p + "engram.pad_token_id", 0)),
+        })
+    cfg = {
+        "architectures": ["HYV4FlashForConditionalGeneration"],
+        "model_type": "hy_v4_flash",
+        "bos_token_id": int(meta.get("tokenizer.ggml.bos_token_id", 120000)),
+        "eos_token_id": int(meta.get("tokenizer.ggml.eos_token_id", 120025)),
+        "text_config": text,
+    }
+    return cfg, layers
+
+
+def hy_v4_flash_engram(meta, cfg):
+    """hy4_engram.json sidecar from hy_v4_flash GGUF metadata (0-based layer_ids)."""
+    p = "hy_v4_flash."
+    if p + "ple.layers" not in meta:
+        return None
+    need = lambda k: meta[p + k] if (p + k) in meta else sys.exit(f"GGUF metadata lacks {p + k}")
+    ids = [int(x) for x in need("ple.layers")]
+    if not ids:
+        return None
+    n = int(need("ple.ngram_size"))
+    heads = int(need("ple.heads_per_ngram"))
+    head_dim = int(need("embedding_length_per_layer_input"))
+    per = (n - 1) * heads
+    sizes = [int(x) for x in need("ple.head_vocab_sizes")]
+    offs = [int(x) for x in need("ple.head_offsets")]
+    mult = [int(x) for x in need("ple.layer_multipliers")]
+    if len(sizes) != len(ids) * per or len(offs) != len(sizes) or len(mult) != len(ids) * n:
+        sys.exit("hy_v4_flash: engram head sizes, offsets and multipliers are inconsistent")
+    token_map = [int(x) for x in need("engram.token_map")]
+    pad_tok = int(meta.get(p + "engram.pad_token_id", 0))
+    pad_id = token_map[pad_tok] if 0 <= pad_tok < len(token_map) else 0
+    return {
+        "max_ngram_size": n,
+        "n_heads": heads,
+        "head_dim": head_dim,
+        "pad_id": pad_id,
+        "layer_ids": ids,
+        "num_embeddings": [sum(sizes[i * per:(i + 1) * per]) for i in range(len(ids))],
+        "primes": [[sizes[i * per + k * heads:i * per + (k + 1) * heads] for k in range(n - 1)] for i in range(len(ids))],
+        "offsets": [offs[i * per:(i + 1) * per] for i in range(len(ids))],
+        "multipliers": [[str(v) for v in mult[i * n:(i + 1) * n]] for i in range(len(ids))],
+        "token_map": token_map,
+    }
+
+
+COPY_UNREAD = {"ergo", "qwen4exp", "qwen4moe", "nemochonk"}   # their engine does not read the colibri container (copy mode)
+ARCHES = {"qwen35moe": qwen35moe_config, "qwen35": qwen35_config, "qwen3moe": qwen3moe_config, "qwen3": qwen3_config, "flint": flint_config, "muse-spark": muse_config, "lfm3": lfm3_config, "deepseek4": deepseek4_config, "inkling": inkling_config, "inkling2": inkling2_config, "inkling2_loop": inkling2_loop_config, "glm5-next": glm5next_config, "glm-dsa": glmdsa_config, "mistral-large4": mistral_large4_config, "mimo2": mimo2_config, "ergo": ergo_config, "deepseek41": deepseek41_config, "nemochonk": nemochonk_config, "hy_v4_flash": hy_v4_flash_config, "kimi-k3": kimik3_config, "olmoe": olmoe_config, "qwen4exp": qwen4exp_config, "qwen4moe": qwen4exp_config}
 
 # unsloth ships Qwen3.8-Flash-Next's MTP head apart, in an MTP/ folder of the repository:
 # shared-* borrow token_embd and output from the model (the engine always does), the
@@ -1047,25 +1505,53 @@ def mtp_candidates(src):
 
 
 def mtp_head_ok(path, meta, layers):
-    """'' when path is a qwen4exp MTP head for this model (one nextn layer at blk.<layers>), else why not."""
-    p = "qwen4exp."
+    """'' when path is an MTP head for this model (the model's architecture, qwen4exp, qwen35 or qwen35moe,
+    one nextn layer at blk.<layers>), else why not."""
+    arch = meta.get("general.architecture")
+    p = f"{arch}."
     try:
         r = GGUFReader(str(path))
     except (GGUFError, OSError) as e:
         return str(e)
     try:
         hm, names = r.metadata, {t["name"] for t in r.tensors}
-        if hm.get("general.architecture") != "qwen4exp":
-            return f"architecture {hm.get('general.architecture')!r}, not qwen4exp"
+        if hm.get("general.architecture") != arch:
+            return f"architecture {hm.get('general.architecture')!r}, not {arch}"
         if int(hm.get(p + "nextn_predict_layers", 0)) != 1:
             return "not one MTP layer (nextn_predict_layers)"
         for k in ("block_count", "embedding_length", "expert_count", "expert_feed_forward_length"):
-            want = int(meta[p + k]) + (1 if k == "block_count" else 0)
+            if p + k not in meta or isinstance(meta[p + k], list):   # a dense model has no experts; a value a layer (NemoChonk's)
+                continue
+            want = int(meta[p + k]) + (1 - int(meta.get(p + "nextn_predict_layers", 0)) if k == "block_count" else 0)
             if int(hm.get(p + k, -1)) != want:
                 return f"{k} {hm.get(p + k)} does not match the model ({want})"
         if f"blk.{layers}.nextn.eh_proj.weight" not in names:
             return f"no blk.{layers}.nextn.eh_proj.weight"
         return ""
+    finally:
+        r.close()
+
+
+def mimo_mtp_layers(path, meta, layers):
+    """(n, '') when path holds MiMo's n MTP layers for this model (mimo2, nextn_predict_layers n at
+    blk.<layers>.. after the model's), else (0, why not)."""
+    try:
+        r = GGUFReader(str(path))
+    except (GGUFError, OSError) as e:
+        return 0, str(e)
+    try:
+        hm, names = r.metadata, {t["name"] for t in r.tensors}
+        if hm.get("general.architecture") != "mimo2":
+            return 0, f"architecture {hm.get('general.architecture')!r}, not mimo2"
+        n = int(hm.get("mimo2.nextn_predict_layers", 0))
+        if n < 1 or int(hm.get("mimo2.block_count", -1)) - n != layers:
+            return 0, f"{n} MTP layers after {int(hm.get('mimo2.block_count', -1)) - n} blocks, the model has {layers}"
+        if int(hm.get("mimo2.embedding_length", -1)) != int(meta.get("mimo2.embedding_length", -2)):
+            return 0, "another hidden size"
+        missing = [f"blk.{layers + j}.nextn.eh_proj.weight" for j in range(n) if f"blk.{layers + j}.nextn.eh_proj.weight" not in names]
+        if missing:
+            return 0, f"no {missing[0]}"
+        return n, ""
     finally:
         r.close()
 
@@ -1076,8 +1562,90 @@ DSPARK_PREFERENCE = ("Q8_0", "BF16")
 # LFM3-VL's vision tower and projector ship as their own GGUF (mmproj-*.gguf, arch clip, projector
 # lfm3vl): one next to the model is linked, the engine runs it through lfm3_vision.h.
 # Mistral-Large-4's Pixtral tower too (projector pixtral): mistral_vision.h, its geometry for the
-# gateway's tools/mistral_image.py in preprocessor_config.json beside the link.
-MMPROJ_PROJECTORS = {"lfm3": "lfm3vl", "mistral-large4": "pixtral"}
+# gateway's tools/mistral_image.py in preprocessor_config.json beside the link. Inkling-2's
+# (projector inkling2): st_gguf.h reads it under the checkpoint's model.visual.* names for
+# inkling2_vision.h, and its geometry goes in config.json's vision_config.
+# Inkling-2-Mini's mmproj names its projector inkling2v (llama.cpp's later name, the same tower).
+# Qwen3.8 and Qwen4-35B-A3B's tower (projector qwen3vl_merger, unsloth's mmproj-*.gguf): qwen38
+# reads it through qwen38_vision.h under llama.cpp's names, its geometry from config.json's
+# vision_config, which write_qwen_vision_config takes from the mmproj; a tower with deepstack
+# mergers (Qwen3-VL's) is another one.
+MMPROJ_PROJECTORS = {"lfm3": "lfm3vl", "mistral-large4": "pixtral", "inkling2": ("inkling2", "inkling2v"),
+                     "inkling2_loop": ("inkling2", "inkling2v"),
+                     "qwen4exp": "qwen3vl_merger", "qwen4moe": "qwen3vl_merger",
+                     "hy_v4_flash": "hy_v4_flash"}   # AngelSlim's mmproj-Hy4-flash-*.gguf, the engine's hy4_vision.h
+
+
+def write_qwen_vision_config(out_dir, mmproj, meta):
+    """config.json's vision_config, image_token_id and M-RoPE sections for qwen38, from the mmproj's
+    numbers and the model's metadata. None when they are complete, else why the tower is left out
+    (the directory then serves text only: the caller drops the link and says so)."""
+    with GGUFReader(mmproj) as r:
+        mm = r.metadata
+        shapes = {t["name"]: [int(x) for x in t["dims"]] for t in r.tensors}   # ggml's order: columns first
+    try:
+        hidden = int(mm["clip.vision.embedding_length"])
+        vc = {"depth": int(mm["clip.vision.block_count"]),
+              "hidden_size": hidden,
+              "intermediate_size": int(mm["clip.vision.feed_forward_length"]),
+              "num_heads": int(mm["clip.vision.attention.head_count"]),
+              "patch_size": int(mm["clip.vision.patch_size"]),
+              "spatial_merge_size": int(mm.get("clip.vision.spatial_merge_size", 2)),
+              "temporal_patch_size": 2 if "v.patch_embd.weight.1" in shapes else 1,
+              "in_channels": 3,
+              "out_hidden_size": int(mm["clip.vision.projection_dim"]),
+              "num_position_embeddings": math.prod(shapes["v.position_embd.weight"]) // hidden,
+              "hidden_act": "gelu_pytorch_tanh",
+              "deepstack_visual_indexes": []}
+    except KeyError as missing:
+        return f"the mmproj lacks {missing}"
+    cfg_path = Path(out_dir) / "config.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    text = cfg.get("text_config", cfg)
+    if vc["out_hidden_size"] != text["hidden_size"]:
+        return f"its rows are {vc['out_hidden_size']} wide, the model's {text['hidden_size']}"
+    tokens = meta.get("tokenizer.ggml.tokens") or []
+    image = next((i for i, t in enumerate(tokens) if t == "<|image_pad|>"), None)
+    if image is None:
+        return "the model's vocabulary has no <|image_pad|>"
+    # llama.cpp writes the sections with a fourth (unused) one; transformers' default is [11, 11, 10]
+    arch = meta.get("general.architecture")
+    sections = meta.get(f"{arch}.rope.dimension_sections")
+    rope = text.setdefault("rope_parameters", {})
+    rotary = round(text["head_dim"] * float(rope.get("partial_rotary_factor", text.get("partial_rotary_factor", 1.0))))
+    sections = [int(s) for s in list(sections)[:3]] if sections is not None else [11, 11, 10]
+    if len(sections) != 3 or 2 * sum(sections) != rotary:   # the engine refuses such a config (q38_validate_cfg)
+        return f"M-RoPE sections {sections} do not cover the {rotary} rotary dimensions"
+    rope["mrope_section"] = sections
+    rope["mrope_interleaved"] = True
+    cfg["vision_config"] = vc
+    cfg["image_token_id"] = image
+    cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    return None
+
+
+def write_inkling2_vision_config(out_dir, mmproj):
+    """config.json's vision_config, as Inkling-2's checkpoint has it, from the mmproj's numbers."""
+    with GGUFReader(mmproj) as r:
+        meta = r.metadata
+        shapes = {t["name"]: [int(x) for x in t["dims"]] for t in r.tensors}   # ggml's order: columns first
+    pos = shapes.get("v.position_embd.weight", [0, 32, 32])
+    # the later names (Inkling-2-Mini's mmproj): spatial_merge_size, the projector's matrices mm.1 and mm.2
+    vc = {"native_patch_size": int(meta["clip.vision.patch_size"]),
+          "adapter_merge_size": int(meta.get("clip.vision.projector.scale_factor",
+                                             meta.get("clip.vision.spatial_merge_size", 2))),
+          "projection_hidden_dim": int((shapes.get("mm.up.weight") or shapes["mm.1.weight"])[1]),
+          "hidden_size": int(meta["clip.vision.embedding_length"]),
+          "num_hidden_layers": int(meta["clip.vision.block_count"]),
+          "num_attention_heads": int(meta["clip.vision.attention.head_count"]),
+          "intermediate_size": int(meta["clip.vision.feed_forward_length"]),
+          # the table [D, G, G] in ggml's order, or [D, G * G] (Inkling-2-Mini's mmproj)
+          "posemb_grid_size": int(pos[-1]) if len(pos) == 3 else math.isqrt(int(pos[-1])),
+          "layer_norm_eps": float("%.7g" % float(meta.get("clip.vision.attention.layer_norm_epsilon", 1e-5)))}   # f32's 1e-5
+    cfg_path = Path(out_dir) / "config.json"
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg["vision_config"] = vc
+    cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
 
 
 def write_pixtral_preprocessor(out_dir, mmproj):
@@ -1097,15 +1665,42 @@ def mmproj_of(path, arch):
     try:
         with GGUFReader(path) as r:
             meta = r.metadata
+            names = [t["name"] for t in r.tensors]
     except (OSError, GGUFError) as problem:
         return False, f"unreadable ({problem})"
     if meta.get("general.architecture") != "clip":
         return False, f"architecture {meta.get('general.architecture')!r}, not clip"
     # LFM3's file names it clip.vision.projector_type, Mistral's (Pixtral) clip.projector_type
     want, got = MMPROJ_PROJECTORS.get(arch), meta.get("clip.vision.projector_type") or meta.get("clip.projector_type")
-    if got != want:
-        return False, f"projector {got!r}, {arch} reads {want!r}"
+    wants = want if isinstance(want, tuple) else (want,)
+    if got not in wants:
+        return False, f"projector {got!r}, {arch} reads {' or '.join(repr(w) for w in wants)}"
+    if got == "qwen3vl_merger" and any(n.startswith("v.deepstack") for n in names):
+        return False, "a tower with deepstack mergers (Qwen3-VL's), not this family's"
     return True, ""
+
+
+def deepseek41_engram_of(path, meta):
+    """Whether path is the engram table a deepseek41 GGUF without one reads: its own GGUF holding
+    per_layer_token_embd of [head_dim, rows], the rows the heads' sizes in the model's metadata:
+    (True, '') or (False, why)."""
+    try:
+        with GGUFReader(path) as r:
+            t = next((t for t in r.tensors if t["name"] == "per_layer_token_embd.weight"), None)
+    except (OSError, GGUFError) as problem:
+        return False, f"unreadable ({problem})"
+    if t is None:
+        return False, "no per_layer_token_embd.weight"
+    rows = sum(int(x) for x in meta.get("deepseek41.ple.head_vocab_sizes", []))
+    dim = int(meta.get("deepseek41.embedding_length_per_layer_input", 0))
+    if [int(x) for x in t["dims"][:2]] != [dim, rows]:
+        return False, f"a table of {list(t['dims'])}, the model's heads want [{dim}, {rows}]"
+    return True, ""
+
+
+def deepseek41_engram_candidates(src):
+    """engram-*.gguf next to the model: its folder, then the parent."""
+    return [f for d in (src.parent, src.parent.parent) if d.is_dir() for f in sorted(d.glob("engram-*.gguf"))]
 
 
 def mmproj_candidates(src):
@@ -1211,12 +1806,14 @@ FLINT_SPLITS = ["\\p{N}{1,3}", "[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+",
 TEKKEN_NUM3_SPLITS = [r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|"
                       r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|"
                       r"\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"]
-PRE_SPLITS = {"glm4": CL100K_SPLITS, "lfm2": CL100K_SPLITS, "tekken-num3": TEKKEN_NUM3_SPLITS, "flint": FLINT_SPLITS, "kimi-k2": KIMI_SPLITS, "deepseek-v3": DEEPSEEK_SPLITS, "joyai-llm": DEEPSEEK_SPLITS,
+# Qwen4's (Qwen/Qwen4-35B-A3B tokenizer-compat/tokenizer.json): Qwen2/Qwen3.5 split + ignore_merges
+QWEN4_SPLITS = [r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"]
+PRE_SPLITS = {"glm4": CL100K_SPLITS, "lfm2": CL100K_SPLITS, "tekken-num3": TEKKEN_NUM3_SPLITS, "tekken": TEKKEN_NUM3_SPLITS, "flint": FLINT_SPLITS, "kimi-k2": KIMI_SPLITS, "deepseek-v3": DEEPSEEK_SPLITS, "joyai-llm": DEEPSEEK_SPLITS,
               "hunyuan-dense": DEEPSEEK_SPLITS, "hy_v4": DEEPSEEK_SPLITS,
-              "inkling": O200K_SPLITS, "gpt-4o": O200K_SPLITS}
+              "inkling": O200K_SPLITS, "gpt-4o": O200K_SPLITS, "qwen4": QWEN4_SPLITS}
 # BPE options of the tokenizer.json a family ships (the GGUF does not carry them)
 PRE_MODEL = {"inkling": {"ignore_merges": True}, "gpt-4o": {"ignore_merges": True}, "glm4": {"ignore_merges": True},
-             "lfm2": {"ignore_merges": True}, "tekken-num3": {"ignore_merges": True}}
+             "lfm2": {"ignore_merges": True}, "tekken-num3": {"ignore_merges": True}, "tekken": {"ignore_merges": True}, "qwen4": {"ignore_merges": True}}
 
 
 def pre_tokenizer(pre):
@@ -1228,6 +1825,74 @@ def pre_tokenizer(pre):
             [{"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False}]}
 
 
+def spm_merges_from_scores(toks, kinds, scores):
+    """The BPE merges of a GGUF that carries only the pieces' scores (llama.cpp's SentencePiece
+    form), rebuilt as HF's SentencePieceExtractor builds them: every split of a normal piece into
+    two pieces of the vocabulary, the splits of one piece by their halves' ids, all of them by the
+    piece's score, highest first. On Ergo's IQ2_XXS GGUF they are the 549,662 merges of the
+    release's tokenizer.json, in its order."""
+    vocab = {t: i for i, t in enumerate(toks)}
+    merges = []
+    for piece, i in vocab.items():
+        if kinds[i] != 1:
+            continue
+        local = [(piece[:k], piece[k:]) for k in range(1, len(piece)) if piece[:k] in vocab and piece[k:] in vocab]
+        local.sort(key=lambda m: (vocab[m[0]], vocab[m[1]]))
+        merges.extend((a, b, float(scores[i])) for a, b in local)
+    merges.sort(key=lambda m: m[2], reverse=True)
+    return [[a, b] for a, b, _ in merges]   # pairs, not "a b": a piece may hold a space
+
+
+def spm_tokenizer_files(meta):
+    """A SentencePiece-style BPE (llama.cpp's "llama" model with merges, Amazon Ergo's) as HF
+    writes it: spaces to U+2581 by a Replace normalizer, no pre-tokenizer, the merges over
+    characters, byte_fallback on the <0xXX> tokens, CONTROL tokens (type 3) matched on the raw
+    text and USER_DEFINED ones (type 4: runs of U+2581, newlines, tabs, tags) after the
+    normalizer, every token in model.vocab as the checkpoint has it. tok.h reads it (spm)."""
+    toks = meta["tokenizer.ggml.tokens"]
+    types = meta.get("tokenizer.ggml.token_type") or [1] * len(toks)
+    kinds = [int(types[i]) if i < len(types) else 1 for i in range(len(toks))]
+    vocab = {t: i for i, t in enumerate(toks)}
+    # llama.cpp's converter writes Ergo's normalized added tokens (runs of U+2581, newlines and
+    # tabs, tags) as NORMAL: they are the ids before the byte tokens that are not CONTROL, and the
+    # unknown token is a special one, as in the release's tokenizer.json
+    first_byte = vocab.get("<0x00>", 0)
+    kinds = [4 if k == 1 and i < first_byte else 3 if k == 2 else k for i, k in enumerate(kinds)]
+    added = [{"id": i, "content": t, "single_word": False, "lstrip": False, "rstrip": False,
+              "normalized": kinds[i] == 4, "special": kinds[i] == 3}
+             for i, t in enumerate(toks) if kinds[i] in (3, 4)]
+    unk = meta.get("tokenizer.ggml.unknown_token_id")
+    merges = list(meta.get("tokenizer.ggml.merges") or []) or spm_merges_from_scores(toks, kinds, meta["tokenizer.ggml.scores"])
+    tok = {"version": "1.0", "truncation": None, "padding": None, "added_tokens": added,
+           "normalizer": {"type": "Replace", "pattern": {"String": " "}, "content": "\u2581"},
+           "pre_tokenizer": None, "post_processor": None,
+           "decoder": {"type": "Sequence", "decoders": [
+               {"type": "Replace", "pattern": {"String": "\u2581"}, "content": " "},
+               {"type": "ByteFallback"}, {"type": "Fuse"}]},
+           "model": {"type": "BPE", "dropout": None,
+                     "unk_token": toks[int(unk)] if unk is not None else None,
+                     "continuing_subword_prefix": None, "end_of_word_suffix": None, "fuse_unk": True,
+                     "byte_fallback": True, "ignore_merges": False,
+                     "vocab": vocab, "merges": merges}}
+    ids = {k: meta.get(f"tokenizer.ggml.{k}_token_id") for k in ("bos", "eos", "padding")}
+    name = lambda i: toks[int(i)] if i is not None and int(i) < len(toks) else None
+    tcfg = {"chat_template": meta.get("tokenizer.chat_template"),
+            "bos_token": name(ids["bos"]), "eos_token": name(ids["eos"]), "pad_token": name(ids["padding"]),
+            "add_bos_token": bool(meta.get("tokenizer.ggml.add_bos_token", False))}
+    eos = [int(ids["eos"])] if ids["eos"] is not None else []
+    for k in ("eot", "eom"):
+        i = meta.get(f"tokenizer.ggml.{k}_token_id")
+        if i is not None and int(i) not in eos:
+            eos.append(int(i))
+    for i in meta.get("tokenizer.ggml.eog_token_ids") or []:
+        if int(i) not in eos:
+            eos.append(int(i))
+    if "<eos>" in vocab and vocab["<eos>"] not in eos:   # Ergo's generation_config ends on <eos> and <ctrl100>
+        eos.append(vocab["<eos>"])
+    gen = {"eos_token_id": eos, "bos_token_id": ids["bos"], "pad_token_id": ids["padding"]}
+    return tok, tcfg, gen
+
+
 def tokenizer_files(meta):
     """tokenizer.json in HF's shape: added tokens (token_type 3 CONTROL = special,
     4 USER_DEFINED = not special) live only in added_tokens, the rest in
@@ -1236,6 +1901,15 @@ def tokenizer_files(meta):
     if not toks:
         sys.exit("GGUF carries no tokenizer (tokenizer.ggml.tokens)")
     model = meta.get("tokenizer.ggml.model", "gpt2")
+    if model == "llama" and (meta.get("tokenizer.ggml.merges") or meta.get("tokenizer.ggml.scores")):
+        if meta.get("tokenizer.ggml.add_space_prefix", True):
+            sys.exit("tokenizer model 'llama' with a space prefix (Llama-2's SentencePiece): not supported")
+        return spm_tokenizer_files(meta)
+    # antirez's DwarfStar GGUF of Amazon Ergo: the same SentencePiece-style BPE, its merges and the
+    # added tokens typed (105 CONTROL, 144 USER_DEFINED), named "bpe" with Ergo's pre-tokenizer: the
+    # tokenizer.json it gives is the release's (vocab, the 549,662 merges, the 249 added tokens)
+    if model == "bpe" and meta.get("tokenizer.ggml.pre") == "ergo" and meta.get("tokenizer.ggml.merges"):
+        return spm_tokenizer_files(meta)
     if model != "gpt2":
         sys.exit(f"tokenizer model {model!r} is not byte-level BPE (gpt2): not supported")
     types = meta.get("tokenizer.ggml.token_type") or [1] * len(toks)
@@ -1386,6 +2060,284 @@ def write_packed(parts, readers, meta, tensors, layers, out_path):
     return data0 + total
 
 
+# ------------------------------------------------------------- Qwen-Image-2.1
+# unsloth's Qwen-Image-2.1 denoisers (unsloth/Qwen-Image-2.1-GGUF and its Turbo) carry no
+# metadata at all: the file is recognized by its tensors (the checkpoint's names under
+# "model.diffusion_model.", each block's gate and proj fused in one img_mlp.gate_up). The
+# folder written around it is the diffusers pipeline's (model_index.json, each part's config),
+# the denoiser read from the GGUF in place (transformer/gguf.json, st_gguf.h's qwen_image map),
+# the text encoder from a Qwen3-VL-8B-Instruct GGUF (text_encoder/gguf.json, the qwen3vl map;
+# its language model is Qwen-Image-2.1's text encoder byte for byte) or from an official
+# checkpoint's folder, the VAE copied from its safetensors file or read from an official folder.
+QIMG_PREFIX = "model.diffusion_model."
+# Qwen/Qwen-Image-2.1-Turbo's model_index.json: the eight sigmas it was distilled on
+QIMG_TURBO_SIGMAS = [1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568]
+QIMG_SCHED = {"_class_name": "FlowMatchEulerDiscreteScheduler", "base_image_seq_len": 256, "base_shift": 0.5,
+              "invert_sigmas": False, "max_image_seq_len": 8192, "max_shift": 0.9, "num_train_timesteps": 1000,
+              "shift": 1.0, "shift_terminal": 0.02, "stochastic_sampling": False, "time_shift_type": "exponential",
+              "use_beta_sigmas": False, "use_dynamic_shifting": True, "use_exponential_sigmas": False,
+              "use_karras_sigmas": False}
+QIMG_SCHED_TURBO = dict(QIMG_SCHED, shift_terminal=None, use_dynamic_shifting=False)
+QIMG_VAE = {"_class_name": "AutoencoderKLQwenImage21", "attn_scales": [], "base_dim": 96, "decoder_base_dim": 144,
+            "dim_mult": [1, 2, 4, 8, 8], "dropout": 0.0, "in_channels": 4, "is_residual": True,
+            "latents_mean": [0.5126, 0.7721, -0.0631, 1.3506, -0.7855, -2.1025, -0.3458, 1.3722, 1.8873, -1.7177,
+                             -0.651, 0.2732, 0.7562, -0.6163, -1.0277, 3.8363, 2.021, 0.0472, 0.932, 2.0087, 2.4954,
+                             -0.1391, -1.4249, 1.8464, -0.5236, 1.2826, 3.7046, -1.3035, 2.7286, -1.4518, -1.9036,
+                             -1.9955, -0.0342, -1.0265, -0.7636, 3.0555, 0.0746, -3.0751, -0.1076, 1.7376, -1.0914,
+                             -1.9435, -0.2784, -1.368, 0.4809, -0.4433, 0.3764, 0.5729, -2.0595, 1.096, -1.326,
+                             -2.0211, -5.0179, 0.5275, 4.0162, 1.8505, 0.3026, 1.9373, 1.4937, 0.2632, 0.5547,
+                             -1.7121, -0.1562, 0.0304],
+            "latents_std": [3.2001, 3.2936, 3.4321, 3.0091, 3.1061, 4.0379, 4.0705, 3.791, 3.0785, 3.65, 3.9308,
+                            3.0904, 2.8778, 3.7675, 3.732, 5.0756, 3.2864, 4.0397, 3.1317, 4.0443, 2.9249, 3.9454,
+                            3.0988, 4.2489, 3.4896, 3.8513, 3.9323, 3.4719, 3.7498, 4.283, 3.5694, 4.2467, 3.9037,
+                            3.2947, 5.077, 3.5075, 3.27, 3.4767, 2.8063, 5.1125, 3.5327, 4.7833, 3.1286, 4.1819,
+                            3.8527, 3.8312, 3.5605, 4.3875, 3.9624, 4.0168, 3.5643, 4.055, 5.5614, 4.2963, 4.408,
+                            3.4959, 3.8747, 3.7608, 3.5735, 3.149, 3.7662, 3.6746, 3.4563, 3.8161],
+            "num_res_blocks": 2, "out_channels": 4, "patch_size": None, "scale_factor_spatial": 16,
+            "scale_factor_temporal": 8, "temperal_downsample": [False, True, True, True], "z_dim": 64}
+QIMG_PIPELINE = {"_class_name": "QwenImage21Pipeline", "processor": ["transformers", "Qwen3VLProcessor"],
+                 "scheduler": ["diffusers", "FlowMatchEulerDiscreteScheduler"],
+                 "text_encoder": ["transformers", "Qwen3VLForConditionalGeneration"],
+                 "transformer": ["diffusers", "QwenImage21Transformer2DModel"],
+                 "vae": ["diffusers", "AutoencoderKLQwenImage21"]}
+# Qwen-Image-2.1's processor/tokenizer.json: Qwen2's split (digits one at a time) and NFC
+QWEN2_PRE = {"type": "Sequence", "pretokenizers": [
+    {"type": "Split", "pattern": {"Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+"
+                                           "[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},
+     "behavior": "Isolated", "invert": False},
+    {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False}]}
+QIMG_TE_PREFERENCE = ("UD-Q4_K_XL", "Q4_K_M", "UD-Q5_K_XL", "Q5_K_M", "Q6_K", "UD-Q6_K_XL", "Q8_0", "BF16")
+
+
+def qimg_name(name):
+    return name[len(QIMG_PREFIX):] if name.startswith(QIMG_PREFIX) else name
+
+
+def qwen_image_blocks(tensors):
+    """The block count when the tensors are Qwen-Image-2.1's denoiser (unsloth's names, or the
+    checkpoint's), else 0."""
+    names = {qimg_name(n) for n in tensors}
+    if not {"img_in.weight", "txt_in.text_norm.weight", "proj_out.weight", "modulation.1.weight"} <= names:
+        return 0
+    blocks = {int(m.group(1)) for n in names if (m := re.match(r"transformer_blocks\.(\d+)\.", n))}
+    return len(blocks) if blocks and blocks == set(range(len(blocks))) else 0
+
+
+def qwen_image_dit_config(tensors):
+    """transformer/config.json from the tensors' shapes: the official checkpoint's values, the
+    shapes the engine checks (dit_config) checked here first."""
+    t = {qimg_name(n): v for n, v in tensors.items()}
+
+    def shape(n):   # rows first, as safetensors
+        if n not in t:
+            sys.exit(f"denoiser GGUF: no tensor {n}")
+        return list(reversed(t[n]["dims"]))
+    layers = qwen_image_blocks(tensors)
+    dim, in_ch = shape("img_in.weight")
+    hd = shape("transformer_blocks.0.attn.norm_q.weight")[0]
+    ctx = shape("txt_in.in_layer.weight")[1]
+    out_ch = shape("proj_out.weight")[0]
+    gu = "transformer_blocks.0.img_mlp.gate_up.weight"
+    mlp2 = shape(gu)[0] if gu in t else 2 * shape("transformer_blocks.0.img_mlp.gate_layer.weight")[0]
+    # the three RoPE axes (16, 56, 56) fill a head of 128: what the checkpoint was trained with
+    if hd != 128 or dim % hd or mlp2 % (2 * dim) or out_ch != in_ch:
+        sys.exit(f"denoiser GGUF: dim {dim}, head {hd}, mlp {mlp2 // 2}, channels {in_ch}/{out_ch}: "
+                 f"not Qwen-Image-2.1's shapes")
+    for n in ("transformer_blocks.0.attn.to_q.weight", "modulation.1.weight"):
+        if shape(n)[-1] != dim:
+            sys.exit(f"denoiser GGUF: {n} is {shape(n)}, the model's width is {dim}")
+    return {"_class_name": "QwenImage21Transformer2DModel", "attention_head_dim": hd, "axes_dims_rope": [16, 56, 56],
+            "causal_condition": True, "context_in_dim": ctx, "eps": 1e-06, "in_channels": in_ch,
+            "mlp_ratio": mlp2 // (2 * dim), "num_attention_heads": dim // hd, "num_layers": layers,
+            "out_channels": out_ch, "patch_size": 1}
+
+
+def qwen3vl_text_encoder(path, width):
+    """(config.json, tokenizer.json, tokenizer_config.json) of a Qwen3-VL GGUF as Qwen-Image's
+    text encoder, or exit saying why it is not one. width: the denoiser's context_in_dim."""
+    try:
+        with GGUFReader(str(path), header_only=bool(os.environ.get("GGUF_CHECK"))) as r:
+            meta, names = r.metadata, {t["name"]: t for t in r.tensors}
+    except (GGUFError, OSError) as e:
+        sys.exit(f"--text-encoder {path}: {e}")
+    if meta.get("general.architecture") != "qwen3vl":
+        sys.exit(f"--text-encoder {path}: architecture {meta.get('general.architecture')!r}, not qwen3vl "
+                 f"(Qwen3-VL-8B-Instruct's GGUF, unsloth/Qwen3-VL-8B-Instruct-GGUF)")
+    p = "qwen3vl."
+    try:
+        hidden, layers = int(meta[p + "embedding_length"]), int(meta[p + "block_count"])
+        heads, kv = int(meta[p + "attention.head_count"]), int(meta[p + "attention.head_count_kv"])
+        hd = int(meta.get(p + "attention.key_length", hidden // heads))
+        ff, theta = int(meta[p + "feed_forward_length"]), float(meta[p + "rope.freq_base"])
+        eps = float(meta[p + "attention.layer_norm_rms_epsilon"])
+    except KeyError as e:
+        sys.exit(f"--text-encoder {path}: no {e.args[0]} in its metadata")
+    if hidden != width:
+        sys.exit(f"--text-encoder {path}: {hidden} wide, the denoiser reads {width} (Qwen3-VL-8B-Instruct)")
+    emb = names.get("token_embd.weight")
+    if not emb or "blk.0.attn_q.weight" not in names:
+        sys.exit(f"--text-encoder {path}: no token_embd.weight / blk.0.attn_q.weight")
+    vocab = int(emb["dims"][1])
+    text = {"model_type": "qwen3_vl_text", "hidden_size": hidden, "num_hidden_layers": layers,
+            "num_attention_heads": heads, "num_key_value_heads": kv, "head_dim": hd, "intermediate_size": ff,
+            "vocab_size": vocab, "rms_norm_eps": float(f"{eps:.6g}"), "rope_theta": theta, "hidden_act": "silu"}
+    cfg = {"architectures": ["Qwen3VLForConditionalGeneration"], "model_type": "qwen3_vl", "text_config": text}
+    tok, tcfg, _ = tokenizer_files(meta)
+    tok["normalizer"] = {"type": "NFC"}
+    tok["pre_tokenizer"] = QWEN2_PRE
+    tok["decoder"] = {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": False, "use_regex": False}
+    tok["model"].update(continuing_subword_prefix="", end_of_word_suffix="", ignore_merges=False)
+    return cfg, tok, tcfg
+
+
+def qwen_image_te_candidates(src):
+    """Qwen3-VL-8B-Instruct GGUFs next to the denoiser (its folder, then the parent), best first."""
+    seen, found = set(), []
+    for d in (src.parent, src.parent.parent):
+        for f in sorted(d.glob("*.gguf")) if d.is_dir() else ():
+            if re.search(r"qwen3-vl-8b", f.name, re.I) and not f.name.lower().startswith("mmproj") and f.resolve() not in seen:
+                seen.add(f.resolve()); found.append(f)
+    rank = lambda f: next((i for i, tag in enumerate(QIMG_TE_PREFERENCE) if f.name.endswith(f"-{tag}.gguf")), len(QIMG_TE_PREFERENCE))
+    return sorted(found, key=rank)
+
+
+def qwen_image_vae_file(path):
+    """'' when path is the VAE as diffusers names it (unsloth/Qwen-Image-2.1-FP8's
+    qwen_image_2.1_vae_bf16.safetensors, the official checkpoint's vae/), else why not."""
+    try:
+        with open(path, "rb") as f:
+            n = struct.unpack("<Q", f.read(8))[0]
+            if n > 1 << 26:
+                return "not a safetensors file"
+            head = json.loads(f.read(n))
+    except (OSError, ValueError, struct.error) as e:
+        return str(e)
+    if "decoder.conv_in.weight" in head and "post_quant_conv.weight" in head:
+        z = head["post_quant_conv.weight"]["shape"][0]
+        return "" if z == 64 else f"z_dim {z}, not 64"
+    if "decoder.conv1.weight" in head:
+        return ("ComfyUI's layout of the VAE (Comfy-Org); this engine reads the diffusers one: "
+                "vae/qwen_image_2.1_vae_bf16.safetensors from unsloth/Qwen-Image-2.1-FP8")
+    return "not Qwen-Image-2.1's VAE"
+
+
+def qwen_image_vae_candidates(src):
+    found = []
+    for d in (src.parent, src.parent / "vae", src.parent.parent, src.parent.parent / "vae"):
+        for f in sorted(d.glob("*.safetensors")) if d.is_dir() else ():
+            if "vae" in f.name.lower() or d.name == "vae":
+                found.append(f)
+    return found
+
+
+def qwen_image_official(path):
+    """An official Qwen-Image-2.1 (or Turbo) diffusers folder: path, or None."""
+    p = Path(path)
+    try:
+        idx = json.loads((p / "model_index.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return p if isinstance(idx, dict) and idx.get("_class_name") == "QwenImage21Pipeline" and not (p / "gguf.json").exists() else None
+
+
+def import_qwen_image(args, src, parts, tensors):
+    layers = qwen_image_blocks(tensors)
+    dit = qwen_image_dit_config(tensors)
+    variant = args.variant if args.variant != "auto" else ("turbo" if "turbo" in src.name.lower() else "base")
+    out = args.out
+    if args.mode == "copy":
+        sys.exit("--mode copy: the image engine reads its GGUFs in place; --mode link (lossless, no copy) is the way")
+    for sub in ("transformer", "scheduler"):
+        (out / sub).mkdir(parents=True, exist_ok=True)
+    index = dict(QIMG_PIPELINE)
+    parts_map, notes = {}, {}
+    # the text encoder: a Qwen3-VL GGUF (given, or found next to the denoiser), or an official folder
+    te = args.text_encoder
+    official = None
+    if te is None:
+        te = next(iter(qwen_image_te_candidates(src)), None)
+    if te is not None and Path(te).is_dir():
+        official = qwen_image_official(te) or qwen_image_official(Path(te).parent)
+        if not official:
+            sys.exit(f"--text-encoder {te}: a folder must be an official Qwen-Image-2.1 checkpoint "
+                     f"(model_index.json, text_encoder/, processor/)")
+        parts_map["text_encoder"] = str((official / "text_encoder").resolve())
+        tok_dir = official / "processor" if (official / "processor" / "tokenizer.json").is_file() else official / "tokenizer"
+        parts_map["processor"] = str(tok_dir.resolve())
+        notes["text_encoder"] = str(official.resolve())
+    elif te is not None:
+        cfg, tok, tcfg = qwen3vl_text_encoder(te, dit["context_in_dim"])
+        (out / "text_encoder").mkdir(exist_ok=True)
+        (out / "processor").mkdir(exist_ok=True)
+        (out / "text_encoder" / "config.json").write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+        (out / "text_encoder" / "gguf.json").write_text(json.dumps(
+            {"format": "colibri-gguf-v1", "gguf": str(Path(te).resolve()), "mode": "link", "arch": "qwen3vl", "parts": 1,
+             "size": Path(te).stat().st_size}, indent=1), encoding="utf-8")
+        (out / "processor" / "tokenizer.json").write_text(json.dumps(tok, ensure_ascii=False), encoding="utf-8")
+        (out / "processor" / "tokenizer_config.json").write_text(json.dumps(tcfg, ensure_ascii=False, indent=1), encoding="utf-8")
+        notes["text_encoder"] = str(Path(te).resolve())
+    else:
+        sys.exit("no text encoder: pass --text-encoder with a Qwen3-VL-8B-Instruct GGUF (unsloth/Qwen3-VL-8B-Instruct-GGUF, "
+                 "the denoiser's README names Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf) or an official Qwen-Image-2.1 folder; "
+                 "one next to the denoiser is found by itself")
+    # the VAE: a safetensors file (copied: 0.7 GB), or an official folder's vae/
+    vae = args.vae
+    if vae is None and official:
+        vae = official
+    if vae is None:
+        for cand in qwen_image_vae_candidates(src):
+            if not qwen_image_vae_file(cand):
+                vae = cand; break
+    if vae is not None and Path(vae).is_dir():
+        o = qwen_image_official(vae)
+        vd = (o / "vae") if o else Path(vae)
+        if not (vd / "config.json").is_file():
+            sys.exit(f"--vae {vae}: no vae/config.json (an official Qwen-Image-2.1 folder, or its vae/)")
+        parts_map["vae"] = str(vd.resolve())
+        notes["vae"] = str(vd.resolve())
+    elif vae is not None:
+        why = qwen_image_vae_file(vae)
+        if why:
+            sys.exit(f"--vae {vae}: {why}")
+        (out / "vae").mkdir(exist_ok=True)
+        dst = out / "vae" / "diffusion_pytorch_model.safetensors"
+        if dst.exists() or dst.is_symlink():
+            dst.unlink()
+        try:
+            os.link(vae, dst)   # the same drive: no copy
+        except OSError:
+            import shutil
+            shutil.copyfile(vae, dst)
+        (out / "vae" / "config.json").write_text(json.dumps(QIMG_VAE, indent=1), encoding="utf-8")
+        notes["vae"] = str(Path(vae).resolve())
+    else:
+        sys.exit("no VAE: pass --vae with vae/qwen_image_2.1_vae_bf16.safetensors from unsloth/Qwen-Image-2.1-FP8 "
+                 "(the denoiser's README) or an official Qwen-Image-2.1 folder; one next to the denoiser is found by itself")
+    (out / "transformer" / "config.json").write_text(json.dumps(dit, indent=1), encoding="utf-8")
+    (out / "transformer" / "gguf.json").write_text(json.dumps(
+        {"format": "colibri-gguf-v1", "gguf": str(src), "mode": "link", "arch": "qwen_image", "parts": len(parts),
+         "size": sum(p.stat().st_size for p in parts)}, indent=1), encoding="utf-8")
+    (out / "scheduler" / "scheduler_config.json").write_text(
+        json.dumps(QIMG_SCHED_TURBO if variant == "turbo" else QIMG_SCHED, indent=1), encoding="utf-8")
+    if variant == "turbo":
+        index["sample_sigmas"] = QIMG_TURBO_SIGMAS
+    if parts_map:
+        index["colibri_parts"] = parts_map
+    index["colibri_gguf"] = {"arch": "qwen_image", "mode": "link", "source": str(src), "variant": variant,
+                             "name": "Qwen-Image-2.1" + ("-Turbo" if variant == "turbo" else ""),
+                             "license": "Qwen Research License: non-commercial use", **notes}
+    (out / "model_index.json").write_text(json.dumps(index, indent=1), encoding="utf-8")
+    types = sorted({tensors[n]["type_name"] for n in tensors})
+    print(f"colibri model directory ready: {out}  (Qwen-Image-2.1{' Turbo' if variant == 'turbo' else ''}, "
+          f"{layers} blocks, {', '.join(types)}, mode link)")
+    print(f"  text encoder: {notes['text_encoder']}")
+    print(f"  VAE: {notes['vae']}")
+    if variant == "turbo":
+        print("  Turbo: its 8-step schedule at 8 steps (the default); other step counts take the scheduler's linear one")
+    elif "turbo" not in src.name.lower() and args.variant == "auto":
+        print("  the base model's schedule (a Turbo denoiser's file name says turbo; --variant turbo when it does not)")
+
+
 def model_name(meta):
     """What the file calls the model, {"name": "Qwen3-0.6B", "size": "0.6B"} from general.name
     (else basename and size label), {} without either: the banner and the API id of a model
@@ -1411,10 +2363,21 @@ def main():
                          "the parent, an MTP/ folder in either; shared-Q8_0 first); deepseek41: the DSpark head's "
                          "(dspark-*.gguf, arch dflash), which drafts only when named")
     ap.add_argument("--no-mtp", action="store_true", help="qwen4exp, deepseek41: no draft head, plain decoding")
+    ap.add_argument("--engram", type=Path, default=None,
+                    help="deepseek41: the engram table's own GGUF (engram-*.gguf, per_layer_token_embd) for a model "
+                         "GGUF without it, unset one next to the model (its folder, then the parent)")
     ap.add_argument("--mmproj", type=Path, default=None,
-                    help="lfm3, mistral-large4: the vision tower's GGUF (mmproj-*.gguf), unset one next to the model (its folder, "
+                    help="lfm3, mistral-large4, inkling2, qwen4exp, qwen4moe: the vision tower's GGUF (mmproj-*.gguf), unset one next to the model (its folder, "
                          "then the parent; BF16 and F16 first)")
-    ap.add_argument("--no-mmproj", action="store_true", help="lfm3, mistral-large4: text only, no vision tower linked")
+    ap.add_argument("--no-mmproj", action="store_true", help="lfm3, mistral-large4, inkling2, qwen4exp, qwen4moe: text only, no vision tower linked")
+    ap.add_argument("--text-encoder", type=Path, default=None,
+                    help="Qwen-Image: the text encoder, a Qwen3-VL-8B-Instruct GGUF or an official Qwen-Image-2.1 folder; "
+                         "unset, a Qwen3-VL-8B GGUF next to the denoiser (its folder, then the parent; UD-Q4_K_XL first)")
+    ap.add_argument("--vae", type=Path, default=None,
+                    help="Qwen-Image: the VAE, qwen_image_2.1_vae_bf16.safetensors (unsloth/Qwen-Image-2.1-FP8) or an "
+                         "official Qwen-Image-2.1 folder; unset, one next to the denoiser")
+    ap.add_argument("--variant", choices=("auto", "base", "turbo"), default="auto",
+                    help="Qwen-Image: the denoiser's schedule; auto reads the file name (turbo: Qwen-Image-2.1-Turbo's 8 steps)")
     ap.add_argument("--indexer-compress-ratio", type=int, default=0,
                     help="qwen4exp: when the GGUF's attention.compress_ratios are all 0 (a converter "
                          "that read the layers as qwen_sparse_attention)")
@@ -1424,13 +2387,22 @@ def main():
     # engine's check of it (no tensor is read)
     parts, readers, meta, tensors = open_model(src, header_only=bool(os.environ.get("GGUF_CHECK")))
     arch = meta.get("general.architecture")
+    if arch in (None, "qwen_image") and qwen_image_blocks(tensors):
+        for r in readers:
+            r.close()
+        args.out = args.out.resolve()
+        return import_qwen_image(args, src, parts, tensors)
+    if arch == "qwen3vl":
+        sys.exit("qwen3vl: Qwen3-VL's language model is read here as Qwen-Image-2.1's text encoder: import the "
+                 "Qwen-Image denoiser GGUF with --text-encoder pointing at this file")
     if arch not in ARCHES:
         sys.exit(f"architecture {arch!r} is not supported yet (supported: {', '.join(ARCHES)})")
     if args.mode == "copy" and arch in COPY_UNREAD:
         sys.exit(f"--mode copy: the {arch} engine reads its GGUF in place only; --mode link (lossless, no copy) is the way")
-    cfg, layers = ARCHES[arch](meta, tensors, {"indexer_compress_ratio": args.indexer_compress_ratio})
+    cfg, layers = ARCHES[arch](meta, tensors, {"indexer_compress_ratio": args.indexer_compress_ratio,
+                                               "readers": None if os.environ.get("GGUF_CHECK") else readers})
     mtp_file, mtp_where = None, None
-    if arch == "qwen4exp" and not args.no_mtp:
+    if arch in ("qwen4exp", "qwen4moe", "qwen35", "qwen35moe") and not args.no_mtp:
         if f"blk.{layers}.nextn.eh_proj.weight" in tensors:
             mtp_where = "in the model's GGUF"
         else:
@@ -1441,10 +2413,32 @@ def main():
                 if args.mtp:
                     sys.exit(f"--mtp {cand}: {why}")
                 print(f"  {cand.name}: not this model's MTP head ({why})")
-        if mtp_where:   # the head drafts; the engine reads the rest of it from the GGUF
+        if mtp_where and arch in ("qwen4exp", "qwen4moe"):   # the head drafts; the engine reads the rest of it from the GGUF
             cfg["mtp_num_hidden_layers"] = 1
             cfg["mtp"] = {"layer_types": ["full_attention"], "rope_theta": cfg["rope_parameters"]["rope_theta"]}
             cfg["mtp_use_dedicated_embeddings"] = False
+    # NemoChonk's MTP head ships as its own GGUF (mtp-*.gguf, blk.<layers> with nextn.*): one next to the model is
+    # linked, the engine drafts with it when asked (NC_MTP=1)
+    if arch == "nemochonk" and not args.no_mtp:
+        for cand in ([args.mtp] if args.mtp else mtp_candidates(src)):
+            why = mtp_head_ok(cand, meta, layers)
+            if not why:
+                mtp_file = cand.resolve(); mtp_where = str(mtp_file); break
+            if args.mtp:
+                sys.exit(f"--mtp {cand}: {why}")
+            print(f"  {cand.name}: not this model's MTP head ({why})")
+    # MiMo's MTP layers ship as their own GGUF (mtp-*.gguf, blk.<layers>.. with nextn.*): one next to
+    # the model is linked, the engine drafts with it on the CUDA chain (mimo.c, MIMO_MTP=0: not)
+    if arch == "mimo2" and not args.no_mtp:
+        for cand in ([args.mtp] if args.mtp else mtp_candidates(src)):
+            n, why = mimo_mtp_layers(cand, meta, layers)
+            if n:
+                mtp_file = cand.resolve(); mtp_where = f"{mtp_file} ({n} layers)"
+                cfg["num_nextn_predict_layers"] = n
+                break
+            if args.mtp:
+                sys.exit(f"--mtp {cand}: {why}")
+            print(f"  {cand.name}: not this model's MTP layers ({why})")
     # DeepSeek V4.1's DSpark head drafts only when --mtp names it: on UD-IQ1_S with the Q8_0
     # head (an RTX PRO 4000, 62 GB of RAM) 22-33% of the drafts were accepted and decode
     # went from 5.0-5.3 tok/s to 4.3-4.6 (docs/gguf.md). A head next to the model is named.
@@ -1467,8 +2461,12 @@ def main():
                       ("generation_config.json", gen)):
         (args.out / name).write_text(json.dumps(obj, ensure_ascii=False, indent=1 if name != "tokenizer.json" else None),
                                      encoding="utf-8")
+    if arch == "nemochonk":   # the engine reads Mistral's params.json (nemochonk.c's load)
+        (args.out / "params.json").write_text(json.dumps(cfg["nemochonk_params"], indent=1), encoding="utf-8")
     if arch == "deepseek41" and (engram := deepseek41_engram(meta, cfg)):
         (args.out / "dsv41_engram.json").write_text(json.dumps(engram), encoding="utf-8")
+    if arch == "hy_v4_flash" and (engram := hy_v4_flash_engram(meta, cfg)):
+        (args.out / "hy4_engram.json").write_text(json.dumps(engram), encoding="utf-8")
     target = src
     if args.mode == "copy":
         target = args.out / "model.colibri.gguf"
@@ -1481,6 +2479,19 @@ def main():
         link["mtp"] = str(mtp_file)
     if dspark_file:
         link["dspark"] = str(dspark_file)
+    if arch == "deepseek41" and "deepseek41.ple.layers" in meta and "per_layer_token_embd.weight" not in tensors:
+        if args.engram:   # the engram's table in a GGUF of its own
+            ok, why = deepseek41_engram_of(args.engram, meta)
+            if not ok:
+                sys.exit(f"--engram {args.engram}: {why}")
+            link["engram"] = str(args.engram.resolve())
+        else:
+            link_to = next((c for c in deepseek41_engram_candidates(src) if deepseek41_engram_of(c, meta)[0]), None)
+            if not link_to:
+                sys.exit("deepseek41: the model's engram table is in a GGUF of its own (engram-*.gguf): put it next "
+                         "to the model or name it with --engram")
+            link["engram"] = str(link_to.resolve())
+        print(f"  engram table: {link['engram']}")
     if arch in MMPROJ_PROJECTORS and not args.no_mmproj:   # a vision tower of its own file
         if args.mmproj:
             ok, why = mmproj_of(args.mmproj, arch)
@@ -1494,12 +2505,18 @@ def main():
         print(f"  vision tower: {link.get('mmproj', 'none found next to the model (--mmproj names one): text only')}")
         if link.get("mmproj") and MMPROJ_PROJECTORS[arch] == "pixtral":
             write_pixtral_preprocessor(args.out, link["mmproj"])
+        if link.get("mmproj") and arch in ("inkling2", "inkling2_loop"):
+            write_inkling2_vision_config(args.out, link["mmproj"])
+        if link.get("mmproj") and arch in ("qwen4exp", "qwen4moe"):
+            why = write_qwen_vision_config(args.out, link["mmproj"], meta)
+            if why:   # the text model stands without it
+                print(f"  warning: vision tower {link.pop('mmproj')} left out ({why}): text only")
     (args.out / "gguf.json").write_text(json.dumps(link, indent=1), encoding="utf-8")
     for r in readers:
         r.close()
     print(f"colibri model directory ready: {args.out}  ({arch}, {layers} layers, mode {args.mode})")
-    if arch in ("qwen4exp", "deepseek41"):
-        head = "MTP head" if arch == "qwen4exp" else "DSpark head"
+    if arch in ("qwen4exp", "qwen4moe", "qwen35", "qwen35moe", "deepseek41", "mimo2"):
+        head = "DSpark head" if arch == "deepseek41" else "MTP layers" if arch == "mimo2" else "MTP head"
         print(f"  {head}: {mtp_where or ('off (--no-mtp)' if args.no_mtp else 'none found: decoding without drafts (--mtp names one)')}")
 
 

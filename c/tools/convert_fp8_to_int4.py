@@ -137,6 +137,14 @@ OTHER_FAMILY_PATHS = {
                        "official FP8 checkpoint (Qwen/Qwen3.8-Flash-Next-FP8) and run it "
                        "directly, optionally adding int4-g64 experts with "
                        "tools/convert_qwen38_experts_int4.py; see docs/qwen38.md",
+    "qwen4_moe":       "Qwen4-MoE is NOT converted by this tool: download the official "
+                       "checkpoint (Qwen/Qwen4-35B-A3B or Qwen/Qwen4-35B-A3B-FP8) and run "
+                       "it directly on qwen38, optionally adding int4-g64 experts with "
+                       "tools/convert_qwen38_experts_int4.py; see docs/qwen38.md",
+    "qwen4_moe_text":  "Qwen4-MoE is NOT converted by this tool: download the official "
+                       "checkpoint (Qwen/Qwen4-35B-A3B or Qwen/Qwen4-35B-A3B-FP8) and run "
+                       "it directly on qwen38, optionally adding int4-g64 experts with "
+                       "tools/convert_qwen38_experts_int4.py; see docs/qwen38.md",
     "qwen3_5_moe":     "Qwen3.6: use tools/convert_qwen36.py",
     "qwen3_5_moe_text":"Qwen3.6: use tools/convert_qwen36.py",
     "qwen3_5":         "Qwen3.8-27B (dense): use tools/convert_qwen36.py, see docs/qwen36.md",
@@ -150,21 +158,38 @@ OTHER_FAMILY_PATHS = {
                        "GGUF as the file has it (coli import), see docs/gguf.md",
     "inkling_mm_model":"Inkling: use tools/convert_inkling_int4.py",
     "inkling":         "Inkling: use tools/convert_inkling_int4.py",
+    "inkling2":        "Inkling-2: use tools/convert_inkling2_int4.py, or run one of its GGUFs "
+                       "(coli import), see docs/inkling.md",
+    "inkling2_text":   "Inkling-2: use tools/convert_inkling2_int4.py, or run one of its GGUFs "
+                       "(coli import), see docs/inkling.md",
+    "inkling2_loop":   "Inkling-2-Mini: use tools/convert_inkling2_int4.py, or run one of its GGUFs "
+                       "(coli import), see docs/inkling.md",
+    "inkling2_loop_text": "Inkling-2-Mini: use tools/convert_inkling2_int4.py, or run one of its "
+                       "GGUFs (coli import), see docs/inkling.md",
     "olmoe":           "OLMoE: use tools/convert_olmoe.py",
     "kimi_k3":         "Kimi K3: see docs/kimi_k3.md for its container pipeline",
     "kimi_linear":     "Kimi K3: see docs/kimi_k3.md for its container pipeline",
+    "kimi_k31":        "Kimi K3.1: see docs/kimi_k3.md for its container pipeline",
     "deepseek_v4":     "DeepSeek V4: see docs/deepseek-v4.md, section Download",
     "deepseek_v41":    "DeepSeek V4.1: no conversion needed -- its experts already ship fp4 and its dense fp8; run tools/prepare_dsv41.py once, see docs/deepseek-v41.md",
     "deepseek_v41_text": "DeepSeek V4.1: no conversion needed -- see docs/deepseek-v41.md",
+    "hy_v4_flash":     "Tencent Hy4-Flash: use tools/convert_hy4_flash_int4.py (int4g64) or tools/gguf_import.py (standard & AngelSlim GGUF)",
     "mimo_v2":         "MiMo-V2.6 is NOT converted: its experts already ship MXFP4 and its "
                        "dense FP8/BF16, and the engine reads the release as downloaded; "
                        "see docs/mimo.md",
+    "ergo":            "Amazon Ergo is NOT converted: its experts already ship MXFP4, the "
+                       "engine reads the release as downloaded or one of its GGUFs (coli "
+                       "import); see docs/ergo.md",
+    "nemochonk":       "NemoChonk-Nano: use tools/convert_nemochonk_int4.py (MXFP4 experts as released, "
+                       "dense int4g64); see docs/nemochonk.md",
     "qwenimage21pipeline": "Qwen-Image-2.1 is NOT converted: the image engine reads the "
                            "diffusers checkpoint as downloaded; see docs/qwen-image.md",
     "laya_modernbert": "Laya is NOT converted: the decision engine reads the release "
                        "as downloaded; see docs/laya.md",
     "gliner2_span_deberta-v2": "GLiNER2.5-Decide is NOT converted: the decision engine reads "
                                "the release as downloaded; see docs/gliner_decide.md",
+    "qwen3_asr": "Qwen3-ASR is NOT converted: the speech-to-text engine reads the BF16 "
+                 "release as downloaded; see docs/plans/2026-11-22-qwen3-asr-port.md",
 }
 # A config.json whose model_type is not the registry's key for its family: a
 # GLiNER2 checkpoint says "extractor" (or "gliner2") for every architecture and
@@ -215,6 +240,18 @@ def _save_file_atomic(save_file, tensors, destination, **kwargs):
             os.remove(temporary)
         except OSError:
             pass
+
+
+def _hf_request(url, headers):
+    """A request to the hub with HF_TOKEN as an unredirected header: the redirect the hub answers
+    a file with (its CDN) does not carry it, as in setup_download._request. A plain header
+    follows urllib's redirects."""
+    import urllib.request
+    request = urllib.request.Request(url, headers=headers)
+    token = os.environ.get("HF_TOKEN")
+    if token:
+        request.add_unredirected_header("Authorization", f"Bearer {token}")
+    return request
 
 
 def _positioned_write(fd, data, offset):
@@ -451,6 +488,26 @@ def dequant_nvfp4(f, name):
     sc = bscale.repeat_interleave(GS, dim=1)[:, :I]               # blocco parziale di coda: slice a I
     return (w4 * sc * gscale).numpy()
 
+# Checkpoint ri-shardato (un re-save della release): un peso FP8 e il suo `_scale_inv`
+# possono finire in DUE shard diversi -- l'indice dice dove sta ogni tensore. Il ramo
+# --indir riempie _SCALE_MAP dall'indice, cosi' dequant() segue una scala nello shard
+# che davvero la contiene. _SCALE_CACHE tiene aperti quegli handle (mmap, sola lettura)
+# per tutta la conversione; ogni worker riempie il proprio (spawn re-importa il modulo).
+# EN: a re-saved checkpoint can split an FP8 weight from its `_scale_inv` across shards;
+# EN: the index knows where each lives. --indir fills _SCALE_MAP so dequant() follows a
+# EN: scale into its real shard. _SCALE_CACHE keeps those handles open per process.
+_SCALE_MAP = {}      # {"<w>_scale_inv": absolute shard path} from model.safetensors.index.json
+_SCALE_CACHE = {}    # {shard path: safe_open handle} lazy, per process
+
+def _scale_map_from_index(indir):
+    # {} senza indice: tutto come prima. EN: {} without an index: nothing changes.
+    idxp = os.path.join(indir, "model.safetensors.index.json")
+    if not os.path.exists(idxp):
+        return {}
+    with open(idxp) as fh:
+        wmap = json.load(fh)["weight_map"]
+    return {k: os.path.join(indir, v) for k, v in wmap.items() if k.endswith("_scale_inv")}
+
 # ---------- dequant di un tensore (nvfp4 / fp8+scale a blocchi / bf16 / f32) ----------
 def dequant(f, name, keys):
     import torch
@@ -469,7 +526,17 @@ def dequant(f, name, keys):
             # layer 1's expert 0 against the published Q8_0 GGUF: max error 0.0039 of its range)
             sc = f.get_tensor(qs).to(torch.float32)
         else:
-            sc = f.get_tensor(name + "_scale_inv").to(torch.float32)   # [ceil(O/128),ceil(I/128)]
+            sn = name + "_scale_inv"
+            if sn not in keys and sn in _SCALE_MAP:
+                # la scala sta in un altro shard; l'indice ha detto quale
+                # EN: the scale lives in another shard; the index said which one
+                from safetensors import safe_open
+                p = _SCALE_MAP[sn]
+                if p not in _SCALE_CACHE:
+                    _SCALE_CACHE[p] = safe_open(p, framework="pt")
+                sc = _SCALE_CACHE[p].get_tensor(sn).to(torch.float32)
+            else:
+                sc = f.get_tensor(sn).to(torch.float32)   # [ceil(O/128),ceil(I/128)]
         O, I = w.shape
         sc = sc.repeat_interleave(128, 0).repeat_interleave(128, 1)[:O, :I]
         return (w * sc).numpy()
@@ -600,12 +667,14 @@ def _shard_already_done(done, key, outdir):
     prev = done.get(key)
     return prev is not None and (prev == "" or os.path.exists(os.path.join(outdir, prev)))
 
-def _init_worker(proj_bits, ml4=False, ml4_stash=None):
+def _init_worker(proj_bits, ml4=False, ml4_stash=None, scale_map=None):
     # Restore per-projection expert-bit overrides in each worker: the "spawn" start method
     # (macOS default) re-imports this module fresh, losing the PROJ_BITS main() populated
-    # (and the Mistral-Large-4 switches check_model_family set).
-    global PROJ_BITS, ML4, ML4_STASH
+    # (and the Mistral-Large-4 switches check_model_family set, and the cross-shard
+    # _SCALE_MAP the --indir path built; each worker's _SCALE_CACHE stays its own).
+    global PROJ_BITS, ML4, ML4_STASH, _SCALE_MAP
     PROJ_BITS = proj_bits; ML4 = ml4; ML4_STASH = ml4_stash
+    _SCALE_MAP = scale_map or {}
 
 def _convert_one(args):
     # Convert one shard in a worker; the main process writes the result, so shard numbering
@@ -851,6 +920,12 @@ def main():
                 check_model_family(json.load(fh), a.indir)
         # niente config.json: fixture sintetiche (glm_tiny) -- si procede come sempre
         shards = sorted(glob.glob(os.path.join(a.indir, "*.safetensors")))
+        # Checkpoint ri-shardato: mappa ogni _scale_inv al suo shard, cosi' dequant()
+        # segue una scala che lo shard del peso non contiene (i worker ricevono la
+        # mappa da _init_worker; senza indice la mappa resta vuota e nulla cambia).
+        # EN: map every _scale_inv to its shard so dequant() can follow a scale the
+        # EN: weight's own shard does not hold; empty without an index.
+        _SCALE_MAP.update(_scale_map_from_index(a.indir))
         from safetensors.numpy import save_file
         # #383: se l'indice c'e', i passaggi --mtp/--indexer convertono SOLO gli shard
         # che contengono i tensori richiesti (3 invece di scandire tutti i 141 — ogni
@@ -920,7 +995,7 @@ def main():
                          a.mtp, a.indexer, a.group_size, bits_map)
                         for i, sp in enumerate(shards)
                         if not _shard_already_done(done, os.path.basename(sp), a.outdir)]
-            _pool = Pool(a.workers, initializer=_init_worker, initargs=(dict(PROJ_BITS), ML4, ML4_STASH))
+            _pool = Pool(a.workers, initializer=_init_worker, initargs=(dict(PROJ_BITS), ML4, ML4_STASH, dict(_SCALE_MAP)))
             _result_it = iter(_pool.imap(_convert_one, _pending))
         for i, sp in enumerate(shards):
             key = os.path.basename(sp)
@@ -956,15 +1031,15 @@ def main():
         if _pool is not None:
             _pool.close(); _pool.join()
         if skipped: print(f"[RESUME] {skipped} shard(s) already done in {a.outdir}, skipped")
-        # metadati per la conversione principale: gli stessi quattro file del download
+        # metadati per la conversione principale: gli stessi file del download
         # path — senza tokenizer.json chat/serve non partono. I passaggi mtp/idx vanno
         # nella stessa outdir di un container gia' completo di metadati.
-        # EN: metadata for the main pass: the same four files as the download path —
+        # EN: metadata for the main pass: the same metadata files as the download path —
         # EN: chat/serve won't start without tokenizer.json. The mtp/idx passes target
         # EN: an outdir whose container already has its metadata.
         if not a.mtp and not a.indexer:
             copied, missing = [], []
-            for fn in ["config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json"] + \
+            for fn in ["config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json", "chat_template.jinja"] + \
                       (["processor_config.json"] if ML4 else []):
                 src = os.path.join(a.indir, fn)
                 if os.path.exists(src): shutil.copy(src, a.outdir); copied.append(fn)
@@ -1084,9 +1159,7 @@ def main():
             s0, s1 = segs[t]
             while done[t] < s1 - s0 and not stopfail:
                 pos = s0 + done[t]
-                _hdrs = {"User-Agent": "colibri-convert", "Range": f"bytes={pos}-{s1-1}"}
-                if os.environ.get("HF_TOKEN"): _hdrs["Authorization"] = f"Bearer {os.environ['HF_TOKEN']}"
-                req = urllib.request.Request(url, headers=_hdrs)
+                req = _hf_request(url, {"User-Agent": "colibri-convert", "Range": f"bytes={pos}-{s1-1}"})
                 try:
                     with urllib.request.urlopen(req, timeout=8) as r:
                         if r.status != 206:               # Range ignorato: multi-stream impossibile
@@ -1147,9 +1220,8 @@ def main():
             have = os.path.getsize(part) if os.path.exists(part) else 0
             if expected is not None and have >= expected: break
             have0 = have
-            req = urllib.request.Request(url, headers={"User-Agent": "colibri-convert"})
+            req = _hf_request(url, {"User-Agent": "colibri-convert"})
             if have: req.add_header("Range", f"bytes={have}-")
-            if os.environ.get("HF_TOKEN"): req.add_header("Authorization", f"Bearer {os.environ['HF_TOKEN']}")
             try:
                 with urllib.request.urlopen(req, timeout=8) as r:
                     if have and r.status == 200:          # server ha ignorato il Range: riparti pulito
@@ -1212,7 +1284,7 @@ def main():
     if not shards:
         print("ERROR: no .safetensors shards found in this repository.", flush=True)
         return
-    for fn in ["config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json"] + \
+    for fn in ["config.json", "tokenizer.json", "tokenizer_config.json", "generation_config.json", "chat_template.jinja"] + \
               (["processor_config.json"] if ML4 else []):
         try: shutil.copy(hf_hub_download(a.repo, fn, local_dir=a.outdir+"/_meta"), a.outdir)
         except Exception: pass

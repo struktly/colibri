@@ -81,6 +81,13 @@ vk_count() {
 need_gpu() {  # <engine> <log> <tag>
   [ "$(vk_count "$1" "$2")" -gt 0 ] || { cat "$2"; fail "$3: no matmul ran on the device"; }
 }
+# need_int8 <engine> <log> <tag>: need_gpu, and the engine's report placed int8 rows on the
+# device ("placed int8 N", N > 0). qwen36's dense chain uploads through the same counter
+# (vk_qw_tensor), so this holds with the chain on, where the per-matrix count stays 0.
+need_int8() {
+  need_gpu "$1" "$2" "$3"
+  grep -qaE "^\[VK\] $1: [0-9]+ matmuls on the GPU.*placed int8 [1-9]" "$2" || { cat "$2"; fail "$3: no int8 matrix placed"; }
+}
 same_tokens() {  # <cpu log> <vk log> <tag>: the engines' "C engine" token lines
   grep -a '^C engine' "$1" > cpu.tok || true
   grep -a '^C engine' "$2" > vk.tok || true
@@ -336,8 +343,11 @@ dense_where() {
     # inkling places none when the host keeps them by design (bf16 weights under the
     # AVX512-BF16 dot, which rounds the activations as the shader does not): its
     # placement line then says "0 resident matrices go to the GPU", and the count is
-    # not required, as in family_inkling_olmoe's own bf16 check.
-    grep -qa "^\[VK\] $eng: 0 resident matrices go to the GPU" "$log" || need_gpu "$eng" "$log" "$tag"
+    # not required, as in family_inkling_olmoe's own bf16 check. A dense chain that ran (on by
+    # default on a discrete GPU: "[VK] <engine> chain: N forwards", Inkling-2's "inkling2
+    # chain") ran the trunk there without the per-matrix path's count.
+    grep -qa "^\[VK\] $eng: 0 resident matrices go to the GPU" "$log" || [ "$(chain_count "$eng" "$log")" -gt 0 ] ||
+      [ "$(chain_count "${eng}2" "$log")" -gt 0 ] || need_gpu "$eng" "$log" "$tag"
     where=device
   else
     [ "$(vk_count "$eng" "$log")" = 0 ] || { cat "$log"; fail "$tag: dense matmuls ran on the device with the trunk on the CPU"; }
@@ -390,7 +400,7 @@ vk_gate() {
   same_tokens cpu.log vk.log "$tag"
   need_gpu "$eng" vk.log "$tag"
   grep -qE "\[VK\] $eng: .*placed .*$placed" vk.log || { grep '\[VK\]' vk.log; fail "$tag: expected placement '$placed'"; }
-  echo "OK $tag: $(grep -a -o 'Matching tokens: [0-9/]*' vk.log), tokens = CPU, $(grep -o '[0-9]* matmuls on the GPU.*' vk.log | tail -1)"
+  echo "OK $tag: $(grep -a -o 'Matching tokens: [0-9/]*' vk.log), tokens = CPU, $(vk_count "$eng" vk.log) matmuls on the GPU $(sed -n "s/^\[VK\] $eng: [0-9]* matmuls on the GPU //p" vk.log | tail -1)"
 }
 
 family_qwen() {
@@ -420,8 +430,8 @@ family_qwen() {
     COLI_DENSE_IDOT=0 SNAP=${fx}_c ./qwen36 8 8 $fx/ref_full.json > cpu.log 2>&1 || true
     COLI_DENSE_IDOT=0 COLI_VK_DENSE=1 COLI_VULKAN=1 SNAP=${fx}_c ./qwen36 8 8 $fx/ref_full.json > vk.log 2>&1 || true
     same_tokens cpu.log vk.log "qwen36 $fx int8"
-    grep -qE '\[VK\] qwen36: [1-9][0-9]* matmuls on the GPU.*placed int8 [1-9]' vk.log || { cat vk.log; fail "qwen36 $fx int8: nothing placed"; }
-    echo "OK qwen36 $fx int8: tokens = CPU, $(grep -o '[0-9]* matmuls on the GPU.*' vk.log | tail -1)"
+    need_int8 qwen36 vk.log "qwen36 $fx int8"
+    echo "OK qwen36 $fx int8: tokens = CPU, $(vk_count qwen36 vk.log) matmuls on the GPU $(sed -n 's/^\[VK\] qwen36: [0-9]* matmuls on the GPU //p' vk.log | tail -1)"
   done
 
   # The routed-expert tier on every expert container qwen36 reads (COLI_VULKAN=1 turns
@@ -455,7 +465,7 @@ family_qwen() {
   same_tokens cpu.log vk.log "qwen36 COLI_VK_TIER=0"
   ! grep -q '^\[VK\] tier' vk.log || { cat vk.log; fail "qwen36 COLI_VK_TIER=0: the tier started"; }
   need_gpu qwen36 vk.log "qwen36 COLI_VK_TIER=0"
-  echo "OK qwen36 COLI_VK_TIER=0: tokens = CPU, no tier, $(grep -o '[0-9]* matmuls on the GPU' vk.log | tail -1)"
+  echo "OK qwen36 COLI_VK_TIER=0: tokens = CPU, no tier, $(vk_count qwen36 vk.log) matmuls on the GPU"
 
   # qwen38: one fixture, every resident format, with and without prefill batching
   $PY tools/make_qwen38_tiny.py --out qwen38_tiny
@@ -557,6 +567,107 @@ family_qwen_sanitize() {
   mtp_on_device "asan qwen38 MTP" san.log
   san qwen38 "asan qwen38 tier alone" COLI_VK_DENSE=0 SNAP=qwen38_tiny_int4 ./qwen38 4 8 qwen38_tiny_int4/ref_int4.json
   make clean >/dev/null 2>&1 || true
+}
+
+# Inkling-2 on the routed-expert tier: its dense matrices a call at a time (it has no dense
+# chain), its softcapped SwiGLU as the tier's SITU. The f32 fixture (fmt 10); the int4 g64
+# container tools/convert_inkling2_int4.py writes from a checkpoint laid out as Thinking Machines
+# publish theirs (NVFP4 and MXFP8 experts, fmt 4 gs 64); and a GGUF as unsloth's lay it out
+# (tests/test_gguf_import.py, Q8_0 experts), whose NVFP4 layers' experts come without their global
+# scale: the engine folds it into the rows the device reads and into the pair's weight. At cap 1
+# with the trunk where the default puts it and at cap 8 with it on the device, and a budget of
+# two experts, which must evict. The fixtures need transformers' Inkling-2 and gguf-py
+# (tools/oracle-inkling2-requirements.txt); an ink2_gguf/ made beforehand is used as it is.
+family_inkling2() {
+  make inkling VK=1
+  $PY tools/make_tiny_inkling2.py tiny_inkling2
+  $PY tools/make_tiny_inkling2.py tiny_g64 --g64
+  rm -rf fab_g64 cont_g64 ref_g64
+  $PY tools/convert_inkling2_int4.py --fabricate tiny_g64 fab_g64 --nvfp4-layers 6
+  $PY tools/convert_inkling2_int4.py --indir fab_g64 --outdir cont_g64 --jobs 2 --min-free-gb 0
+  $PY tools/make_tiny_inkling2.py --int4-ref cont_g64 tiny_g64 ref_g64
+  if [ ! -d ink2_gguf/gg ]; then
+    rm -rf ink2_gguf && mkdir ink2_gguf
+    $PY - <<'PY' || fail "gguf-py (pip install gguf) is needed for the Inkling-2 GGUF gate"
+import json, sys
+sys.path.insert(0, "tests")
+from test_gguf_import import write_inkling2_pair
+write_inkling2_pair("ink2_gguf", experts="Q8_0")
+p = [5, 77, 13, 201, 42, 9, 150, 33, 61, 18, 240, 7]
+json.dump({"prompt_ids": p, "full_ids": p + [0] * 16}, open("ink2_gguf/ref.json", "w"))
+PY
+  fi
+  if [ ! -d ink2_ggufd/gg ]; then   # the attention's matrices and the head as Q8_0 blocks too
+    rm -rf ink2_ggufd && mkdir ink2_ggufd
+    $PY - <<'PY' || fail "gguf-py (pip install gguf) is needed for the Inkling-2 GGUF gate"
+import json, sys
+sys.path.insert(0, "tests")
+from test_gguf_import import write_inkling2_pair
+write_inkling2_pair("ink2_ggufd", experts="Q8_0", dense="Q8_0")
+p = [5, 77, 13, 201, 42, 9, 150, 33, 61, 18, 240, 7]
+json.dump({"prompt_ids": p, "full_ids": p + [0] * 16}, open("ink2_ggufd/ref.json", "w"))
+PY
+  fi
+  local cap D R2=tiny_inkling2/ref_inkling2.json RG=ref_g64/ref_inkling2.json
+  for cap in 1 8; do
+    D=; [ $cap = 8 ] && D=COLI_VK_DENSE=1
+    tier_gate inkling "inkling2 tier f32 cap=$cap" $D SNAP=tiny_inkling2 -- $cap 0 $R2
+    tier_gate inkling "inkling2 tier int4 g64 container cap=$cap" $D SNAP=cont_g64 -- $cap 0 $RG
+    # the float forms on both sides (GQ_EXACT=1, COLI_VK_IDOT=0): the integer ones quantize the
+    # activations, and this small random net turns that noise into other tokens
+    tier_gate inkling "inkling2 tier GGUF Q8_0 cap=$cap" $D GQ_EXACT=1 COLI_VK_IDOT=0 SNAP=ink2_gguf/gg -- $cap 0 ink2_gguf/ref.json
+  done
+  EVICT=1 tier_gate inkling "inkling2 tier, a budget of two experts" COLI_VK_TIER_GB=0.00003 SNAP=cont_g64 -- 8 0 $RG
+  # the CPU's pairs' reads held back (INK_FILL_DELAY_US): none may compute before its expert lands
+  EVICT=1 tier_gate inkling "inkling2 tier, eviction, reads held back" COLI_VK_TIER_GB=0.00003 INK_FILL_DELAY_US=3000 SNAP=cont_g64 -- 8 0 $RG
+  tier_gate inkling "inkling2 tier int4 g64 container cap=4, reads held back" INK_FILL_DELAY_US=3000 SNAP=cont_g64 -- 4 0 $RG
+  # Inkling-2's dense chain (inkling2_chain.h, its line "[VK] inkling2 chain: ..."): every layer
+  # on the device, the routed experts on the host; then prompts only, the state handed to the
+  # CPU's decode and back. Its K/V mirrors float32 (COLI_VK_KV16=0) where a gate holds the logits to
+  # the CPU's within 1e-4: the float16 mirrors round K and V (their reads: tests/test_vk_chain)
+  for cap in 1 8; do
+    CHAINNAME=inkling2 chain_gate inkling "chain inkling2 f32 cap=$cap" 1 COLI_VK_KV16=0 COLI_VK_DENSE=1 SNAP=tiny_inkling2 -- $cap 0 $R2
+    CHAINNAME=inkling2 chain_gate inkling "chain inkling2 int4 g64 container cap=$cap" 1 COLI_VK_KV16=0 COLI_VK_DENSE=1 SNAP=cont_g64 -- $cap 0 $RG
+  done
+  CHAINMODE=2 CHAINNAME=inkling2 chain_gate inkling "chain inkling2 prompts only" 1 COLI_VK_KV16=0 COLI_VK_DENSE=1 SNAP=tiny_inkling2 -- 8 0 $R2
+  # a GGUF's: the attention's matrices and the head as Q8_0 blocks the chain takes up itself;
+  # the block GEMVs' logits against the CPU's float kernels, then the prompt's rows through the
+  # tiled GEMM (its own rounding, 6e-4 here): the same tokens
+  CHAINNAME=inkling2 chain_gate inkling "chain inkling2 GGUF Q8_0 dense" 1 COLI_VK_KV16=0 COLI_VK_DENSE=1 GQ_EXACT=1 COLI_VK_IDOT=0 COLI_VK_CHAIN_GEMM=0 \
+    SNAP=ink2_ggufd/gg -- 8 0 ink2_ggufd/ref.json
+  CHAINNAME=inkling2 chain_gate inkling "chain inkling2 GGUF Q8_0 dense, tiled GEMM" 0 COLI_VK_KV16=0 COLI_VK_DENSE=1 GQ_EXACT=1 COLI_VK_IDOT=0 \
+    SNAP=ink2_ggufd/gg -- 8 0 ink2_ggufd/ref.json
+  # Inkling-2-Mini's loop (tools/make_tiny_inkling2_loop.py, transformers' Inkling2LoopForCausalLM:
+  # tools/oracle-inkling2-loop-requirements.txt): the tier with the layers on the CPU, then the
+  # chain with the passes on the device (their own K/V mirrors and convolution states, the
+  # messages and their gates), and prompts only
+  if $PY -c "import transformers; transformers.Inkling2LoopForCausalLM" 2>/dev/null; then
+    $PY tools/make_tiny_inkling2_loop.py tiny_loop
+    local RL=tiny_loop/ref_inkling2.json
+    for cap in 1 8; do
+      tier_gate inkling "inkling2 loop tier f32 cap=$cap" SNAP=tiny_loop -- $cap 0 $RL
+      CHAINNAME=inkling2 chain_gate inkling "chain inkling2 loop f32 cap=$cap" 1 COLI_VK_KV16=0 COLI_VK_DENSE=1 SNAP=tiny_loop -- $cap 0 $RL
+    done
+    CHAINMODE=2 CHAINNAME=inkling2 chain_gate inkling "chain inkling2 loop prompts only" 1 COLI_VK_KV16=0 COLI_VK_DENSE=1 SNAP=tiny_loop -- 8 0 $RL
+  else
+    echo "  skip: the Inkling-2-Mini loop gates need transformers with Inkling2LoopForCausalLM (tools/oracle-inkling2-loop-requirements.txt)"
+  fi
+  # a tiny Inkling-2-Mini GGUF as UD-Q4_K_XL lays it out (tests/test_gguf_import.py: NVFP4 experts
+  # with their global scales outside the blocks, Q8_0 ones elsewhere): the chain's experts in the
+  # frame (the scales in the table's entries, NVFP4 through the block step) against the CPU's
+  if [ ! -d ink2m_nv/gg ]; then
+    rm -rf ink2m_nv && mkdir ink2m_nv
+    $PY - <<'PY' || fail "gguf-py (pip install gguf) is needed for the Inkling-2-Mini GGUF gate"
+import json, sys
+sys.path.insert(0, "tests")
+from test_gguf_import import write_inkling2_mini_pair
+write_inkling2_mini_pair("ink2m_nv", experts="NVFP4")
+p = [5, 77, 13, 201, 42, 9, 150, 33, 61, 18, 240, 7]
+json.dump({"prompt_ids": p, "full_ids": p + [0] * 16}, open("ink2m_nv/ref.json", "w"))
+PY
+  fi
+  CHAINNAME=inkling2 chain_gate inkling "chain inkling2 loop GGUF NVFP4 experts in the frame" 1 COLI_VK_KV16=0 COLI_VK_DENSE=1 GQ_EXACT=1 COLI_VK_IDOT=0 \
+    COLI_VK_CHAIN_GEMM=0 SNAP=ink2m_nv/gg -- 8 0 ink2m_nv/ref.json
 }
 
 family_inkling_olmoe() {
@@ -948,6 +1059,28 @@ d = [abs(x - y) for x, y in zip(a, b)]
 assert len(a) == len(b) and max(d) <= 2 and sum(t > 0 for t in d) <= len(d) // 1000, (max(d), sum(t > 0 for t in d))
 print(f"OK qwenimage chain picture: {sum(t > 0 for t in d)} of {len(d)} bytes differ from the CPU's, max {max(d)}")
 QIPY
+  # GGUFs (tools/make_qwenimage_gguf_tiny.py: unsloth's layout of the denoiser, K-quant types,
+  # a Qwen3-VL text encoder): the blocks' matrices go up as the file's blocks (fmt 100 + the
+  # ggml type, the chain's block GEMM), the picture against the CPU's
+  $PY tools/make_qwenimage_gguf_tiny.py qwenimage_tiny qwenimage_gguf_tiny
+  rm -rf qwenimage_gguf_tiny/gg
+  $PY tools/gguf_import.py qwenimage_gguf_tiny/dit.gguf qwenimage_gguf_tiny/gg --text-encoder qwenimage_gguf_tiny/te.gguf \
+    --vae qwenimage_tiny
+  COLI_IMG_ACT8=0 ./qwenimage --model qwenimage_gguf_tiny/gg --prompt "a red fox in the snow" \
+    --width 256 --height 256 --steps 2 --seed 1 --out qi-cpu.png
+  COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_IMG_ACT8=0 ./qwenimage --model qwenimage_gguf_tiny/gg --prompt "a red fox in the snow" \
+    --width 256 --height 256 --steps 2 --seed 1 --out qi-vk.png 2> qi-vk-gen.err
+  grep -qa "matrices in the GGUF's blocks" qi-vk-gen.err || { cat qi-vk-gen.err; fail "qwenimage GGUF chain: no matrix kept in the file's blocks"; }
+  grep -qa 'qwenimage chain: [0-9]* steps' qi-vk-gen.err || { cat qi-vk-gen.err; fail "qwenimage GGUF chain: the chain never ran"; }
+  $PY - <<'QIPY'
+import sys; sys.path.insert(0, ".")
+import image_engine as e
+_, _, _, a = e.decode_png(open("qi-cpu.png", "rb").read())
+_, _, _, b = e.decode_png(open("qi-vk.png", "rb").read())
+d = [abs(x - y) for x, y in zip(a, b)]
+assert len(a) == len(b) and max(d) <= 2 and sum(t > 0 for t in d) <= len(d) // 1000, (max(d), sum(t > 0 for t in d))
+print(f"OK qwenimage GGUF chain picture: {sum(t > 0 for t in d)} of {len(d)} bytes differ from the CPU's, max {max(d)}")
+QIPY
 }
 
 family_deepseek() {
@@ -1187,6 +1320,39 @@ PY
 # SiTU-GLU in the latent space), against Moonshot's vendor oracle and the CPU run.
 # K3_IDOT=0 everywhere: the CPU's default int8-activation expert kernel is an
 # approximation the device does not make (the oracle's engine_env sets it too).
+# Hy4-Flash: Tencent's oracle on the tiny model (every format: f32, colibri's int4 g64, a standard GGUF, AngelSlim's)
+# on the CPU, then with the routed experts on the tier and the trunk on the device (the chain off), then every
+# layer on the dense chain (hy4_chain.h, chain_hy4.comp): each format's argmax, a cosine of 0.99999, the prompt
+# in chunks of 1, 3 and 64, the serve protocol; the chain must have run.
+family_hy4() {
+  make hy4_flash VK=1
+  $PY tools/make_hy4_flash_tiny.py --output ./hy4_tiny
+  $PY tests/hy4_flash_oracle_harness.py --binary ./hy4_flash --fixture ./hy4_tiny
+  COLI_VULKAN=1 COLI_VK_CHAIN=0 COLI_VK_TIER_SYNC=1 USAGE_SAVE=0 \
+    $PY tests/hy4_flash_oracle_harness.py --binary ./hy4_flash --fixture ./hy4_tiny
+  COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_TIER_SYNC=1 USAGE_SAVE=0 HY4_EXPECT_LOG="[VK] hy4 chain: on" \
+    $PY tests/hy4_flash_oracle_harness.py --binary ./hy4_flash --fixture ./hy4_tiny
+  COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_TIER=0 USAGE_SAVE=0 HY4_EXPECT_LOG="[VK] hy4 chain: on" \
+    $PY tests/hy4_flash_oracle_harness.py --binary ./hy4_flash --fixture ./hy4_tiny
+}
+
+# Amazon Ergo: the tiny model's tokens against transformers' own (ref.json), as on the CPU, with the
+# chain and the expert tier on the device (the release's MXFP4 experts, relu^2 with no gate), the tier
+# streaming through two slots beside eight residents, the tier with no chain, and the dense matrices alone
+family_ergo() {
+  make ergo VK=1
+  $PY tools/make_ergo_tiny.py --output ./ergo_tiny --force
+  $PY tests/ergo_tiny_harness.py --binary ./ergo --fixture ./ergo_tiny
+  COLI_VULKAN=1 USAGE_SAVE=0 ERGO_EXPECT_LOG="[ergo] Vulkan chain: steps" \
+    $PY tests/ergo_tiny_harness.py --binary ./ergo --fixture ./ergo_tiny
+  COLI_VULKAN=1 USAGE_SAVE=0 ERGO_GPU_EXPERT_GB=0.0005 ERGO_VK_STREAM_SLOTS=2 ERGO_EXPECT_LOG="[ergo] Vulkan expert tier:" \
+    $PY tests/ergo_tiny_harness.py --binary ./ergo --fixture ./ergo_tiny
+  COLI_VULKAN=1 USAGE_SAVE=0 ERGO_VK_CHAIN=0 ERGO_EXPECT_LOG="[ergo] Vulkan expert tier:" \
+    $PY tests/ergo_tiny_harness.py --binary ./ergo --fixture ./ergo_tiny
+  COLI_VULKAN=1 USAGE_SAVE=0 ERGO_VK_CHAIN=0 ERGO_GPU_EXPERTS=0 ERGO_EXPECT_LOG="[ergo] Vulkan: 17 of 17 dense matrices on the card" \
+    $PY tests/ergo_tiny_harness.py --binary ./ergo --fixture ./ergo_tiny
+}
+
 family_kimi() {
   make kimi_k3 VK=1
   $PY tools/make_kimi_k3_tiny.py --output ./kimi_k3_tiny --force
@@ -1451,6 +1617,10 @@ family_mimo_chain() {
   # mirrors), compared bit for bit with a cold engine: the per-row GEMV and no tier, so
   # a resumed prompt's rows get the bits of the same rows computed cold
   COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_TIER=0 COLI_VK_GEMM_MIN_S=0 COLI_VK_ATTN_BLOCK=0 $PY -m unittest tests.test_mimo_prefix_serve
+  # the prefix store on the chain: a new conversation on the same system prompt, a conversation back
+  # after another system prompt took the slot; the logits of a fresh read on the same chain
+  MIMO_PS_BACKEND=vulkan $PY -m unittest tests.test_mimo_prefix_store || fail "chain mimo: the prefix store"
+  echo "OK chain mimo the prefix store: a stored prefix's logits a fresh read's, the same top five within 1e-3"
   # a serve session against the CPU's, frame for frame, in both modes and with the
   # device lost mid-session. The fixture's logits run to 300 (its head is scaled for wide
   # greedy margins), so its logprobs compare within 1e-3: about 3e-6 of the largest logit
@@ -1719,14 +1889,14 @@ chain_count() {
   n=$(sed -n "s/^\[VK\] $1 chain: \([0-9][0-9]*\) forwards.*/\1/p" "$2" | tail -1)
   echo "${n:-0}"
 }
-logits_close() {  # <cpu.f32> <vk.f32>: max |diff| within 1e-4 of the largest |logit|
-  $PY - "$1" "$2" <<'PY'
-import array, sys
+logits_close() {  # <cpu.f32> <vk.f32>: max |diff| within 1e-4 (LOGITS_TOL) of the largest |logit|
+  LOGITS_TOL=${LOGITS_TOL:-1e-4} $PY - "$1" "$2" <<'PY'
+import array, os, sys
 a = array.array("f", open(sys.argv[1], "rb").read()); b = array.array("f", open(sys.argv[2], "rb").read())
 d = max(abs(x - y) for x, y in zip(a, b)) if a and len(a) == len(b) else float("inf")
 m = max(abs(x) for x in a) if a else 0.0
 print(f"max |logit diff| {d:.2e} of {m:.2e}")
-sys.exit(0 if d <= 1e-4 * m else 1)
+sys.exit(0 if d <= float(os.environ["LOGITS_TOL"]) * m else 1)
 PY
 }
 chain_gate() {  # <engine> <tag> <tol 0|1> <env...> -- <argv...>   (CPUENV: the CPU arm's own settings)
@@ -1738,10 +1908,10 @@ chain_gate() {  # <engine> <tag> <tol 0|1> <env...> -- <argv...>   (CPUENV: the 
   env "${envs[@]}" DUMP=vk.f32 COLI_USAGE=chain.usage COLI_VK_TIER_SYNC=1 COLI_VULKAN=1 COLI_VK_CHAIN=${CHAINMODE:-1} \
     ./"$eng" "$@" > vk.log 2>&1 || { [ $rc_cpu != 0 ] || { cat vk.log; fail "$tag: the chain misses the oracle the CPU passes"; }; }
   same_tokens cpu.log vk.log "$tag"
-  [ "$(chain_count "$eng" vk.log)" -gt 0 ] || { cat vk.log; fail "$tag: the chain never ran"; }
+  [ "$(chain_count "${CHAINNAME:-$eng}" vk.log)" -gt 0 ] || { cat vk.log; fail "$tag: the chain never ran"; }
   local lg=""
   if [ "$tol" = 1 ]; then lg=$(logits_close cpu.f32 vk.f32) || { echo "$lg"; fail "$tag: logits"; }; lg=", $lg"; fi
-  echo "OK $tag: tokens = CPU$lg, $(chain_count "$eng" vk.log) chain forwards"
+  echo "OK $tag: tokens = CPU$lg, $(chain_count "${CHAINNAME:-$eng}" vk.log) chain forwards"
 }
 
 # dmoe_gate <engine> <tag> all|some|rows|none <env...> -- <argv...>: chain_gate, and how many
@@ -1763,6 +1933,36 @@ dmoe_gate() {
     *) [ "${n:-0}" = 0 ] ;;
   esac || { cat vk.log; fail "$tag: ${n:-?} layer steps in the frame (${c:-?} a prompt chunk's), ${h:-?} ms of routed experts on the host (wanted $want)"; }
   echo "OK $tag: ${n:-0} layer steps with the routed experts in the frame (${c:-0} a prompt chunk's), ${h:-?} ms of routed experts on the host"
+}
+
+# sync_gate <engine> <tag> <env...> -- <argv...>: the chain's run under the Khronos validation
+# layer with its synchronization check (vulkan-validationlayers; said and skipped without it):
+# a hazard, or an event or barrier the specification forbids, fails. Lavapipe runs every
+# command in order and an NVIDIA card waits around an event, so neither shows a barrier that
+# is missing; the check sees it on any device (#2583: a hybrid step's sum read the experts'
+# rows with none, and a Radeon RX 9060 XT's answers fell into repetition). The device's
+# objects left at exit (VUID-vkDestroyDevice-device-05137) are not what it is for. Nor is
+# VUID-vkSetEvent-event-09543 (layers from 1.4 on), counted and said but not failed: the
+# specification now wants a host's event set before the frame that waits on it is submitted,
+# and a hybrid step sets it from the CPU while the frame runs, by design; a timeline
+# semaphore between two submits is the form it allows, a change of the chain's frames.
+sync_gate() {
+  local eng=$1 tag=$2; shift 2
+  local envs=(); while [ "$1" != "--" ]; do envs+=("$1"); shift; done; shift
+  rm -f chain.usage
+  env "${envs[@]}" VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation VK_LOADER_DEBUG=layer \
+    VK_KHRONOS_VALIDATION_VALIDATE_SYNC=true VK_KHRONOS_VALIDATION_REPORT_FLAGS=error \
+    VK_KHRONOS_VALIDATION_DUPLICATE_MESSAGE_LIMIT=100000 \
+    COLI_USAGE=chain.usage COLI_VK_TIER_SYNC=1 COLI_VULKAN=1 COLI_VK_CHAIN=1 ./"$eng" "$@" > vk.log 2>&1 || true
+  if ! grep -aq "Loading layer library libVkLayer_khronos_validation" vk.log; then
+    echo "SKIP $tag: no Khronos validation layer (apt install vulkan-validationlayers)"; return 0
+  fi
+  local bad known
+  known="^VUID-vkDestroyDevice-device-05137$|^VUID-vkSetEvent-event-09543$"
+  bad=$(grep -aoE "SYNC-HAZARD-[A-Z_-]+|VUID-[A-Za-z0-9_-]+" vk.log | grep -vE "$known" | sort | uniq -c || true)
+  [ -z "$bad" ] || { grep -aE "SYNC-HAZARD-|Hazard |VUID-" vk.log | grep -vE "vkDestroyDevice|VUID-vkSetEvent-event-09543" | head -20 || true; echo "$bad"; fail "$tag: the validation layer's synchronization check"; }
+  local late; late=$(grep -ac "VUID-vkSetEvent-event-09543" vk.log || true)
+  echo "OK $tag: no synchronization error (${late:-0} host event sets while their frame is pending, VUID-vkSetEvent-event-09543)"
 }
 
 # lost_gate <engine> <tag> <frame> <env...> -- <argv...>: the device "lost" at the given
@@ -1827,6 +2027,35 @@ qwen36_gguf_chain_gates() {
   grep -q "host pool on, [1-9].* of RAM left for the KV and state the engine allocates later" vk.log ||
     { cat vk.log; fail "chain qwen36 GGUF hybrid: the host pool left no room for the KV cache"; }
   grep -q "hybrid layer steps\( ([^)]*)\)\{0,1\}, [1-9][0-9]* host pool pairs on the CPU" vk.log || { cat vk.log; fail "chain qwen36 GGUF hybrid: no pair on the CPU"; }
+  # the same steps under the validation layer: the events' barriers (vk_chain.c vkc_ev_signal,
+  # vkc_ev_wait) order the device's work around the host's
+  sync_gate qwen36 "chain qwen36 GGUF hybrid, synchronization" GQ_EXACT=1 COLI_VK_TIER_GB=0.0004 \
+    COLI_VK_TIER_HOST=1 SNAP=qwen36_gguf_tiny -- 8 8 qwen36_gguf_tiny/ref.json
+  grep -q "hybrid layer steps (in the frame, on events), [1-9]" vk.log || { cat vk.log; fail "chain qwen36 GGUF hybrid, synchronization: no step on events"; }
+  # a driver that lets a frame through the event the host sets while it runs (#2583: the
+  # specification wants it set before the frame is submitted, VUID-vkSetEvent-event-09543, and a
+  # Radeon on AMD's own driver answered in loops): COLI_VK_TEST_EV_NOWAIT=1 drops the waits, the
+  # probe at the chain's start sees it, and the steps run on the timelines with the CPU's tokens.
+  # Without the probe the same run reads the host's rows before they are written (other tokens).
+  CPUENV=GQ_EXACT=1 dmoe_gate qwen36 "chain qwen36 GGUF hybrid, a driver that does not hold the frame" all GQ_EXACT=1 \
+    COLI_VK_TIER_GB=0.0004 COLI_VK_TIER_HOST=1 COLI_VK_TEST_EV_NOWAIT=1 SNAP=qwen36_gguf_tiny -- 8 8 qwen36_gguf_tiny/ref.json
+  grep -q "does not hold a frame at an event the host sets while it runs" vk.log ||
+    { cat vk.log; fail "chain qwen36 GGUF hybrid: the probe did not see the frame pass the event"; }
+  grep -q "hybrid layer steps (frames A/B/C, by timelines), [1-9]" vk.log ||
+    { cat vk.log; fail "chain qwen36 GGUF hybrid: the steps stayed on the events the frame does not wait for"; }
+  # AMD's own driver leaves the events off unprobed (#2583: a Radeon RX 9060 XT on it answered in
+  # loops with them and soundly without; COLI_VK_TEST_AMD_OWN=1 takes any driver for it): the
+  # steps on the timelines with the CPU's tokens, and COLI_VK_HYBRID_EVENTS=1 the events again
+  CPUENV=GQ_EXACT=1 dmoe_gate qwen36 "chain qwen36 GGUF hybrid, AMD's own driver" all GQ_EXACT=1 \
+    COLI_VK_TIER_GB=0.0004 COLI_VK_TIER_HOST=1 COLI_VK_TEST_AMD_OWN=1 SNAP=qwen36_gguf_tiny -- 8 8 qwen36_gguf_tiny/ref.json
+  grep -q "the hybrid steps run on the timelines on AMD's own driver" vk.log ||
+    { cat vk.log; fail "chain qwen36 GGUF hybrid: AMD's own driver kept the events"; }
+  grep -q "hybrid layer steps (frames A/B/C, by timelines), [1-9]" vk.log ||
+    { cat vk.log; fail "chain qwen36 GGUF hybrid: no step on the timelines on AMD's own driver"; }
+  CPUENV=GQ_EXACT=1 dmoe_gate qwen36 "chain qwen36 GGUF hybrid, AMD's own driver, the events asked for" all GQ_EXACT=1 \
+    COLI_VK_TIER_GB=0.0004 COLI_VK_TIER_HOST=1 COLI_VK_TEST_AMD_OWN=1 COLI_VK_HYBRID_EVENTS=1 SNAP=qwen36_gguf_tiny -- 8 8 qwen36_gguf_tiny/ref.json
+  grep -q "hybrid layer steps (in the frame, on events), [1-9]" vk.log ||
+    { cat vk.log; fail "chain qwen36 GGUF hybrid: COLI_VK_HYBRID_EVENTS=1 did not bring the events back"; }
   # the host pool within the driver's heap for it (#2314: Windows leaves about half the RAM,
   # and the blocks past it were refused): a heap whose room past the 2 GiB the staging keeps
   # holds a few experts, the pool takes those, the engine's cache keeps the rest (and so the
@@ -1938,17 +2167,19 @@ family_qwen_chain() {
     COLI_USAGE=$PWD/chain.usage $PY -m unittest tests.test_qwen36_vision_serve
   # the routed experts in the frame (vk_dmoe.h): every layer's (the warm start fills the
   # tier), some layers' (a budget of 60 experts of 64, filled round the layers: four whole,
-  # the rest on the host, an eviction that changes the table mid-run), none
+  # the rest on the host, an eviction that changes the table mid-run), none. The budget holds
+  # 118 experts with no streaming slots: COLI_VK_TIER_STREAM_SLOTS asks for them, and they take
+  # half of it as when every expert did not fit (unasked, the residents would take all 64)
   dmoe_gate qwen36 "chain qwen36 the routed experts in the frame" all COLI_DENSE_I8=0 SNAP=qwen36_tiny_c -- 8 8 qwen36_tiny/ref_full.json
-  dmoe_gate qwen36 "chain qwen36 the routed experts in the frame, some layers" some COLI_VK_TIER_GB=0.00077 COLI_DENSE_I8=0 \
-    SNAP=qwen36_tiny_c -- 8 8 qwen36_tiny/ref_full.json
+  dmoe_gate qwen36 "chain qwen36 the routed experts in the frame, some layers" some COLI_VK_TIER_GB=0.00077 \
+    COLI_VK_TIER_STREAM_SLOTS=64 COLI_DENSE_I8=0 SNAP=qwen36_tiny_c -- 8 8 qwen36_tiny/ref_full.json
   dmoe_gate qwen36 "chain qwen36 the host's routing (COLI_VK_CHAIN_MOE=0)" none COLI_VK_CHAIN_MOE=0 COLI_DENSE_I8=0 \
     SNAP=qwen36_tiny_c -- 8 8 qwen36_tiny/ref_full.json
   # the same budget with the host pool (COLI_VK_TIER_HOST=1: on a device that shares the
   # host's RAM too): the experts the device leaves in system RAM the CPU computes in place
   # (the hybrid frame, its float form: GQ_EXACT=1, which the CPU run's int4 does not read),
   # every layer's routed experts in the frame again
-  dmoe_gate qwen36 "chain qwen36 the host pool" all COLI_VK_TIER_GB=0.00077 COLI_VK_TIER_HOST=1 GQ_EXACT=1 COLI_DENSE_I8=0 \
+  dmoe_gate qwen36 "chain qwen36 the host pool" all COLI_VK_TIER_GB=0.00077 COLI_VK_TIER_STREAM_SLOTS=64 COLI_VK_TIER_HOST=1 GQ_EXACT=1 COLI_DENSE_I8=0 \
     SNAP=qwen36_tiny_c -- 8 8 qwen36_tiny/ref_full.json
   grep -q "host pool on, [1-9]" vk.log || { cat vk.log; fail "chain qwen36 the host pool: no expert in the host pool"; }
   grep -q "hybrid layer steps\( ([^)]*)\)\{0,1\}, [1-9][0-9]* host pool pairs on the CPU" vk.log || { cat vk.log; fail "chain qwen36 the host pool: no int4 pair on the CPU"; }
@@ -1977,9 +2208,30 @@ family_qwen_chain() {
     CHAIN_SERVE_SLOTS=$n CHAIN_SERVE_PAIRS=1 CHAIN_SERVE_EXPECT='decode steps of several conversations in the chain \([0-9]* rows, [1-9]' \
       $PY tests/vulkan_chain_serve.py ./qwen36 qwen36_tiny_c COLI_DENSE_I8=0 KV_SLOTS=$n
   done
-  # one conversation past the places' first 2048 rows: its mirrors grow, the others' stay
+  # The mirrors that grow and shrink with a conversation (COLI_KV_PLAN=0; planned, the default above, they take the
+  # whole context at the first and keep it). One conversation past the places' first 2048 rows: its mirrors grow,
+  # the others' stay
   CHAIN_SERVE_SLOTS=2 CHAIN_SERVE_PAIRS=1 CHAIN_SERVE_LONG=2600 CHAIN_SERVE_EXPECT='decode steps of several conversations in the chain \([0-9]* rows, [1-9]' \
-    $PY tests/vulkan_chain_serve.py ./qwen36 qwen36_tiny_c COLI_DENSE_I8=0 KV_SLOTS=2
+    $PY tests/vulkan_chain_serve.py ./qwen36 qwen36_tiny_c COLI_DENSE_I8=0 KV_SLOTS=2 COLI_KV_PLAN=0
+  # one slot: a conversation past twice the mirror's start, then shorter ones: the mirror cut to
+  # them, what it held past that back to the expert tier (#2733)
+  CHAIN_SERVE_LONG=17000 CHAIN_SERVE_EXPECT='KV mirror cut to a shorter conversation [1-9]' \
+    $PY tests/vulkan_chain_serve.py ./qwen36 qwen36_tiny_c COLI_DENSE_I8=0 Q36_MAXT=32768 COLI_KV_PLAN=0
+  # a long conversation, then shorter ones in its slot: the place's mirrors cut to them, what they
+  # held past that back to the expert tier (#2733)
+  CHAIN_SERVE_SLOTS=2 CHAIN_SERVE_PAIRS=1 CHAIN_SERVE_LONG=4500 CHAIN_SERVE_LONG_ONCE=1 \
+    CHAIN_SERVE_EXPECT="[1-9][0-9]* places' mirrors cut to a shorter conversation" \
+    $PY tests/vulkan_chain_serve.py ./qwen36 qwen36_tiny_c COLI_DENSE_I8=0 KV_SLOTS=2 COLI_KV_PLAN=0
+  # a place that cannot grow (COLI_VK_TEST_CONV_ROOM_MB=0: no room past the first 2048 rows): the
+  # places close, and the next conversation that enters opens them again (#2733); the text the CPU's
+  CHAIN_SERVE_SLOTS=2 CHAIN_SERVE_PAIRS=1 CHAIN_SERVE_LONG=2600 CHAIN_SERVE_EXPECT='places open again' \
+    $PY tests/vulkan_chain_serve.py ./qwen36 qwen36_tiny_c COLI_DENSE_I8=0 KV_SLOTS=2 COLI_VK_TEST_CONV_ROOM_MB=0 COLI_KV_PLAN=0
+  # planned: a conversation past 17000 positions on a 32768 slot, then shorter ones, the text the CPU's, the mirror
+  # never cut (it was the whole context from the first)
+  CHAIN_SERVE_LONG=17000 $PY tests/vulkan_chain_serve.py ./qwen36 qwen36_tiny_c COLI_DENSE_I8=0 Q36_MAXT=32768
+  # the prefix store on the chain: a new conversation on the same system prompt, a conversation back
+  # after another, two slots; the logits of a fresh read on the same chain (the rows go up again)
+  QWEN36_TINY=qwen36_tiny_c QWEN36_PS_BACKEND=vulkan $PY -m unittest tests.test_qwen36_prefix_store
   for k in 0 1; do
     CHAIN_SERVE_SLOTS=3 CHAIN_SERVE_PAIRS=1 CHAIN_SERVE_EXPECT='on the device, [1-9][0-9]* handed over' \
       $PY tests/vulkan_chain_serve.py ./qwen36 qwen36_tiny_c COLI_DENSE_I8=0 KV_SLOTS=3 COLI_VK_CHAIN_MUX=$k
@@ -2011,15 +2263,17 @@ family_qwen_chain() {
   chain_gate qwen38 "chain qwen38 tier off" 1 OMP_NUM_THREADS=2 COLI_VK_TIER=0 SNAP=qwen38_tiny -- 4 8 qwen38_tiny/ref.json
   chain_gate qwen38 "chain qwen38 prefill in chunks of 3" 1 OMP_NUM_THREADS=2 COLI_VK_CHAIN_ROWS=3 SNAP=qwen38_tiny -- 4 8 qwen38_tiny/ref.json
   # a prompt layer by layer (q38c_forward_lm; forced here, where no expert stages): the
-  # CPU's tokens, and bit for bit the logits of the same chunks run chunk by chunk
-  V38LW="OMP_NUM_THREADS=2 COLI_VK_TIER_HOST=1 COLI_VK_TIER_GB=0.00005 COLI_VK_CHAIN_ROWS=3 SNAP=qwen38_tiny"
+  # CPU's tokens, and bit for bit the logits of the same chunks run chunk by chunk. The budget
+  # holds every expert: the streaming slots asked for (COLI_VK_TIER_STREAM_SLOTS) take half of
+  # it, so some stay in the host pool as the layer-by-layer path wants
+  V38LW="OMP_NUM_THREADS=2 COLI_VK_TIER_HOST=1 COLI_VK_TIER_GB=0.00005 COLI_VK_TIER_STREAM_SLOTS=64 COLI_VK_CHAIN_ROWS=3 SNAP=qwen38_tiny"
   chain_gate qwen38 "chain qwen38 a prompt layer by layer" 1 $V38LW COLI_VK_CHAIN_LAYERWISE=1 -- 4 8 qwen38_tiny/ref.json
   grep -q "prompts layer by layer" vk.log || { cat vk.log; fail "chain qwen38 a prompt layer by layer: it ran chunk by chunk"; }
   cp vk.f32 lw.f32
   chain_gate qwen38 "chain qwen38 the same prompt chunk by chunk" 1 $V38LW COLI_VK_CHAIN_LAYERWISE=0 -- 4 8 qwen38_tiny/ref.json
   cmp -s lw.f32 vk.f32 || fail "chain qwen38 a prompt layer by layer: other logits than chunk by chunk"
   # one row a chunk, four a segment: the 5-token prompt in two segments, the same logits again
-  V38LW1="OMP_NUM_THREADS=2 COLI_VK_TIER_HOST=1 COLI_VK_TIER_GB=0.00005 COLI_VK_CHAIN_ROWS=1 COLI_VK_CHAIN_LAYERWISE_ROWS=4 SNAP=qwen38_tiny"
+  V38LW1="OMP_NUM_THREADS=2 COLI_VK_TIER_HOST=1 COLI_VK_TIER_GB=0.00005 COLI_VK_TIER_STREAM_SLOTS=64 COLI_VK_CHAIN_ROWS=1 COLI_VK_CHAIN_LAYERWISE_ROWS=4 SNAP=qwen38_tiny"
   chain_gate qwen38 "chain qwen38 a prompt layer by layer in two segments" 1 $V38LW1 COLI_VK_CHAIN_LAYERWISE=1 -- 4 8 qwen38_tiny/ref.json
   grep -q "prompts layer by layer" vk.log || { cat vk.log; fail "chain qwen38 a prompt layer by layer in two segments: it ran chunk by chunk"; }
   cp vk.f32 lw.f32
@@ -2034,6 +2288,23 @@ family_qwen_chain() {
   for fx in qwen38_tiny_mtp qwen38_tiny_fp8_mtp qwen38_tiny_int4_mtp; do for f in "" reject accept mixed; do
     chain_gate qwen38 "chain qwen38 MTP $fx ${f:-drafting}" 1 OMP_NUM_THREADS=2 Q38_MTP=1 Q38_MTP_FORCE=$f SNAP=$fx -- 2 8 $fx/ref.json
   done; done
+  # a prompt layer by layer with the MTP head, which wants the rows' final streams back: the
+  # logits and the head's drafts (made from those streams) of the same prompt chunk by chunk
+  V38LWM="OMP_NUM_THREADS=2 COLI_VK_TIER_HOST=1 COLI_VK_TIER_GB=0.00005 COLI_VK_TIER_STREAM_SLOTS=64 COLI_VK_CHAIN_ROWS=3 Q38_MTP=1 SNAP=qwen38_tiny_mtp"
+  chain_gate qwen38 "chain qwen38 MTP, a prompt layer by layer" 1 $V38LWM COLI_VK_CHAIN_LAYERWISE=1 -- 2 8 qwen38_tiny_mtp/ref.json
+  grep -q "prompts layer by layer" vk.log || { cat vk.log; fail "chain qwen38 MTP, a prompt layer by layer: it ran chunk by chunk"; }
+  cp vk.f32 lw.f32; grep -a "^\[qwen38 MTP\] .*acceptance" vk.log > lw.mtp
+  [ -s lw.mtp ] || { cat vk.log; fail "chain qwen38 MTP, a prompt layer by layer: no MTP report"; }
+  chain_gate qwen38 "chain qwen38 MTP, the same prompt chunk by chunk" 1 $V38LWM COLI_VK_CHAIN_LAYERWISE=0 -- 2 8 qwen38_tiny_mtp/ref.json
+  cmp -s lw.f32 vk.f32 || fail "chain qwen38 MTP, a prompt layer by layer: other logits than chunk by chunk"
+  grep -a "^\[qwen38 MTP\] .*acceptance" vk.log | cmp -s - lw.mtp || { cat lw.mtp; fail "chain qwen38 MTP, a prompt layer by layer: other drafts than chunk by chunk"; }
+  # the prefix store on the chain: a new conversation on the same system prompt, a conversation back
+  # after another system prompt took the slot, two slots, the MTP head on; the logits of a fresh read
+  # on the same chain (the rows go up again)
+  $PY tools/make_edge_tiny_tokenizer.py --vocab-size 64 ./qwen38_tiny
+  QWEN38_TINY=qwen38_tiny QWEN38_TINY_MTP=qwen38_tiny_mtp QWEN38_PS_BACKEND=vulkan $PY -m unittest tests.test_qwen38_prefix_store ||
+    fail "chain qwen38: the prefix store"
+  echo "OK chain qwen38 the prefix store: a stored prefix's logits a fresh read's, the same top five within 1e-4"
   # the device lost mid-decode, once between steps and once inside an MTP verify
   dmoe_gate qwen38 "chain qwen38 the routed experts in the frame" all OMP_NUM_THREADS=2 SNAP=qwen38_tiny -- 4 8 qwen38_tiny/ref.json
   dmoe_gate qwen38 "chain qwen38 the host's routing (COLI_VK_CHAIN_MOE=0)" none COLI_VK_CHAIN_MOE=0 OMP_NUM_THREADS=2 \
@@ -2123,7 +2394,7 @@ spec_fixtures() {
   $PY tools/make_qwen38_tiny.py --out qwen38_tiny_mtp --mtp
   $PY tools/make_edge_tiny_tokenizer.py --vocab-size 64 ./qwen38_tiny_mtp   # serve speaks text
   $PY tools/make_qwen38_tiny.py --out qwen38_tiny_int4_mtp --fp8-experts --int4-experts --expert-gain 3 --mtp
-  make qwen36-tiny-v128-generate
+  make -j1 qwen36-tiny-v128-generate
 }
 family_qwen_spec() {
   make qwen36 qwen38 tests/test_spec_draft VK=1
@@ -2142,7 +2413,7 @@ family_qwen_spec() {
   # device (one frame a draft), every depth's tokens and last logits those of plain decoding
   # in the same chain, serve with prefix reuse and pins. Its draft logits against the
   # reference within the device's roundings (make qwen36-tiny-mtp-check holds the CPU's to 1e-6).
-  make qwen36-tiny-mtp-generate
+  make -j1 qwen36-tiny-mtp-generate
   $PY tests/qwen36_mtp_harness.py --engine ./qwen36 --source ./qwen36_tiny_mtp --model ./qwen36_tiny_mtp_i8 \
     --model ./qwen36_tiny_mtp_i4 --quick --device --head-tol 2e-2 $chain
   # A six-row verify crosses several one-row KV chunks. Rollback must lower both
@@ -2162,7 +2433,7 @@ family_qwen_spec() {
       Q38_MTP_FORCE=$f SNAP=qwen38_tiny_mtp -- 2 8 qwen38_tiny_mtp/ref.json
     # the head's layer, its mixer and the drafts' logits on the device (q38c_mtp_rows), the
     # CPU arm's from its own: the same tokens
-    grep -q "MTP head rows and [1-9][0-9]* drafts' logits here" vk.log ||
+    grep -qE "MTP head rows( \([^)]*\))? and [1-9][0-9]* drafts' logits here" vk.log ||
       { cat vk.log; fail "spec chain qwen38 MTP depth 3 $f: the head's rows and drafts not on the device"; }
     # Q38_MTP_CHAIN=0: the head's layer on the CPU, the drafts' logits still from the chain's
     # lm_head (q38c_draft_logits)
@@ -2442,8 +2713,13 @@ family_inkling_olmoe_chain() {
   # the tier's GEMM once, so the tier keeps every expert below it here.)
   COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_TIER_SYNC=1 COLI_VK_TIER_BALANCE=0 COLI_VK_ATTN_BLOCK=0 INKLING_TINY=tiny_inkling \
     $PY -m unittest tests.test_inkling_prefix_serve tests.test_inkling_dashboard_hits
+  # the prefix store on the chain: the logits of a fresh read on the same chain, within 1e-4
+  INKLING_TINY=tiny_inkling INK_PS_BACKEND=vulkan $PY -m unittest tests.test_inkling_prefix_store ||
+    fail "chain inkling: the prefix store"
   COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_TIER_SYNC=1 COLI_VK_TIER_BALANCE=0 COLI_VK_ATTN_BLOCK=0 COLI_VK_TIER_GEMM_ROWS=1000 \
     OLMOE_TINY=olmoe_tiny_c $PY -m unittest tests.test_olmoe_prefix_serve tests.test_olmoe_dashboard_hits tests.test_brio_serve
+  OLMOE_TINY=olmoe_tiny_c OLMOE_PS_BACKEND=vulkan $PY -m unittest tests.test_olmoe_prefix_store ||
+    fail "chain olmoe: the prefix store"
 }
 
 # inkling's and olmoe's chain under ASan and UBSan: memory safety is the gate (a
@@ -2654,8 +2930,10 @@ family_glm_chain() {
   CHAIN_MUX_STEPS=0 $PY tests/vulkan_chain_mux.py ./colibri glm_tiny_serve 3 SERVE_BATCH=1 IDOT=0 COLI_VK_CHAIN_MUX=0
   rm -f mux.log chain-mux.usage
 
-  # glm53
+  # glm53. Its MLA latent mirror in float32 (COLI_VK_KV16=0) for the gates against the CPU's bits; the float16 one
+  # (the default) after them, within 1e-3
   local ids bits
+  local -x COLI_VK_KV16=0
   ids=$($PY -c "print(','.join(str((i*37+5)%120+2) for i in range(100)))")
   mla_gate glm53 "chain glm53 decode" 1 GLM53_BITS=32 -- --model glm53_stream-i4 --ids 5,7,9,11,13,17,19,23 --greedy 8
   for bits in 32 8 4; do
@@ -2674,12 +2952,43 @@ family_glm_chain() {
   CHAIN_SERVE_DIALECT=numeric $PY tests/vulkan_chain_serve.py ./glm53 glm53_serve GLM53_BITS=32
   CHAIN_SERVE_DIALECT=numeric $PY tests/vulkan_chain_serve.py ./glm53 glm53_serve GLM53_BITS=4 COLI_VK_CHAIN_ROWS=3
   CHAIN_SERVE_SLOTS=2 CHAIN_SERVE_DIALECT=numeric $PY tests/vulkan_chain_serve.py ./glm53 glm53_serve GLM53_BITS=32 KV_SLOTS=2
+  # several conversations at once (serve_mux, KV_SLOTS > 1): a decode step of each in turn, every request's frames the
+  # ones it gets alone, on the CPU and on the chain with each session's state in a place of its own (and handed over
+  # as before with the mirrors unplanned); two at once through the chain, every frame the CPU's
+  local placed='glm53 chain: KV_SLOTS=[0-9]*: [1-9][0-9]* sessions. state on the device'
+  MUX_IDS=numeric $PY tests/serve_mux_check.py ./glm53 glm53_serve 4 GLM53_BITS=32 || fail "mux glm53 4 slots, the CPU"
+  MUX_IDS=numeric MUX_LONG=3 $PY tests/serve_mux_check.py ./glm53 glm53_serve 3 GLM53_BITS=32 || fail "mux glm53 3 slots, long prompts"
+  MUX_IDS=numeric MUX_TOL=1e-4 MUX_EXPECT="$placed" $PY tests/serve_mux_check.py ./glm53 glm53_serve 4 GLM53_BITS=32 COLI_VULKAN=1 COLI_VK_CHAIN=1 ||
+    fail "mux glm53 4 slots, the chain's places"
+  # the places with the float16 latent (the default; the family keeps float32 against the CPU): each request together
+  # as it is alone, both on the chain
+  MUX_IDS=numeric MUX_TOL=1e-4 MUX_EXPECT="$placed" $PY tests/serve_mux_check.py ./glm53 glm53_serve 4 GLM53_BITS=32 COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_KV16=1 ||
+    fail "mux glm53 4 slots, the chain's places, float16 latent"
+  MUX_IDS=numeric MUX_TOL=1e-4 $PY tests/serve_mux_check.py ./glm53 glm53_serve 4 GLM53_BITS=32 COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_KV_PLAN=0 ||
+    fail "mux glm53 4 slots, the chain handed over"
+  CHAIN_SERVE_SLOTS=2 CHAIN_SERVE_PAIRS=1 CHAIN_SERVE_DIALECT=numeric $PY tests/vulkan_chain_serve.py ./glm53 glm53_serve GLM53_BITS=32 KV_SLOTS=2
   COLI_VK_CHAIN=2 CHAIN_SERVE_DIALECT=numeric $PY tests/vulkan_chain_serve.py ./glm53 glm53_serve GLM53_BITS=32
+  # the latent mirror in float16 (COLI_VK_KV16, the default): the device reads each position's latent rounded to
+  # the nearest half (the host's stays float32, a host row uploaded rounds the same way), the tokens the CPU's and
+  # the logits within 1e-3 of the largest (the float32 mirror's within 1e-6 above)
+  LOGITS_TOL=1e-3 mla_gate glm53 "chain glm53 decode, float16 latent" 1 COLI_VK_KV16=1 GLM53_BITS=32 -- --model glm53_stream-i4 --ids 5,7,9,11,13,17,19,23 --greedy 8
+  grep -q "latent mirror in float16" vk.log || { cat vk.log; fail "chain glm53 float16 latent: the mirror is not float16"; }
+  LOGITS_TOL=1e-3 mla_gate glm53 "chain glm53 100-token prompt, float16 latent, chain chunks of 3" 1 COLI_VK_KV16=1 GLM53_BITS=4 COLI_VK_CHAIN_ROWS=3 -- --model glm53_stream-i4 --ids $ids --greedy 4
+  LOGITS_TOL=1e-3 mla_gate glm53 "chain glm53 an image, float16 latent" 1 COLI_VK_KV16=1 GLM53_BITS=32 -- --model glm53_mm_tiny --ids 103,117,268,268,268,268,120,121 --patches glm53_mm_tiny/patches.f32 --grid 4x4 --greedy 4
+  FAULT_BACK=7 REBUILD=1 LOGITS_TOL=1e-3 mla_gate glm53 "chain glm53 float16 latent, device lost" 1 COLI_VK_KV16=1 GLM53_BITS=32 GLM53_PREFILL_CHUNK=16 -- --model glm53_stream-i4 --ids $ids --greedy 6
+  CHAIN_SERVE_TOL=2e-3 CHAIN_SERVE_DIALECT=numeric $PY tests/vulkan_chain_serve.py ./glm53 glm53_serve GLM53_BITS=32 COLI_VK_KV16=1
+  CHAIN_SERVE_TOL=2e-3 CHAIN_SERVE_SLOTS=2 CHAIN_SERVE_DIALECT=numeric $PY tests/vulkan_chain_serve.py ./glm53 glm53_serve GLM53_BITS=32 KV_SLOTS=2 COLI_VK_KV16=1
+  # the prefix store on the chain: a new conversation on the same system prompt, a conversation back
+  # after another system prompt took the slot, two slots; the logits of a fresh read on the same chain
+  COLI_VK_KV16=1 COLI_GLM53_FIXTURE=glm53_stream-i4 GLM53_PS_BACKEND=vulkan $PY -m unittest tests.test_glm53_prefix_store ||
+    fail "chain glm53: the prefix store"
+  echo "OK chain glm53 the prefix store: a stored prefix's logits a fresh read's, the same top five within 1e-4"
   # a pin restored over rows another branch rewrote: the KDA state goes up from the pin,
   # the MLA rows' watermark comes down (the tier off and the scores within 1e-5: two
   # engine processes, see vulkan_partial_glm.sh; the per-row GEMV for every prompt
   # length, so a cold prompt and a short resumed tail take the same kernels)
   COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_GEMM_MIN_S=0 COLI_USAGE=$PWD/chain.usage COLI_VK_TIER=0 $PY tests/glm53_pin_branch_harness.py --binary ./glm53 --fixture glm53_mm_tiny --tol 1e-5
+  COLI_VK_KV16=1 COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_GEMM_MIN_S=0 COLI_USAGE=$PWD/chain.usage COLI_VK_TIER=0 $PY tests/glm53_pin_branch_harness.py --binary ./glm53 --fixture glm53_mm_tiny --tol 1e-5
   unset OMP_NUM_THREADS CAP_RAISE
 }
 
@@ -2695,6 +3004,7 @@ family_glm_chain_sanitize() {
   echo "OK asan: the chain's ops"
   glm_chain_fixtures
   export OMP_NUM_THREADS=2 CAP_RAISE=0
+  local -x COLI_VK_KV16=0   # glm53's frames against the CPU's: the float32 latent, as glm-chain's (colibri does not read it)
   msan() {  # <engine> <tag> <env and argv...>
     local eng=$1 tag=$2; shift 2
     rm -f chain.usage
@@ -2879,6 +3189,30 @@ family_kimi_chain() {
   # in chain chunks of 5 rows (seven chunks a 32-row forward), the loss in the third
   # chunk of the second forward: the state its first chunks advanced is not used
   K3C_CASES=long FAULT_BACK=124 REBUILD=1 k3c_gate "chain kimi_k3 device lost inside a chunked forward" $O COLI_VK_CHAIN_ROWS=5
+  # Kimi K3.1: the DSA indexer on the chain (a top 4, so a 30-token prompt selects in every
+  # MLA layer): its test with the chain on, then the chain's tokens against the CPU's in
+  # chunks of 3 rows, a token at a time, a partial chain, quantized trunks and the KV split
+  $PY tools/make_kimi_k3_tiny.py --output ./kimi_k31_tiny --force --k31
+  COLI_USAGE=$PWD/k3c.usage USAGE_SAVE=0 COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_TIER_SYNC=1 \
+    $PY tests/kimi_k31_tiny_harness.py --binary ./kimi_k3 --fixture ./kimi_k31_tiny
+  local k31ids="5 7 9 11 13 17 19 23 29 31 37 41 43 47 53 59 61 67 71 73 79 83 89 97 101 103 107 109 113 127" k31cpu k31vk v q
+  for q in "$O" "K3_BITS=8 K3_MLA_BITS=8 K3_HEAD_BITS=8 K3_IDOT=0 COLI_TEMP=0" "K3_BITS=4 K3_IDOT=0 COLI_TEMP=0"; do
+    # shellcheck disable=SC2086
+    k31cpu=$(env $q USAGE_SAVE=0 ./kimi_k3 kimi_k31_tiny --ids "$k31ids" --ngen 12 2>/dev/null | sed 's/ *TUNE.*//')
+    for v in COLI_VK_CHAIN_ROWS=32 COLI_VK_CHAIN_ROWS=3 K3_CHUNK=1 COLI_VK_CHAIN_LAYERS=3 \
+             "COLI_VK_KV_DEVICE_ROWS=8 COLI_VK_KV_BLOCK=4 COLI_VK_CHAIN_ROWS=3"; do
+      # shellcheck disable=SC2086
+      k31vk=$(env $q $v USAGE_SAVE=0 COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_TIER_SYNC=1 \
+              ./kimi_k3 kimi_k31_tiny --ids "$k31ids" --ngen 12 2> vk.log | sed 's/ *TUNE.*//')
+      grep -q 'kimi_k3: dense chain on' vk.log || { cat vk.log; fail "chain kimi_k3.1 ($q, $v): the chain did not run"; }
+      [ "$k31vk" = "$k31cpu" ] || fail "chain kimi_k3.1 ($q, $v): $k31vk, the CPU $k31cpu"
+    done
+  done
+  # shellcheck disable=SC2086
+  [ "$(env $O KIMI_DSA_INDEXER=0 USAGE_SAVE=0 COLI_VULKAN=1 COLI_VK_CHAIN=1 ./kimi_k3 kimi_k31_tiny --ids "$k31ids" --ngen 12 \
+       2>/dev/null | sed 's/ *TUNE.*//')" != "$(env $O USAGE_SAVE=0 ./kimi_k3 kimi_k31_tiny --ids "$k31ids" --ngen 12 \
+       2>/dev/null | sed 's/ *TUNE.*//')" ] || fail "chain kimi_k3.1: the dense attention gives the selection's tokens"
+  echo "OK chain kimi_k3.1: the indexer's selection on the device, the CPU's tokens"
   # a GGUF's blocks: the trunk on the chain, the experts in the tier, as the file has them
   k3_gguf_tiny
   local G="GQ_EXACT=1 COLI_VK_IDOT=0 COLI_VK_CHAIN_GEMM=0 K3_MLA_BITS=32 COLI_TEMP=0"
@@ -2916,6 +3250,11 @@ family_kimi_chain() {
     $PY tests/test_kimi_k3_ckpt.py --binary ./kimi_k3 --fixture ./kimi_k3_tiny
   COLI_USAGE=$PWD/k3c.usage USAGE_SAVE=0 COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_TIER_SYNC=1 \
     $PY tests/test_kimi_k3_dashboard.py --binary ./kimi_k3 --fixture ./kimi_k3_tiny
+  # the prefix store on the chain: a new conversation on the same system prompt, a conversation back
+  # after another system prompt took the slot; the logits of a fresh read on the same chain
+  KIMI_K3_TINY=./kimi_k3_tiny K3_PS_BACKEND=vulkan $PY -m unittest tests.test_kimi_k3_prefix_store ||
+    fail "chain kimi_k3: the prefix store"
+  echo "OK chain kimi_k3 the prefix store: a stored prefix's logits a fresh read's, the same top five within 1e-4"
   unset OMP_NUM_THREADS
 }
 
@@ -3394,6 +3733,11 @@ family_deepseek_chain() {
   DSV41_CHAIN=1 DSV41_TINY=dsv41_tiny $PY -m unittest tests.test_dsv41_prefill_tail.PrefillTailChainTest ||
     fail "chain deepseek_v41: the prompt's tail"
   echo "OK chain deepseek_v41 the prompt's tail: the logits of every row's run, fewer ops"
+  # the prefix store (prefix_store.h): a new conversation on the same system prompt and a
+  # conversation's next turn take what an earlier prompt read, both engines on the chain
+  DSV41_PS_BACKEND=vulkan DSV41_TINY=dsv41_tiny $PY -m unittest tests.test_dsv41_prefix_store ||
+    fail "chain deepseek_v41: the prefix store"
+  echo "OK chain deepseek_v41 the prefix store: a stored prefix's logits a fresh read's, the same top five within 1e-4"
   FAULT_BACK=100 v41_gate "chain deepseek_v41 device lost in the prompt" SNAP=dsv41_long COLI_VK_CHAIN_ROWS=7 -- 8 dsv41_long/ref.json
   FAULT_BACK=8 v41_gate "chain deepseek_v41 device lost between drafts" SNAP=dsv41_tiny V41_DSPARK=1 V41_SPEC_FORCE=5 -- 8 dsv41_tiny/ref.json
   # a GGUF's block types: the trunk on the chain, the experts in the tier, as the file has them
@@ -3894,7 +4238,7 @@ family_prefill_glm() {
   pf_runs "pf_mla glm53 '--model glm53_stream-i4 --ids $ids --greedy 4'" glm53 "glm53 int4 trunk" vk.log 200 COLI_VK_TIER_GB=0.0002 GLM53_BITS=4
   PF_PREFETCH=1 mla_gate colibri "pf colibri prefetch across chunks" 1 $PF_FORCE COLI_VK_TIER_GB=0.0003 COLI_VK_CHAIN_ROWS=64 SNAP=glm_tiny REF=glm_tiny/ref_long.json TF=1 -- 2 16 16
   PF_PREFETCH=1 pf_check colibri vk.log "pf colibri prefetch across chunks" forced
-  PF_PREFETCH=1 mla_gate glm53 "pf glm53 prefetch across chunks" 1 $PF_FORCE COLI_VK_TIER_GB=0.0002 COLI_VK_CHAIN_ROWS=64 GLM53_BITS=4 GLM53_PREFILL_CHUNK=200 -- --model glm53_stream-i4 --ids "$ids" --greedy 4
+  PF_PREFETCH=1 mla_gate glm53 "pf glm53 prefetch across chunks" 1 $PF_FORCE COLI_VK_KV16=0 COLI_VK_TIER_GB=0.0002 COLI_VK_CHAIN_ROWS=64 GLM53_BITS=4 GLM53_PREFILL_CHUNK=200 -- --model glm53_stream-i4 --ids "$ids" --greedy 4
   PF_PREFETCH=1 pf_check glm53 vk.log "pf glm53 prefetch across chunks" forced
   make clean >/dev/null 2>&1 || true
   make colibri glm53 VK=1 EXTRA_CFLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer -g"
@@ -4005,6 +4349,33 @@ kv_qwen36_fixtures() {
   $PY tools/make_qwen36_tiny.py --out qwen36_tiny --ref-mode full --emit-ref qwen36_tiny/ref_full.json
   $PY tools/convert_qwen36.py --model qwen36_tiny --out qwen36_tiny_c --ebits 8
 }
+# #3170: a device whose budget shows memory its allocations do not get (a V100 with mapped weights; here
+# COLI_VK_DEVICE_SHORT_MB under COLI_VK_DEVICE_CAP_MB). The dense fixture under a 1048 MiB cap, the shortfall
+# stepped until the device refuses a step's scratch (halved down to 16 rows) and then the KV mirror (planned
+# again with less room, then given up): each time the per-matrix path has the memory back, and the tokens
+# are the CPU's. Stepped rather than fixed, so the fixture's sizes do not decide the test.
+kv_short_qwen36() {
+  local R=qwen38_27b_kv/ref_full.json sh scratch=0 mirror=0
+  env OMP_NUM_THREADS=2 COLI_DENSE_I8=0 SNAP=qwen38_27b_kv_c ./qwen36 8 8 $R > cpu.log 2>&1 || { cat cpu.log; fail "kv qwen36 short: the CPU misses the oracle"; }
+  for sh in $(seq 1030 1047); do
+    env OMP_NUM_THREADS=2 COLI_DENSE_I8=0 SNAP=qwen38_27b_kv_c COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_VK_DEVICE_CAP_MB=1048 \
+      COLI_VK_DEVICE_SHORT_MB=$sh ./qwen36 8 8 $R > vk.log 2>&1 || { cat vk.log; fail "kv qwen36 short $sh: the run misses the oracle"; }
+    same_tokens cpu.log vk.log "kv qwen36 short $sh"
+    if grep -qa "refused a step's scratch for .* rows, its budget showing it free; steps of" vk.log; then
+      grep -qa "rows refused; per-matrix path (the KV mirror's .* MiB given back to it)" vk.log || \
+        grep -qa "chain: [0-9]* forwards" vk.log || { cat vk.log; fail "kv qwen36 short $sh: the scratch halved, then neither the chain nor the mirror given back"; }
+      scratch=$sh
+    fi
+    if grep -qa "refused the KV cache's .* MiB on it, its budget showing them free; planned again" vk.log; then
+      grep -qa "refused the KV cache's .* MiB on it [0-9]* times" vk.log || grep -qa "chain: [0-9]* forwards" vk.log || \
+        { cat vk.log; fail "kv qwen36 short $sh: the mirror planned again, then neither the chain nor the per-matrix path"; }
+      mirror=$sh; break
+    fi
+  done
+  [ $scratch -gt 0 ] || fail "kv qwen36 short: no shortfall from 1030 to 1047 MiB refused a step's scratch"
+  [ $mirror -gt 0 ] || fail "kv qwen36 short: no shortfall from 1030 to 1047 MiB refused the KV mirror"
+  echo "OK kv qwen36 short: tokens = CPU; the scratch halved at $scratch MiB short, the mirror planned again at $mirror"
+}
 kv_split_qwen36() {
   kv_qwen36_fixtures
   local R=qwen36_kv/ref_full.json
@@ -4015,6 +4386,7 @@ kv_split_qwen36() {
   kv_gate qwen36 "kv qwen36 tier off, tiled GEMM" 1 24 4 COLI_VK_TIER=0 COLI_VK_GEMM_MIN_S=2 COLI_DENSE_I8=0 SNAP=qwen36_kv_c -- 8 8 $R
   CPUENV=COLI_DENSE_IDOT=0 kv_gate qwen36 "kv qwen36 int8 trunk" 1 16 4 SNAP=qwen36_kv_c -- 8 8 $R
   kv_gate qwen36 "kv qwen36 dense model" 1 16 4 COLI_DENSE_I8=0 SNAP=qwen38_27b_kv_c -- 8 8 qwen38_27b_kv/ref_full.json
+  kv_short_qwen36
   CHAINMODE=2 kv_gate qwen36 "kv qwen36 prompts only" 1 16 4 COLI_DENSE_I8=0 SNAP=qwen36_kv_c -- 8 8 $R
   # COLI_VK_KV_SPLIT=0: the whole mirrors, as before the split
   chain_gate qwen36 "kv qwen36 split off" 1 COLI_VK_KV_SPLIT=0 COLI_VK_KV_DEVICE_ROWS=16 COLI_VK_KV_BLOCK=4 COLI_DENSE_I8=0 SNAP=qwen36_kv_c -- 8 8 $R
@@ -4406,7 +4778,7 @@ kv_split_glm53() {
     --patches glm53_mm_tiny/patches.f32 --grid 4x4 --greedy 4
   CHAINMODE=2 kv_mla_gate glm53 "kv glm53 prompts only" 1 16 4 GLM53_BITS=32 GLM53_PREFILL_CHUNK=16 -- $M --ids $ids --greedy 6
   # COLI_VK_KV_SPLIT=0: the whole mirrors, as before the split
-  mla_gate glm53 "kv glm53 split off" 1 COLI_VK_KV_SPLIT=0 COLI_VK_KV_DEVICE_ROWS=16 COLI_VK_KV_BLOCK=4 GLM53_BITS=32 -- $M --ids $ids --greedy 4
+  mla_gate glm53 "kv glm53 split off" 1 COLI_VK_KV_SPLIT=0 COLI_VK_KV_DEVICE_ROWS=16 COLI_VK_KV_BLOCK=4 GLM53_BITS=32 COLI_VK_KV16=0 -- $M --ids $ids --greedy 4
   if grep -qa 'KV cache split' vk.log; then cat vk.log; fail "kv glm53 split off: the split ran"; fi
   FAULT_BACK=7 REBUILD=1 kv_mla_gate glm53 "kv glm53 device lost, the KDA state rebuilt" 1 16 4 GLM53_BITS=32 GLM53_PREFILL_CHUNK=16 \
     -- $M --ids $ids --greedy 6
@@ -4714,7 +5086,7 @@ family_decide() {
   make laya gliner_decide qwen36 tests/test_qwen36_weight_alloc VK=1 EXTRA_CFLAGS="$SANF"
   COLI_VULKAN=0 ./tests/test_qwen36_weight_alloc
   COLI_VULKAN=1 ./tests/test_qwen36_weight_alloc
-  make laya-tiny-generate gliner-decide-tiny-generate clef-tiny-generate
+  make -j1 laya-tiny-generate gliner-decide-tiny-generate clef-tiny-generate   # one generator at a time
   export OMP_NUM_THREADS=2
   local c e
   local -a cmp=(
@@ -4750,7 +5122,7 @@ family_decide() {
   decide_vk_lines serve.log "decide serve"
   echo "OK decide: the serve tests (tests.test_decision_serve) through the device: $(tail -1 serve.log)"
   if [ -z "${SAN:-}" ] && $PY -c "import typesafe_sdk" 2>/dev/null && [ -d "${JEV_TS_SDK_DIR:-tools/jev-sdk}/node_modules" ]; then
-    make mimo VK=1 mimo-tiny-generate
+    make -j1 mimo VK=1 mimo-tiny-generate   # the generator after the engine
     rm -f sdk-serve.log
     COLI_VULKAN=1 COLI_VK_CHAIN=1 JEV_SDK_REQUIRED=1 JEV_SDK_SERVE_LOG=sdk-serve.log \
       $PY -m unittest tests.test_jev_sdk > sdk.log 2>&1 || { tail -80 sdk.log; fail "decide: TypeSafe's SDKs through the device"; }
@@ -4820,6 +5192,17 @@ family_mux() {
   $PY tools/make_tiny_inkling.py tiny_inkling
   $PY -c 'import sys; from pathlib import Path; sys.path.insert(0, "."); from tests.test_inkling_prefix_serve import ensure_tokenizer; ensure_tokenizer(Path("tiny_inkling"))'
   mux_engine inkling tiny_inkling
+  # Inkling-2-Mini from a GGUF (llama.cpp's layout): the fixture names its byte tokens <0x41>, which a byte-level
+  # tokenizer never reads (every prompt empty, every request "empty prompt"); one token a byte in its place
+  rm -rf ink2m_mux && mkdir ink2m_mux
+  $PY -c 'import sys; sys.path.insert(0, "tests"); from test_gguf_import import write_inkling2_mini_pair as w; w("ink2m_mux")'
+  byte_tokenizer ink2m_mux/gg 256
+  mux_engine inkling ink2m_mux/gg
+  # its dense chain's places (inkling2_chain.h, ink2c_conv_*): each conversation's state on the device, every step's
+  # rows on the chain, a decode step's bits for each row (vkc_gemm_rows 0): the frames as alone, byte for byte
+  local placed='inkling2 chain: KV_SLOTS=[0-9]*: [1-9][0-9]* decode steps of several conversations on the device'
+  MUX_EXPECT="$placed" mux_gate inkling ink2m_mux/gg 4 COLI_VULKAN=1 COLI_VK_CHAIN=1
+  MUX_LONG=3 MUX_EXPECT="$placed" mux_gate inkling ink2m_mux/gg 3 COLI_VULKAN=1 COLI_VK_CHAIN=1
   $PY tools/make_kimi_k3_tiny.py --output ./kimi_k3_tiny --force
   byte_tokenizer kimi_k3_tiny 256
   # the tier's experts compute as the CPU's with K3_IDOT=0 (float activations); with
@@ -4838,6 +5221,13 @@ family_mux_deepseek() {
   mux_build deepseek_v41 deepseek-v4
   $PY tools/make_dsv41_tiny.py --out dsv41_tiny --emit-ref dsv41_tiny/ref.json
   mux_engine deepseek_v41 dsv41_tiny
+  # V4.1's dense chain with several conversations: each one's window rings, compressed rows and index keys in a place
+  # of its own, a lone decode step of each in turn (the frames as alone within the device's sums); the mirrors
+  # unplanned, every conversation's rows up from the host whole as it takes the device
+  local placed='deepseek_v41 chain: KV_SLOTS=[0-9]*: [1-9][0-9]* conversations. state on the device'
+  MUX_TOL=1e-4 MUX_EXPECT="$placed" mux_gate deepseek_v41 dsv41_tiny 4 COLI_VULKAN=1 COLI_VK_CHAIN=1
+  MUX_TOL=1e-4 MUX_LONG=3 MUX_EXPECT="$placed" mux_gate deepseek_v41 dsv41_tiny 3 COLI_VULKAN=1 COLI_VK_CHAIN=1
+  MUX_TOL=1e-4 mux_gate deepseek_v41 dsv41_tiny 4 COLI_VULKAN=1 COLI_VK_CHAIN=1 COLI_KV_PLAN=0
   # V4's fixture speaks <tNNN> tokens; the check's prompts are bytes
   $PY tools/make_deepseek_v4_tiny.py --output deepseek_v4_mux --force
   byte_tokenizer deepseek_v4_mux 128
@@ -4851,10 +5241,13 @@ case "${1:-}" in
   qwen-sanitize)  family_qwen_sanitize ;;
   inkling-olmoe)  family_inkling_olmoe ;;
   inkling-olmoe-sanitize) family_inkling_olmoe_sanitize ;;
+  inkling2)       family_inkling2 ;;
   mimo-qwenimage) family_mimo_qwenimage ;;
   deepseek)       family_deepseek ;;
   deepseek-sanitize) family_deepseek_sanitize ;;
   kimi)           family_kimi ;;
+  hy4)            family_hy4; family_ergo ;;
+  ergo)           family_ergo ;;
   kimi-mimo-sanitize) family_kimi_mimo_sanitize ;;
   mimo-chain)     family_mimo_chain ;;
   mimo-chain-sanitize) family_mimo_chain_sanitize ;;
@@ -4915,5 +5308,5 @@ case "${1:-}" in
   partial-*)      g=${1#partial-}; fn=ptl_family_${g//-/_}
                   declare -F "$fn" >/dev/null || { echo "no partial-chain group ${g}" >&2; exit 2; }
                   "$fn" ;;
-  *) echo "usage: $0 mux|mux-sanitize|mux-deepseek|mux-deepseek-sanitize|decide|decide-sanitize|staged|<family>-staged|shader|qwen|qwen-sanitize|inkling-olmoe|inkling-olmoe-sanitize|mimo-qwenimage|deepseek|deepseek-sanitize|kimi|kimi-mimo-sanitize|glm|glm-sanitize|qwen-chain|qwen-chain-sanitize|qwen-spec|qwen-spec-sanitize|mimo-chain|mimo-chain-sanitize|inkling-olmoe-chain|inkling-olmoe-chain-sanitize|glm-chain|glm-chain-sanitize|kimi-chain|kimi-chain-sanitize|deepseek-chain|deepseek-chain-sanitize|dense-only-<group>[-sanitize]|partial-<group>[-sanitize]|prefill-qwen|prefill-qwen-sanitize|prefill-inkling-olmoe|prefill-mimo-kimi|prefill-glm|prefill-deepseek|kv-split|kv-split-sanitize|kv-split-cold|kv-split-cold-sanitize|layers-dev2[-mla|-deepseek][-sanitize]|layers-dev2-<engine>|kv-split-deepseek|kv-split-deepseek-sanitize|dev2|dev2-deepseek-kimi-mimo|dev2-sanitize" >&2; exit 2 ;;
+  *) echo "usage: $0 mux|mux-sanitize|mux-deepseek|mux-deepseek-sanitize|decide|decide-sanitize|staged|<family>-staged|shader|qwen|qwen-sanitize|inkling-olmoe|inkling-olmoe-sanitize|inkling2|mimo-qwenimage|deepseek|deepseek-sanitize|kimi|hy4|ergo|kimi-mimo-sanitize|glm|glm-sanitize|qwen-chain|qwen-chain-sanitize|qwen-spec|qwen-spec-sanitize|mimo-chain|mimo-chain-sanitize|inkling-olmoe-chain|inkling-olmoe-chain-sanitize|glm-chain|glm-chain-sanitize|kimi-chain|kimi-chain-sanitize|deepseek-chain|deepseek-chain-sanitize|dense-only-<group>[-sanitize]|partial-<group>[-sanitize]|prefill-qwen|prefill-qwen-sanitize|prefill-inkling-olmoe|prefill-mimo-kimi|prefill-glm|prefill-deepseek|kv-split|kv-split-sanitize|kv-split-cold|kv-split-cold-sanitize|layers-dev2[-mla|-deepseek][-sanitize]|layers-dev2-<engine>|kv-split-deepseek|kv-split-deepseek-sanitize|dev2|dev2-deepseek-kimi-mimo|dev2-sanitize" >&2; exit 2 ;;
 esac

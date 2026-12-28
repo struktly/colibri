@@ -125,6 +125,24 @@ def setup_args(**overrides):
     return argparse.Namespace(**values)
 
 
+
+@contextlib.contextmanager
+def no_cuda_path(family_id):
+    """family_id as an engine with no CUDA path, on Linux and in the Windows package: every
+    engine with an accelerator has one now, and the setup's answer for one without is kept"""
+    engines = {k: v for k, v in setup_flow.CUDA_ENGINES.items() if k != family_id}
+    windows = tuple(f for f in setup_flow.WINDOWS_CUDA_ENGINES if f != family_id)
+    with mock.patch.object(setup_flow, "CUDA_ENGINES", engines), \
+            mock.patch.object(setup_flow, "WINDOWS_CUDA_ENGINES", windows):
+        yield
+
+
+def cpu_fit(hw, root):
+    """setup_flow.machine_fit for the tests: the machine's RAM read at 40 GB/s, no card counted,
+    nothing measured (the real probe takes seconds and answers per machine)"""
+    return {"ram": (hw.get("memory") or {}).get("total") or 0, "ram_avail": None, "ram_gbs": 40.0,
+            "cards": [], "integrated": None, "disk": "nvme", "disk_gbs": 2.0}
+
 class HomeTestCase(unittest.TestCase):
     """Each test gets its own setup folder."""
 
@@ -171,7 +189,8 @@ class BackendChoice(unittest.TestCase):
     def test_engine_without_cuda_path_uses_vulkan(self):
         rtx_vk = {"name": RTX["name"], "type": "discrete", "api_version": "1.3.289",
                   "api_version_raw": (1 << 22) | (3 << 12) | 289}
-        decision = self.choose(hw_report(vulkan=rtx_vk, nvidia=[RTX]), family="olmoe")
+        with no_cuda_path("olmoe"):
+            decision = self.choose(hw_report(vulkan=rtx_vk, nvidia=[RTX]), family="olmoe")
         self.assertEqual(decision["backend"], "vulkan")
 
     def test_integrated_gpu_only_for_engines_measured_faster_there(self):
@@ -245,6 +264,24 @@ class BackendChoice(unittest.TestCase):
         if dll:
             Path(here, "coli_cuda.dll").write_bytes(b"MZ")
 
+    def test_windows_nemochonk_takes_its_own_library(self):
+        """nemochonk's kernels are a library of their own on Windows (nemochonk_cuda.dll, #3558): coli_cuda.dll
+        beside the engine is not its CUDA, and with its own it takes CUDA, though it has no Vulkan path"""
+        tc = dict(TC_ALL, source_checkout=False, make=None, cc=None, can_build=False,
+                  can_build_vulkan=False, can_build_cuda=False)
+        rtx_vk = {"name": RTX["name"], "type": "discrete", "api_version": "1.3.289",
+                  "api_version_raw": (1 << 22) | (3 << 12) | 289}
+        hw = hw_report(vulkan=rtx_vk, nvidia=[dict(RTX, compute_cap="8.9")])
+        with tempfile.TemporaryDirectory() as here:
+            Path(here, "nemochonk.exe").write_bytes(b"MZ nemochonk_cuda.dll")
+            Path(here, "coli_cuda.dll").write_bytes(b"MZ")
+            decision = self.choose(hw, family="nemochonk", tc=tc, platform="win32", here=here)
+            self.assertNotEqual(decision["backend"], "cuda")
+            Path(here, "nemochonk_cuda.dll").write_bytes(b"MZ")
+            decision = self.choose(hw, family="nemochonk", tc=tc, platform="win32", here=here)
+            self.assertEqual(decision["backend"], "cuda")
+            self.assertIn("nemochonk_cuda.dll beside the engine", decision["reason"])
+
     def test_windows_cuda_package_takes_cuda_on_an_ampere_card(self):
         tc = dict(TC_ALL, source_checkout=False, make=None, cc=None, can_build=False,
                   can_build_vulkan=False, can_build_cuda=False)
@@ -256,19 +293,25 @@ class BackendChoice(unittest.TestCase):
             decision = self.choose(hw_report(vulkan=rtx_vk, nvidia=[card]), tc=tc, platform="win32", here=here)
             self.assertEqual(decision["backend"], "cuda")
             self.assertIn("coli_cuda.dll beside the engine", decision["reason"])
-            # a card older than the DLL's sm_80: Vulkan, saying why
+            # a 7.5 (Turing) card runs the DLL too: the portable floor is sm_75
             old = dict(RTX, name="NVIDIA GeForce RTX 2070", compute_cap="7.5")
             decision = self.choose(hw_report(vulkan=rtx_vk, nvidia=[old]), tc=tc, platform="win32", here=here)
+            self.assertEqual(decision["backend"], "cuda")
+            self.assertIn("coli_cuda.dll beside the engine", decision["reason"])
+            # a card older than the DLL's sm_75: Vulkan, saying why
+            older = dict(RTX, name="NVIDIA GeForce GTX 1080", compute_cap="6.1")
+            decision = self.choose(hw_report(vulkan=rtx_vk, nvidia=[older]), tc=tc, platform="win32", here=here)
             self.assertEqual(decision["backend"], "vulkan")
-            self.assertIn("compute 8.0 and newer, and the NVIDIA GeForce RTX 2070 is compute 7.5",
+            self.assertIn("compute 7.5 and newer, and the NVIDIA GeForce GTX 1080 is compute 6.1",
                           decision["reason"])
             # unless CUDA is asked for by name
-            decision = self.choose(hw_report(vulkan=rtx_vk, nvidia=[old]), tc=tc, platform="win32",
+            decision = self.choose(hw_report(vulkan=rtx_vk, nvidia=[older]), tc=tc, platform="win32",
                                    here=here, requested="cuda")
             self.assertEqual(decision["backend"], "cuda")
             # an engine without a CUDA path in that archive: Vulkan
-            decision = self.choose(hw_report(vulkan=rtx_vk, nvidia=[card]), family="mimo", tc=tc,
-                                   platform="win32", here=here)
+            with no_cuda_path("olmoe"):
+                decision = self.choose(hw_report(vulkan=rtx_vk, nvidia=[card]), family="olmoe", tc=tc,
+                                       platform="win32", here=here)
             self.assertNotEqual(decision["backend"], "cuda")
         with tempfile.TemporaryDirectory() as here:   # the engines without the DLL
             self.windows_cuda_here(here, dll=False)
@@ -289,12 +332,21 @@ class BackendChoice(unittest.TestCase):
         self.assertEqual(decision["backend"], "cuda")
         self.assertEqual(decision["gpu"], card["name"])
         self.assertIn("the release's CUDA backend (windows-x86_64-cuda.zip)", decision["reason"])
-        old = dict(RTX, name="NVIDIA GeForce RTX 2070", compute_cap="7.5")
+        # #2541: GLM-5.3-Flash too, from the release after v2.1.0, whose package has
+        # glm53.exe; v2.1.0's has none, and there it stays on Vulkan, as before
+        for version, backend in (("2.2.0", "cuda"), ("2.1.0", "vulkan")):
+            with mock.patch.object(setup_flow, "current_version", return_value=version):
+                decision = self.choose(hw_report(vulkan=DGPU, nvidia=[card]), family="glm53", tc=tc,
+                                       platform="win32")
+            self.assertEqual(decision["backend"], backend, version)
+        self.assertEqual(decision["missing"], [])
+        old = dict(RTX, name="NVIDIA GeForce GTX 1080", compute_cap="6.1")
         decision = self.choose(hw_report(vulkan=DGPU, nvidia=[old]), family="kimi", tc=tc, platform="win32")
         self.assertEqual(decision["backend"], "vulkan")
-        self.assertIn("the release's coli_cuda.dll runs on compute 8.0", decision["reason"])
+        self.assertIn("the release's coli_cuda.dll runs on compute 7.5", decision["reason"])
         # an engine the release carries no CUDA build of, or a compiler here: as before
-        decision = self.choose(hw_report(vulkan=DGPU, nvidia=[card]), family="mimo", tc=tc, platform="win32")
+        with no_cuda_path("olmoe"):
+            decision = self.choose(hw_report(vulkan=DGPU, nvidia=[card]), family="olmoe", tc=tc, platform="win32")
         self.assertEqual(decision["backend"], "vulkan")
         decision = self.choose(hw_report(vulkan=DGPU, nvidia=[card]), family="kimi", platform="win32")
         self.assertEqual(decision["backend"], "vulkan")
@@ -302,6 +354,94 @@ class BackendChoice(unittest.TestCase):
         # and on Linux the release has no CUDA backend to fetch
         decision = self.choose(hw_report(vulkan=DGPU, nvidia=[card]), family="kimi", tc=tc)
         self.assertNotEqual(decision["backend"], "cuda")
+
+    def test_glm53_with_a_package_from_before_it(self):
+        # #2541: v2.1.0's windows-x86_64-cuda.zip has no glm53.exe, so with v2.1.0 the
+        # setup does not tell a GLM-5.3-Flash user to unpack it: not in a source checkout
+        # with a compiler, nor where it is unpacked over the Vulkan glm53.exe already
+        hw = hw_report(vulkan=DGPU, nvidia=[dict(RTX, compute_cap="8.9")])
+        release = dict(TC_ALL, source_checkout=False, make=None, cc=None, can_build=False,
+                       can_build_vulkan=False, can_build_cuda=False)
+        with mock.patch.object(setup_flow, "current_version", return_value="2.1.0"):
+            decision = self.choose(hw, family="glm53", platform="win32")
+            self.assertEqual(decision["backend"], "vulkan")
+            self.assertEqual(decision["missing"], [])
+            with tempfile.TemporaryDirectory() as here:
+                self.windows_cuda_here(here)
+                Path(here, "glm53.exe").write_bytes(b"MZ vulkan-1.dll")
+                decision = self.choose(hw, family="glm53", tc=release, platform="win32", here=here)
+                self.assertEqual(decision["backend"], "vulkan")
+                self.assertEqual(decision["missing"], [])
+                # a glm53.exe built with CUDA_DLL=1 beside the DLL runs CUDA
+                Path(here, "glm53.exe").write_bytes(b"MZ coli_cuda.dll vulkan-1.dll")
+                decision = self.choose(hw, family="glm53", tc=release, platform="win32", here=here)
+                self.assertEqual(decision["backend"], "cuda")
+                self.assertIn("coli_cuda.dll beside the engine", decision["reason"])
+        # with the release after it, the hint the other three engines get
+        with mock.patch.object(setup_flow, "current_version", return_value="2.2.0"):
+            decision = self.choose(hw, family="glm53", platform="win32")
+        self.assertEqual(decision["missing"], [("cuda", setup_flow.TEXT_HINTS["cuda-win32-release"])])
+
+    def test_an_nvidia_card_with_no_path_says_why(self):
+        # #2846: an A100 in TCC mode has no Vulkan device on Windows. Qwen3.8 takes the
+        # CUDA package from the release after v2.1.0; with v2.1.0, whose package has no
+        # qwen38.exe, or an engine with no Windows CUDA build, the reason names the card
+        # and both causes, and gpu_unused has the setup ask before the download
+        a100 = dict(RTX, name="NVIDIA A100-PCIE-40GB", compute_cap="8.0", driver_model="TCC")
+        hw = hw_report(nvidia=[a100])
+        tc = dict(TC_ALL, source_checkout=True, make=None, cc=None, can_build=False,
+                  can_build_vulkan=False, can_build_cuda=False)
+        with mock.patch.object(setup_flow, "current_version", return_value="2.2.0"):
+            decision = self.choose(hw, family="qwen38", tc=tc, platform="win32")
+            self.assertEqual(decision["backend"], "cuda")
+            self.assertIn("the release's CUDA backend (windows-x86_64-cuda.zip)", decision["reason"])
+            self.assertNotIn("gpu_unused", decision)
+            with no_cuda_path("olmoe"):
+                decision = self.choose(hw, family="olmoe", tc=tc, platform="win32")
+            self.assertEqual(decision["backend"], "cpu")
+            self.assertEqual(decision["gpu_unused"], a100["name"])
+            self.assertEqual(decision["reason"],
+                             "NVIDIA A100-PCIE-40GB found, but OLMoE has no CUDA build for "
+                             "Windows and no Vulkan device answered (the NVIDIA card runs in TCC mode, "
+                             "where Windows offers no Vulkan device): the engine runs on the CPU")
+        with mock.patch.object(setup_flow, "current_version", return_value="2.1.0"):
+            decision = self.choose(hw, family="qwen38", tc=tc, platform="win32")
+        self.assertEqual(decision["backend"], "cpu")
+        self.assertEqual(decision["missing"], [])
+        self.assertIn("the windows-x86_64-cuda.zip of release 2.1.0 has no qwen38.exe", decision["reason"])
+        # a driver model that was not read, or Linux: no word on TCC
+        with no_cuda_path("olmoe"):
+            decision = self.choose(hw_report(nvidia=[dict(a100, driver_model=None)]), family="olmoe", tc=tc,
+                                   platform="win32")
+        self.assertIn("and no Vulkan device answered: the engine runs on the CPU", decision["reason"])
+        with no_cuda_path("olmoe"):
+            decision = self.choose(hw_report(nvidia=[a100]), family="olmoe")
+        self.assertEqual(decision["reason"],
+                         "NVIDIA A100-PCIE-40GB found, but OLMoE has no CUDA path and no Vulkan "
+                         "device answered: the engine runs on the CPU")
+        # something to install that opens a path: the hint and its question, as before
+        decision = self.choose(hw_report(nvidia=[RTX]), family="qwen36",
+                               tc=dict(TC_ALL, nvcc=None, can_build_cuda=False))
+        self.assertEqual(decision["missing"][0][0], "cuda")
+        self.assertNotIn("gpu_unused", decision)
+        # a card below the CUDA floor keeps its own reason
+        old = dict(RTX, name="NVIDIA GeForce GTX 1080", compute_cap="6.1")
+        decision = self.choose(hw_report(nvidia=[old]), family="kimi", tc=tc, platform="win32")
+        self.assertIn("runs on compute 7.5", decision["reason"])
+        self.assertNotIn("gpu_unused", decision)
+
+    def test_backend_vulkan_without_a_device_stops(self):
+        # #2846: asked for by name, as --backend cuda that cannot run stops
+        a100 = dict(RTX, name="NVIDIA A100-PCIE-40GB", compute_cap="8.0", driver_model="TCC")
+        with self.assertRaises(setup_flow.SetupError) as raised:
+            self.choose(hw_report(nvidia=[a100]), family="qwen38", requested="vulkan", platform="win32")
+        self.assertEqual(str(raised.exception),
+                         "--backend vulkan: no Vulkan device answered (the NVIDIA card runs in TCC mode, "
+                         "where Windows offers no Vulkan device); run with --backend auto to see what "
+                         "this machine can use")
+        with self.assertRaises(setup_flow.SetupError):
+            self.choose(hw_report(), requested="vulkan")
+        self.assertEqual(self.choose(hw_report(vulkan=DGPU), requested="vulkan")["backend"], "vulkan")
 
     def test_no_compiler_counts_on_the_release_vulkan_engine(self):
         # nothing here builds and no engine is here: resolve_engine downloads the
@@ -577,7 +717,9 @@ class CudaEngineTable(unittest.TestCase):
     """CUDA_ENGINES says what each engine's CUDA build is and needs; this reads
     the same facts from the Makefiles and the sources."""
 
-    OBJECTS = {"CUDA_OBJ": "backend_cuda.o", "INK_CUDA_OBJ": "backend_cuda_ink.o"}
+    OBJECTS = {"CUDA_OBJ": "backend_cuda.o", "INK_CUDA_OBJ": "backend_cuda_ink.o",
+               "CHAIN_CUDA_OBJ": "backend_cuda.o",   # the dense chain's objects of CUDA_OBJ
+               "NC_CUDA_OBJ": "nemochonk_cuda.o"}   # NemoChonk's own kernels
 
     def rule(self, artifact):
         makefile = (C_DIR / "Makefile").read_text(encoding="utf-8")
@@ -623,6 +765,139 @@ class CudaEngineTable(unittest.TestCase):
                 self.assertNotIn("min_toolkit", entry, family_id)
 
 
+class WindowsCudaPackage(unittest.TestCase):
+    """WINDOWS_CUDA_ENGINES says which engines the release's windows-x86_64-cuda.zip
+    carries; this reads the same list from release.yml's cuda-windows job, which builds,
+    packs and checks them, and from ci.yml's windows-cuda-build, which links them on every
+    commit. GLM-5.3-Flash had a CUDA tier and no place in either (#2541)."""
+
+    def job(self, workflow, name):
+        text = (C_DIR.parent / ".github" / "workflows" / workflow).read_text(encoding="utf-8")
+        match = re.search(rf"(?m)^  {re.escape(name)}:\n(.*?)(?=^  \S|\Z)", text, re.S)
+        self.assertIsNotNone(match, f"{workflow}: no {name} job")
+        return match.group(1)
+
+    def test_the_package_carries_the_engines_the_setup_counts_on(self):
+        expected = {family_by_id(fid).engine_artifact for fid in setup_flow.WINDOWS_CUDA_ENGINES}
+        self.assertIn("glm53", expected)
+        self.assertIn("qwen38", expected)       # #2846
+        self.assertIn("inkling", expected)
+        self.assertIn("nemochonk", expected)    # #3558
+        # what coli_cuda.dll's loader serves: the tier (backend_cuda.o) and inkling's bf16
+        # matrices (backend_cuda_ink.o, its ink_ops table), and nemochonk's kernels from a
+        # library of their own; every engine of CUDA_ENGINES but deepseek_v4, whose DLLs are its own
+        for fid in setup_flow.WINDOWS_CUDA_ENGINES:
+            own = setup_flow.windows_cuda_dll(fid) == "nemochonk_cuda.dll"
+            self.assertIn(setup_flow.CUDA_ENGINES[fid]["object"],
+                          ("nemochonk_cuda.o",) if own else ("backend_cuda.o", "backend_cuda_ink.o"), fid)
+        self.assertEqual(set(setup_flow.WINDOWS_CUDA_ENGINES), set(setup_flow.CUDA_ENGINES) - {"deepseek_v4"})
+        def exes(text):
+            return {name[:-len(".exe")] for name in re.findall(r"[a-z0-9_]+\.exe", text)}
+
+        release = self.job("release.yml", "cuda-windows")
+        for what, pattern in (("built", r"for t in [a-z0-9_. ]+; do make \$t CUDA_DLL=1"),
+                              ("listed", r"ls -l coli_cuda\.dll[^\n]*"),
+                              ("packed", r"cp c/coli_cuda\.dll[^\n]*dist/pkg/"),
+                              ("checked to be in the package", r"for f in coli_cuda\.dll[^\n]*; do")):
+            with self.subTest(what=what):
+                found = re.search(pattern, release)
+                self.assertIsNotNone(found, f"release.yml, cuda-windows: no line for what is {what}")
+                self.assertEqual(exes(found.group(0)), expected)
+        readme = re.search(r"printf '%s\\r\\n'(.*?)> dist/pkg/README-CUDA\.txt", release, re.S)
+        self.assertIsNotNone(readme)
+        objdump = re.search(r"for e in ([a-z0-9_ ]+); do\n\s*deps=\$\(objdump", release)
+        self.assertIsNotNone(objdump)
+        python = re.search(r"for e in \(([^)]*)\):", release)
+        self.assertIsNotNone(python)
+        ci = self.job("ci.yml", "windows-cuda-build")
+        linked = re.findall(r"(?m)^\s*make ([a-z0-9_.]+) CUDA_DLL=1\s*$", ci)
+        uploaded = re.findall(r"(?m)^\s*c/([a-z0-9_]+)\.exe\s*$", ci)
+        for artifact in sorted(expected):
+            with self.subTest(engine=artifact):
+                self.assertIn(f"{artifact}.exe", readme.group(1))
+                self.assertIn(artifact, objdump.group(1).split())
+                self.assertIn(f'"{artifact}"', python.group(1))
+                self.assertIn(artifact, [t[:-len(".exe")] if t.endswith(".exe") else t for t in linked])
+                self.assertIn(artifact, uploaded)
+                self.assertIn(artifact, setup_flow.TEXT_HINTS["cuda-win32-release"])
+
+    def test_nemochonk_loads_its_own_library(self):
+        """nemochonk.exe's kernels on Windows: nemochonk_cuda.dll, built by make nemochonk-cuda-dll (nvcc with MSVC),
+        found by the name a CUDA_DLL build carries (a HIP_DLL build carries nemochonk_hip.dll alone), built, packed and
+        checked by the release, built by every commit's CI, and told apart by doctor and the setup (#3558)."""
+        make = (C_DIR / "Makefile").read_text(encoding="utf-8")
+        target = re.search(r"(?m)^nemochonk-cuda-dll:.*\n((?:\t.*\n)+)", make)
+        self.assertIsNotNone(target, "Makefile: no nemochonk-cuda-dll")
+        self.assertIn("-DNC_GPU_LIB", target.group(1))
+        self.assertIn("-o nemochonk_cuda.dll", target.group(1))
+        self.assertRegex(make, r"ifeq \(\$\(CUDA_DLL\),1\)\nNC_CUDA_CFLAGS = -DNC_CUDA -DNC_GPU_DLL\n")
+        src = (C_DIR / "nemochonk.c").read_text(encoding="utf-8")
+        self.assertRegex(src, r'#ifdef COLI_HIP_DLL\n#define NC_GPU_LIBNAME "nemochonk_hip\.dll"\n[^#]*'
+                              r'(?:#define [^\n]*\n)*#else\n#define NC_GPU_LIBNAME "nemochonk_cuda\.dll"\n')
+        for name in ("nemochonk_hip.dll", "nemochonk_cuda.dll"):
+            self.assertEqual(len(re.findall(rf'"{re.escape(name)}"', src)), 1, name)
+        release = self.job("release.yml", "cuda-windows")
+        self.assertRegex(release, r"(?m)^\s*make nemochonk-cuda-dll CUDA_ARCH=portable\s*$")
+        for pattern in (r"ls -l coli_cuda\.dll[^\n]*", r"cp c/coli_cuda\.dll[^\n]*dist/pkg/",
+                        r"for f in coli_cuda\.dll[^\n]*; do", r"for d in coli_cuda\.dll[^\n]*; do"):
+            self.assertIn("nemochonk_cuda.dll", re.search(pattern, release).group(0), pattern)
+        self.assertIn("objdump -p nemochonk_cuda.dll | grep -q nc_gpu_open", release)
+        ci = self.job("ci.yml", "windows-cuda-build")
+        self.assertRegex(ci, r"make nemochonk-cuda-dll CUDA_ARCH=portable")
+        self.assertRegex(ci, r"(?m)^\s*c/nemochonk_cuda\.dll\s*$")
+        from doctor import windows_backend_dll
+        self.assertEqual(windows_backend_dll(b"MZ nemochonk_cuda.dll"), "nemochonk_cuda.dll")
+        self.assertIsNone(windows_backend_dll(b"MZ nemochonk_hip.dll"))
+        self.assertEqual(setup_flow.windows_cuda_dll("nemochonk"), "nemochonk_cuda.dll")
+        self.assertEqual(setup_flow.windows_cuda_dll("qwen38"), "coli_cuda.dll")
+        self.assertTrue(setup_flow.release_cuda_lacks("nemochonk", "v2.4.0"))
+        self.assertFalse(setup_flow.release_cuda_lacks("nemochonk", "v2.4.1"))
+
+    def test_a_backend_library_is_named_only_by_the_build_that_loads_it(self):
+        """coli setup and doctor tell a CUDA, HIP and CPU engine apart by the library names
+        in its image (binary_backends, doctor.windows_backend_dll). A string naming both
+        DLLs in qwen38.c made the Vulkan qwen38.exe read as CUDA and the CUDA one as HIP:
+        an engine source names a library only inside the #if of the build that loads it.
+        backend_loader.c links into the GPU hosts only (CUDA_OBJ)."""
+        guards = {"coli_hip.dll": "COLI_HIP_DLL", "coli_cuda.dll": "COLI_CUDA", "nemochonk_hip.dll": "COLI_HIP_DLL",
+                  "libcudart": "COLI_CUDA", "libamdhip64": "COLI_CUDA"}
+        token = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\'', re.S)
+
+        def without_comments(text):
+            return token.sub(lambda m: m.group(0) if m.group(0)[0] in "\"'" else "\n" * m.group(0).count("\n"),
+                             text)
+
+        def holds(guard, condition):
+            return (not condition.startswith("!") and re.search(rf"\b{guard}\b", condition)
+                    and not re.search(rf"!\s*(defined\s*\(?\s*)?{guard}\b", condition))
+
+        sources = sorted(p for pattern in ("*.c", "*.h", "*.inc") for p in C_DIR.glob(pattern))
+        self.assertIn(C_DIR / "qwen38.c", sources)
+        for path in sources:
+            if path.name == "backend_loader.c":
+                continue
+            branches = []        # the condition of each open #if's current branch
+            text = without_comments(path.read_text(encoding="utf-8", errors="replace"))
+            for number, line in enumerate(text.splitlines(), 1):
+                directive = re.match(r"\s*#\s*(if|ifdef|ifndef|elif|else|endif)\b(.*)", line)
+                if directive:
+                    word, rest = directive.group(1), directive.group(2).strip()
+                    if word in ("if", "ifdef", "ifndef"):
+                        branches.append(("!" if word == "ifndef" else "") + rest)
+                    elif word == "elif" and branches:
+                        branches[-1] = rest
+                    elif word == "else" and branches:
+                        branches[-1] = "!" + branches[-1]
+                    elif word == "endif" and branches:
+                        branches.pop()
+                    continue
+                for literal in re.findall(r'"(?:[^"\\\n]|\\.)*"', line):
+                    for name, guard in guards.items():
+                        if name in literal.lower():
+                            self.assertTrue(any(holds(guard, c) for c in branches),
+                                            f"{path.name}:{number} names {name} outside #if {guard}")
+
+
 class PackageHints(unittest.TestCase):
     def test_one_command_per_system(self):
         hint = setup_flow.package_hint
@@ -653,6 +928,29 @@ class RunConfiguration(HomeTestCase):
         self.assertEqual(glm["COLI_NO_OMP_TUNE"], "1")
         self.assertEqual(glm["OMP_NUM_THREADS"], "6")     # physical cores, not 12 threads
         self.assertEqual(setup_flow.run_environment("cpu", "x", family_by_id("qwen36"), hw), {})
+
+    def test_windows_hip_engine_gets_the_drivers_runtime(self):
+        """a Windows engine built with HIP_DLL=1 reads as CUDA and Vulkan, needs coli_hip.dll beside it, and runs with
+        COLI_HIP_RUNTIME_DIR naming the AMD driver's folder; a coli_cuda.dll engine gets no such variable"""
+        engine_dir = os.path.join(self.tmp.name, "hipengines")
+        os.makedirs(os.path.join(engine_dir, "shaders"))
+        hip = os.path.join(engine_dir, "qwen38.exe")
+        with open(hip, "wb") as f:
+            f.write(b"MZ coli_hip.dll vulkan-1.dll")
+        cuda = os.path.join(engine_dir, "qwen36.exe")
+        with open(cuda, "wb") as f:
+            f.write(b"MZ coli_cuda.dll vulkan-1.dll")
+        self.assertEqual(setup_flow.binary_backends(hip), {"cuda", "vulkan"})
+        self.assertEqual(setup_flow.windows_gpu_dll(hip, "qwen38"), "coli_hip.dll")
+        self.assertEqual(setup_flow.windows_gpu_dll(cuda, "qwen36"), "coli_cuda.dll")
+        hw = hw_report(vulkan=IGPU)
+        with mock.patch.object(setup_flow, "host_os", return_value="win32"), \
+                mock.patch.object(setup_flow.setup_components, "windows_hip_runtime_dir",
+                                  return_value=r"C:\Windows\System32"):
+            env = setup_flow.run_environment("cuda", hip, family_by_id("qwen38"), hw)
+            self.assertEqual(env["COLI_HIP_RUNTIME_DIR"], r"C:\Windows\System32")
+            self.assertNotIn("COLI_HIP_RUNTIME_DIR", setup_flow.run_environment("cuda", cuda, family_by_id("qwen36"), hw))
+            self.assertNotIn("COLI_HIP_RUNTIME_DIR", setup_flow.run_environment("vulkan", hip, family_by_id("qwen38"), hw))
 
     def test_cuda_arguments(self):
         args = setup_flow.launcher_args("cuda", "/m", "127.0.0.1", 8000)
@@ -702,7 +1000,7 @@ class RunConfiguration(HomeTestCase):
         self.assertEqual(loaded["model"]["repo"], entry.repo)
         self.assertEqual(loaded["launcher"], str(C_DIR / "coli"))
         self.assertEqual(loaded["env"]["COLI_VULKAN"], "1")
-        self.assertEqual(loaded["urls"], {"browser": "http://127.0.0.1:8123/",
+        self.assertEqual(loaded["urls"], {"browser": "http://127.0.0.1:8913/",
                                           "openai_base_url": "http://127.0.0.1:8123/v1",
                                           "anthropic_base_url": "http://127.0.0.1:8123"})
         with modeled("linux"):
@@ -716,6 +1014,29 @@ class RunConfiguration(HomeTestCase):
         self.assertIsNone(setup_flow.load_config())
         self.assertEqual(setup_flow.configured_port(), 8000)
 
+    @unittest.skipIf(os.name == "nt", "requires a native POSIX shell")
+    def test_recovery_command_preserves_shell_special_paths(self):
+        bindir = Path(self.tmp.name, "bin")
+        bindir.mkdir()
+        launcher = bindir / "coli"
+        launcher.write_text(
+            "#!" + sys.executable + "\nimport os, sys, json\n"
+            + "print(json.dumps({'args': sys.argv[1:], 'shader': os.environ.get('COLI_VK_SHADERS')}))\n",
+            encoding="utf-8")
+        launcher.chmod(0o700)
+        for name in ("$HOME model", "$(printf expanded)", "owner's models", "模型 é"):
+            with self.subTest(name=name), modeled("linux"):
+                cfg = {"args": ["serve", "--model", name],
+                       "env": {"COLI_VK_SHADERS": name}}
+                result = subprocess.run(
+                    ["/bin/sh", "-c", setup_flow.equivalent_command(cfg)],
+                    env={"PATH": str(bindir) + ":/usr/bin:/bin", "HOME": self.tmp.name},
+                    capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                consumed = json.loads(result.stdout)
+                self.assertEqual(consumed["args"], cfg["args"])
+                self.assertEqual(consumed["shader"], name)
+
     def test_last_turn_speed(self):
         self.assertEqual(setup_flow.last_turn_speed({"turns": [{"wall_s": 4.0, "completion_tokens": 10}]}),
                          2.5)
@@ -726,6 +1047,7 @@ class EngineResolution(HomeTestCase):
     def test_binary_backend(self):
         for content, expected in ((b"\0libvulkan.so.1\0", "vulkan"), (b"VULKAN-1.DLL", "vulkan"),
                                   (b"libcudart.so.12", "cuda"), (b"plain", "cpu"),
+                                  (b"nemochonk_cuda.dll", "cuda"), (b"nemochonk_hip.dll", "cpu"),
                                   (b"coli_cuda.dll vulkan-1.dll", "cuda")):
             path = Path(self.tmp.name, "engine")
             path.write_bytes(b"\x7fELF" + content)
@@ -858,7 +1180,8 @@ class Releases(HomeTestCase):
         self.assertEqual(suffix("linux", "x86_64"), "linux-x86_64.tar.gz")
         self.assertEqual(suffix("win32", "AMD64"), "windows-x86_64.zip")
         self.assertEqual(suffix("darwin", "arm64"), "macos-arm64.tar.gz")
-        self.assertIsNone(suffix("linux", "aarch64"))
+        self.assertEqual(suffix("linux", "aarch64"), "linux-aarch64.tar.gz")
+        self.assertIsNone(suffix("linux", "armv7l"))
 
     def test_find_release_falls_back_to_latest(self):
         seen = []
@@ -916,13 +1239,15 @@ class Releases(HomeTestCase):
     LAYOUTS = {"linux": ("linux-x86_64.tar.gz", ("coli", "qwen36")),
                "win32": ("windows-x86_64.zip", ("coli", "coli.cmd", "qwen36.exe"))}
 
-    def make_archive(self, os_name, vulkan=False):
-        """A release archive; `vulkan`, one since 2.0: Vulkan engines and their shaders."""
+    def make_archive(self, os_name, vulkan=False, extra=()):
+        """A release archive; `vulkan`, one since 2.0: Vulkan engines and their shaders;
+        `extra`, the files of more engines than qwen36."""
         suffix, binaries = self.LAYOUTS[os_name]
         engine = (b"engine vulkan-1.dll" if os_name == "win32" else b"engine libvulkan.so.1") \
             if vulkan else b"engine"
         members = [(name, engine if name.startswith("qwen36") else b"# launcher") for name in binaries]
-        members += [("web/dist/index.html", b"<html></html>"), ("tools/k3_tokenizer.py", b"")]
+        members += [(name, engine) for name in extra]
+        members += [("ui/server.py", b"# the chat UI"), ("tools/k3_tokenizer.py", b"")]
         if vulkan:
             members.append(("shaders/qmatmul.spv", b"\x03\x02\x23\x07"))
         buffer = io.BytesIO()
@@ -960,7 +1285,12 @@ class Releases(HomeTestCase):
         empty = os.path.join(self.tmp.name, f"nothing-here-{os_name}-{vulkan}")
         os.makedirs(empty)
         home = os.path.join(self.tmp.name, f"home-{os_name}-{vulkan}")
+        # The modeled host's processor, not the one running the test: on a host whose
+        # detect_cpu reports no AVX2 (no /proc/cpuinfo, or an older processor) setup
+        # rightly refuses the prebuilt engine, which a test of the download must not hit.
+        modern = {"arch": "x86_64", "name": "a processor with AVX2", "features": ["avx2"]}
         with modeled(os_name), mock.patch.object(setup_flow, "HERE", empty), \
+             mock.patch.object(setup_hw, "detect_cpu", return_value=modern), \
              mock.patch.dict(os.environ, {"COLI_SETUP_HOME": home}), \
              mock.patch.object(setup_flow, "_api_get", side_effect=getter):
             out = []
@@ -973,30 +1303,31 @@ class Releases(HomeTestCase):
             self.assertTrue(os.path.isfile(info["engine"]))
             self.assertEqual(os.path.basename(info["engine"]), engine_name(os_name))
             self.assertTrue(os.path.isfile(setup_flow.launcher_in(info["launcher_dir"])))
-            self.assertTrue(os.path.isfile(os.path.join(info["launcher_dir"], "web", "dist", "index.html")))
+            self.assertTrue(os.path.isfile(os.path.join(info["launcher_dir"], "ui", "server.py")))
             # A model newer than the release is refused with the way forward.
             with self.assertRaises(setup_flow.SetupError) as caught:
                 setup_flow.resolve_engine(family_by_id("qwen36"), setup_catalog.by_id("qwen3-coder-30b"),
                                           {"backend": "cpu", "missing": []}, tc, out=out.append)
             self.assertIn("predates", str(caught.exception))
 
-    def cuda_archive(self, tag):
+    def cuda_archive(self, tag, engines=("qwen36.exe",)):
         """The release's windows-x86_64-cuda.zip: the engines again, built to load
         coli_cuda.dll, the DLL and its runtime."""
         buffer = io.BytesIO()
         with zipfile.ZipFile(buffer, "w") as zf:
-            zf.writestr("qwen36.exe", b"engine coli_cuda.dll vulkan-1.dll")
+            for name in engines:
+                zf.writestr(name, b"engine coli_cuda.dll vulkan-1.dll")
             zf.writestr("coli_cuda.dll", b"MZ")
             zf.writestr("cudart64_12.dll", b"MZ")
             zf.writestr("README-CUDA.txt", f"colibri {tag}: the CUDA backend for Windows")
         return buffer.getvalue()
 
-    def windows_release(self, tag, folder, cuda=True):
+    def windows_release(self, tag, folder, cuda=True, extra=(), cuda_engines=("qwen36.exe",)):
         """The Windows release over HTTP, with its CUDA backend or (an older one) without."""
         name = f"colibri-{tag}-windows-x86_64.zip"
-        files = {name: self.make_archive("win32", vulkan=True)}
+        files = {name: self.make_archive("win32", vulkan=True, extra=extra)}
         if cuda:
-            files[f"colibri-{tag}-windows-x86_64-cuda.zip"] = self.cuda_archive(tag)
+            files[f"colibri-{tag}-windows-x86_64-cuda.zip"] = self.cuda_archive(tag, cuda_engines)
         files["SHA256SUMS.txt"] = "".join(f"{hashlib.sha256(data).hexdigest()}  {n}\n"
                                           for n, data in files.items()).encode()
         urls = self.serve_release(files, folder=folder)
@@ -1007,12 +1338,17 @@ class Releases(HomeTestCase):
         # #2091: a CUDA choice on Windows with no engine here takes the release's
         # engines and unpacks its CUDA backend over them
         tc = dict(TC_ALL, source_checkout=False, can_build=False, can_build_vulkan=False)
+        # The modeled host's processor, not the one running the test (as in
+        # prebuilt_download above): a host whose detect_cpu reports no AVX2 is
+        # rightly refused the prebuilt engine, which this download must not hit.
+        modern = {"arch": "x86_64", "name": "a processor with AVX2", "features": ["avx2"]}
         for cuda in (True, False):
             with self.subTest(cuda=cuda):
                 empty = os.path.join(self.tmp.name, f"nothing-here-{cuda}")
                 os.makedirs(empty)
                 getter = self.windows_release("v2.1.0", f"release-{cuda}", cuda=cuda)
                 with modeled("win32"), mock.patch.object(setup_flow, "HERE", empty), \
+                     mock.patch.object(setup_hw, "detect_cpu", return_value=modern), \
                      mock.patch.dict(os.environ, {"COLI_SETUP_HOME": os.path.join(self.tmp.name, f"h-{cuda}")}), \
                      mock.patch.object(setup_flow, "_api_get", side_effect=getter):
                     out = []
@@ -1028,6 +1364,34 @@ class Releases(HomeTestCase):
                     else:   # a release from before the backend: its Vulkan engines
                         self.assertEqual(info["backend"], "vulkan")
                         self.assertIn("release v2.1.0 has no windows-x86_64-cuda.zip: using Vulkan", said)
+
+    def test_a_package_from_before_glm53_leaves_its_vulkan_build(self):
+        # #2541: v2.1.0's windows-x86_64-cuda.zip has no glm53.exe. A CUDA choice for
+        # GLM-5.3-Flash with that release runs the main archive's Vulkan build, as with
+        # no package at all, and downloads no package; before, the engine fell to the
+        # CPU ("no cuda build"). The package of a later release has glm53.exe
+        tc = dict(TC_ALL, source_checkout=False, can_build=False, can_build_vulkan=False)
+        for tag, carried in (("v2.1.0", False), ("v2.2.0", True)):
+            with self.subTest(tag=tag):
+                empty = os.path.join(self.tmp.name, f"nothing-here-{tag}")
+                os.makedirs(empty)
+                getter = self.windows_release(tag, f"release-{tag}", extra=("glm53.exe",),
+                                              cuda_engines=("qwen36.exe", "glm53.exe") if carried
+                                              else ("qwen36.exe",))
+                with modeled("win32"), mock.patch.object(setup_flow, "HERE", empty), \
+                     mock.patch.dict(os.environ, {"COLI_SETUP_HOME": os.path.join(self.tmp.name, f"h-{tag}")}), \
+                     mock.patch.object(setup_flow, "_api_get", side_effect=getter):
+                    out = []
+                    info = setup_flow.resolve_engine(family_by_id("glm53"), None,
+                                                     {"backend": "cuda", "missing": []}, tc, out=out.append)
+                said = "\n".join(out)
+                self.assertEqual(os.path.basename(info["engine"]), "glm53.exe")
+                self.assertEqual(info["backend"], "cuda" if carried else "vulkan")
+                self.assertEqual("downloading the CUDA backend" in said, carried)
+                self.assertEqual(os.path.isfile(os.path.join(info["launcher_dir"], "coli_cuda.dll")), carried)
+                if not carried:
+                    self.assertIn("the windows-x86_64-cuda.zip of release v2.1.0 has no CUDA build of "
+                                  "glm53: using Vulkan", said)
 
     def test_advertised_release_checksums_cannot_be_skipped(self):
         name = "colibri-v1.12.1-fixture.tar.gz"
@@ -1104,8 +1468,8 @@ class Releases(HomeTestCase):
         self.assertIn("checksum", str(caught.exception))
 
 
-class WholeSetup(HomeTestCase):
-    """`coli setup --yes` from nothing to a written configuration, then a rerun."""
+class SetupFixture(HomeTestCase):
+    """A fake hub with a tiny model, an engine folder and a canned machine for `coli setup`."""
 
     def setUp(self):
         super().setUp()
@@ -1125,8 +1489,6 @@ class WholeSetup(HomeTestCase):
             "rank": 99, "size_class": "small", "summary": "fixture"}]))
         self.engines = os.path.join(self.tmp.name, "c")
         os.makedirs(os.path.join(self.engines, "shaders"))
-        os.makedirs(os.path.join(self.engines, "web", "dist"))
-        Path(self.engines, "web", "dist", "index.html").write_text("<html></html>")
         Path(self.engines, "qwen36").write_bytes(b"\x7fELF libvulkan.so.1")
         Path(self.engines, "coli").write_text("# launcher\n")
         self.models = os.path.join(self.tmp.name, "models")
@@ -1135,9 +1497,17 @@ class WholeSetup(HomeTestCase):
                 mock.patch.dict(os.environ, {"HF_ENDPOINT": self.hub.base,
                                              "COLI_SETUP_CATALOG": catalog}),
                 mock.patch.object(setup_flow, "HERE", self.engines),
+                mock.patch.object(setup_flow, "machine_fit", cpu_fit),
                 mock.patch.object(setup_hw, "detect",
                                   return_value=hw_report(vulkan=IGPU, icd="/home/u/dzn.json")),
                 mock.patch.object(setup_hw, "is_wsl", return_value=False),
+                # the fixture machine has only its loopback: no question about the interface to
+                # listen on, whatever network the test host has (choose_host)
+                mock.patch.object(setup_hw, "detect_interfaces",
+                                  return_value=[{"name": "lo", "ip": "127.0.0.1", "loopback": True}]),
+                # Recommendation and the real download preflight describe this
+                # same fixture machine, independently of the test host's disk.
+                mock.patch.object(setup_hw, "disk_free", return_value=10 * 10**9),
                 mock.patch.object(setup_flow, "toolchain", return_value=TC_ALL),
                 mock.patch.object(setup_flow, "plan_summary",
                                   return_value=("dense part 0.0 GB in RAM", [])),
@@ -1158,6 +1528,10 @@ class WholeSetup(HomeTestCase):
         code = setup_flow.run(lambda a: setup_flow.cmd_setup(a, ui=ui),
                               setup_args(dir=self.models, **overrides))
         return code, out.getvalue()
+
+
+class WholeSetup(SetupFixture):
+    """`coli setup --yes` from nothing to a written configuration, then a rerun."""
 
     def _assert_same_as_command_preserves_paths(self, model_name, engine_name=None):
         self.models = os.path.join(self.tmp.name, model_name)
@@ -1290,6 +1664,24 @@ class WholeSetup(HomeTestCase):
             self.shard,
         )
 
+    def test_no_ui_prints_no_browser_address(self):
+        cfg = {"host": "127.0.0.1", "port": 8000, "urls": setup_flow.urls("127.0.0.1", 8000)}
+        lines = []
+        setup_flow.print_urls(cfg, lines.append, ui=False)
+        self.assertEqual(lines, ["  OpenAI base URL:     http://127.0.0.1:8000/v1",
+                                 "  Anthropic base URL:  http://127.0.0.1:8000"])
+
+    def test_printed_browser_address_is_the_chat_for_an_older_setup(self):
+        # a setup from before the chat UI saved the API's port as the browser's address
+        old = {"host": "127.0.0.1", "port": 8000,
+               "urls": {"browser": "http://127.0.0.1:8000/", "openai_base_url": "http://127.0.0.1:8000/v1",
+                        "anthropic_base_url": "http://127.0.0.1:8000"}}
+        lines = []
+        setup_flow.print_urls(old, lines.append)
+        self.assertEqual(lines, ["  Browser:             http://127.0.0.1:8790/",
+                                 "  OpenAI base URL:     http://127.0.0.1:8000/v1",
+                                 "  Anthropic base URL:  http://127.0.0.1:8000"])
+
     def test_ready_setup_honors_explicit_host(self):
         code, text = self.run_setup(pick="tiny")
         self.assertEqual(code, 0, text)
@@ -1300,7 +1692,7 @@ class WholeSetup(HomeTestCase):
         current = setup_flow.load_config()
         self.assertEqual(current["host"], "127.0.0.2")
         self.assertEqual(current["args"][current["args"].index("--host") + 1], "127.0.0.2")
-        self.assertEqual(current["urls"]["browser"], "http://127.0.0.2:8000/")
+        self.assertEqual(current["urls"]["browser"], "http://127.0.0.2:8790/")
         self.assertEqual(current["model_dir"], previous["model_dir"])
         self.assertEqual(
             Path(current["model_dir"], "model-00000.safetensors").read_bytes(),
@@ -1317,7 +1709,7 @@ class WholeSetup(HomeTestCase):
         current = setup_flow.load_config()
         self.assertEqual(current["port"], 8123)
         self.assertEqual(current["args"][current["args"].index("--port") + 1], "8123")
-        self.assertEqual(current["urls"]["browser"], "http://127.0.0.1:8123/")
+        self.assertEqual(current["urls"]["browser"], "http://127.0.0.1:8913/")
         self.assertEqual(current["model_dir"], previous["model_dir"])
         self.assertEqual(
             Path(current["model_dir"], "model-00000.safetensors").read_bytes(),
@@ -1532,6 +1924,26 @@ class WholeSetup(HomeTestCase):
         self.assertIn("Build for Vulkan instead?", asked.call_args[0][0])
         self.assertIn("build-cuda.log", setup_flow.read_state()["message"])
 
+    def test_an_unused_nvidia_card_is_asked_about_before_the_download(self):
+        # #2846: nothing to install would open a GPU path for the model, so the setup
+        # asks before the download; "no" stops there, with the way to pick another model
+        Path(self.engines, "qwen36").write_bytes(b"\x7fELF plain")
+        a100 = dict(RTX, name="NVIDIA A100-PCIE-40GB", compute_cap="8.0", driver_model="TCC")
+        decision = {"backend": "cpu", "reason": "NVIDIA A100-PCIE-40GB found, but ...",
+                    "missing": [], "gpu": None, "gpu_unused": a100["name"]}
+        out = io.StringIO()
+        ui = setup_flow.UI(True, stream=out)
+        with mock.patch.object(setup_hw, "detect", return_value=hw_report(nvidia=[a100])), \
+             mock.patch.object(setup_flow, "choose_backend", return_value=decision), \
+             mock.patch.object(setup_flow, "download_model") as download, \
+             mock.patch("builtins.input", side_effect=["n"]) as asked:
+            code = setup_flow.run(lambda a: setup_flow.cmd_setup(a, ui=ui),
+                                  setup_args(dir=self.models, pick="tiny", yes=False))
+        self.assertEqual(code, 1, out.getvalue())
+        self.assertIn("on the CPU?", asked.call_args[0][0])
+        download.assert_not_called()
+        self.assertIn("coli setup --reconfigure", setup_flow.read_state()["message"])
+
     def test_a_resumed_setup_does_not_build_the_failed_backend_again(self):
         build, calls = self.failing_build("cuda")
         real = setup_download.download_repo
@@ -1610,7 +2022,8 @@ class WholeSetup(HomeTestCase):
         self.assertEqual(second.id, [r for r in rows if r["fits"]][1]["entry"].id)
         menu = out.getvalue()
         self.assertIn("[recommended]", menu)
-        self.assertIn(setup_catalog.FITS_EXPLAINED, menu)
+        self.assertIn("the speed is an estimate of decode here", menu)
+        self.assertIn("tok/s, CPU", menu)
         self.assertIn("type a number from 1", menu)
 
     def test_json_mode_prints_the_configuration(self):
@@ -1663,6 +2076,28 @@ class WholeSetup(HomeTestCase):
         rows = json.loads(out.getvalue()[out.getvalue().index("["):])
         self.assertEqual(rows[0]["id"], "tiny")
         self.assertTrue(rows[0]["recommended"])
+
+    def test_list_json_without_disk_has_no_recommendation(self):
+        out = io.StringIO()
+        with mock.patch.object(setup_hw, "disk_free", return_value=0), \
+             contextlib.redirect_stdout(out):
+            code = setup_flow.run(setup_flow.cmd_setup, setup_args(list=True, json=True))
+        self.assertEqual(code, 0)
+        rows = json.loads(out.getvalue()[out.getvalue().index("["):])
+        self.assertEqual(rows[0]["id"], "tiny")
+        self.assertFalse(rows[0]["recommended"])
+        self.assertFalse(rows[0]["fits"])
+        self.assertEqual(rows[0]["status"], "needs-disk")
+
+    def test_download_without_disk_stops_before_transfer(self):
+        # Override the fixture capacity explicitly to keep the production guard
+        # tested at the download boundary, after the real local hub listing.
+        ui = setup_flow.UI(False, stream=io.StringIO())
+        with mock.patch.object(setup_hw, "disk_free", return_value=0), \
+                mock.patch.object(setup_download, "download_repo") as transfer:
+            with self.assertRaisesRegex(setup_flow.SetupError, "Free some space"):
+                setup_flow.download_model(ui, setup_catalog.by_id("tiny"), self.models)
+        transfer.assert_not_called()
 
 
 FAKE_SERVER = r'''
@@ -1781,6 +2216,15 @@ class ServerControl(HomeTestCase):
         result = setup_flow.stop_server(self.cfg, out=lambda *_: None)
         self.assertTrue(result["stopped"], result)
         self.assertEqual(self.wait_state(self.cfg, "stopped")["state"], "stopped")
+
+    def test_no_ui_reaches_the_launcher(self):
+        # `coli start --no-ui` (the desktop app): `coli web --no-ui`, the API without the chat UI
+        status = setup_flow.start_server(self.cfg, background=True, open_browser=False,
+                                         out=lambda *_: None, wait=10, ui=False)
+        self.pids.append(status["pid"])
+        self.wait_state(self.cfg, "ready")
+        seen = json.loads(Path(self.env_out).read_text())
+        self.assertIn("--no-ui", seen["argv"])
 
     def test_a_taken_port_moves_to_the_next_free_one(self):
         self.port = quiet_port_pair()      # pick_port tries the next one: keep it out of reach
@@ -1942,6 +2386,27 @@ class ServerControl(HomeTestCase):
             result = setup_flow.server_status(self.cfg)
             self.assertEqual(result["state"], "loading")
             self.assertEqual(result["pid"], process.pid)
+        finally:
+            pidfile.unlink(missing_ok=True)
+            process.terminate()
+            process.wait(timeout=5)
+
+    def test_another_setup_s_server_on_the_port_is_not_this_one(self):
+        """A colibri another folder started on this setup's port (its pidfile names another model): this setup
+        counts as stopped, so a start moves to another port and a stop never reaches it."""
+        pidfile = Path(setup_flow.serve_pidfile(self.port))
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            other = os.path.join(self.tmp.name, "elsewhere", "Bonsai-4B")
+            pidfile.write_text(f"{process.pid} {other}\n")
+            result = setup_flow.server_status(self.cfg)
+            self.assertEqual(result["state"], "stopped")
+            self.assertIsNone(result["pid"])
+            self.assertEqual(result["other"], {"pid": process.pid, "model": other})
+            pidfile.write_text(f"{process.pid} {self.tmp.name}\n")   # this setup's own model: its server
+            result = setup_flow.server_status(self.cfg)
+            self.assertEqual((result["state"], result["pid"]), ("loading", process.pid))
+            self.assertNotIn("other", result)
         finally:
             pidfile.unlink(missing_ok=True)
             process.terminate()
@@ -2200,7 +2665,7 @@ class ConfiguredCuda(Releases):
         engines = os.path.join(self.tmp.name, "colibri-2.1.0")
         self.windows_engines(engines)
         for kwargs in ({"requested": "vulkan"}, {"requested": "cpu", "backend": "cpu"},
-                       {"cards": [{"name": "NVIDIA GeForce RTX 2070", "compute_cap": "7.5"}]},
+                       {"cards": [{"name": "NVIDIA GeForce GTX 1080", "compute_cap": "6.1"}]},
                        {"cards": []}):
             with self.subTest(**{k: str(v) for k, v in kwargs.items()}):
                 cfg = self.configured(engines, **kwargs)
@@ -2238,6 +2703,39 @@ class ConfiguredCuda(Releases):
         self.assertEqual(getter.call_count, asked)
         self.assertEqual(setup_flow.load_config()["backend"], "vulkan")
 
+    def test_a_package_without_the_engine_leaves_it_on_vulkan(self):
+        # #2541: v2.1.0's package has no glm53.exe. A GLM-5.3-Flash setup on that
+        # release's Vulkan engine stays on it, and the package is not downloaded
+        runtime = os.path.join(self.home, "runtime", "colibri-v2.1.0")
+        self.windows_engines(runtime, dll=False)
+        Path(runtime, "glm53.exe").write_bytes(b"engine vulkan-1.dll")
+        self.configured(runtime, family="glm53")
+        getter = mock.Mock(side_effect=self.windows_release("v2.1.0", "release", extra=("glm53.exe",)))
+        with modeled("win32"), mock.patch.object(setup_flow, "_api_get", getter):
+            said = self.rerun()
+        self.assertNotIn("fetching it", said)
+        self.assertNotIn("CUDA from now on", said)
+        self.assertEqual(getter.call_count, 0)
+        self.assertFalse(os.path.isfile(os.path.join(runtime, "coli_cuda.dll")))
+        cfg = setup_flow.load_config()
+        self.assertEqual(cfg["backend"], "vulkan")
+        self.assertEqual(cfg["env"]["COLI_VULKAN"], "1")
+
+    def test_a_later_package_puts_glm53_on_cuda(self):
+        # #2541: the package of a release after v2.1.0 has glm53.exe
+        runtime = os.path.join(self.home, "runtime", "colibri-v2.2.0")
+        self.windows_engines(runtime, dll=False)
+        Path(runtime, "glm53.exe").write_bytes(b"engine vulkan-1.dll")
+        self.configured(runtime, family="glm53")
+        getter = self.windows_release("v2.2.0", "release", extra=("glm53.exe",),
+                                      cuda_engines=("qwen36.exe", "glm53.exe"))
+        with modeled("win32"), mock.patch.object(setup_flow, "_api_get", side_effect=getter):
+            said = self.rerun()
+        self.assertIn("Release v2.2.0 has a CUDA backend for the NVIDIA card: fetching it.", said)
+        cfg = setup_flow.load_config()
+        self.assertEqual(cfg["backend"], "cuda")
+        self.assertNotIn("COLI_VULKAN", cfg["env"])
+
     def test_an_unreachable_release_is_asked_again_and_the_setup_goes_on(self):
         runtime = os.path.join(self.home, "runtime", "colibri-v2.1.0")
         self.windows_engines(runtime, dll=False)
@@ -2264,6 +2762,21 @@ class CommandLine(HomeTestCase):
         result = self.coli("status", "--json")
         self.assertEqual(json.loads(result.stdout)["configured"], False)
         self.assertEqual(self.coli("logs").returncode, 1)
+
+    def test_logs_counts_lines_from_the_end(self):
+        """-n is how many lines from the end, at least one: 0 printed the whole log,
+        and -3 all of it but its first three lines."""
+        Path(setup_flow._ensure_log("serve")).write_text("".join(f"line {i}\n" for i in range(1, 11)))
+        result = self.coli("logs", "-n", "3")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip().splitlines()[-3:], ["line 8", "line 9", "line 10"])
+        self.assertNotIn("line 7", result.stdout)
+        for bad in ("0", "-3", "x"):
+            with self.subTest(lines=bad):
+                result = self.coli("logs", "-n", bad)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("argument -n/--lines", result.stderr)
+                self.assertNotIn("line 4", result.stdout)
 
     def test_setup_help_lists_the_options(self):
         result = self.coli("setup", "--help")
@@ -2304,6 +2817,36 @@ class LinuxVulkanHeadersTests(unittest.TestCase):
             tc = setup_flow.toolchain(here=str(C_DIR))
         self.assertTrue(tc["vulkan_headers"])
         asked.assert_called_once()
+
+
+class BsdToolchainTests(unittest.TestCase):
+    """toolchain() on the BSDs: `make` there is BSD make, which stops at the first GNU
+    conditional of the Makefile, so the build is GNU make's, `gmake`."""
+
+    def which(self, found):
+        return lambda name, *a, **k: found.get(name)
+
+    def test_freebsd_builds_with_gmake(self):
+        found = {"make": "/usr/bin/make", "gmake": "/usr/local/bin/gmake", "gcc": "/usr/local/bin/gcc"}
+        with modeled("freebsd15"), mock.patch.object(setup_flow.shutil, "which", side_effect=self.which(found)):
+            tc = setup_flow.toolchain(here=str(C_DIR))
+            cmd, _cwd, _env = setup_flow.make_command(family_by_id("glm"), "cpu", tc)
+        self.assertEqual(tc["make"], "/usr/local/bin/gmake")
+        self.assertTrue(tc["can_build"])
+        self.assertEqual(cmd[0], "/usr/local/bin/gmake")
+
+    def test_bsd_make_alone_cannot_build(self):
+        found = {"make": "/usr/bin/make", "gcc": "/usr/local/bin/gcc"}
+        with modeled("freebsd15"), mock.patch.object(setup_flow.shutil, "which", side_effect=self.which(found)):
+            tc = setup_flow.toolchain(here=str(C_DIR))
+        self.assertIsNone(tc["make"])
+        self.assertFalse(tc["can_build"])
+
+    def test_linux_and_macos_keep_make(self):
+        found = {"make": "/usr/bin/make", "gmake": "/opt/homebrew/bin/gmake", "gcc": "/usr/bin/gcc"}
+        for os_name in ("linux", "darwin"):
+            with modeled(os_name), mock.patch.object(setup_flow.shutil, "which", side_effect=self.which(found)):
+                self.assertEqual(setup_flow.gnu_make(), "/usr/bin/make")
 
 
 class WindowsToolchainTests(unittest.TestCase):
@@ -2362,6 +2905,81 @@ class WindowsToolchainTests(unittest.TestCase):
     def test_msys2_build_packages_include_libgomp(self):
         self.assertIn("mingw-w64-ucrt-x86_64-libgomp", setup_flow.PACKAGES["msys2"][1]["build"])
 
+    def fake_gcc(self, answer):
+        """A stand-in gcc whose -print-file-name=libgomp.a says `answer`."""
+        path = os.path.join(self.tmp.name, "fake-gcc-" + str(abs(hash(answer))))
+        with open(path, "w") as f:
+            f.write(f'#!/bin/sh\necho "{answer}"\n')
+        os.chmod(path, 0o755)
+        return path
+
+    @unittest.skipIf(sys.platform == "win32", "the stand-in compiler is a shell script")
+    def test_a_gcc_without_libgomp_a_is_noticed(self):
+        # gcc 16 on MSYS2 has no libgomp.a until its libgomp package is installed (#2612);
+        # -print-file-name then echoes the bare name back.
+        self.assertTrue(setup_flow._cc_lacks_static_openmp(self.fake_gcc("libgomp.a")))
+        self.assertFalse(setup_flow._cc_lacks_static_openmp(self.fake_gcc("/ucrt64/lib/libgomp.a")))
+
+    def test_a_compiler_that_cannot_be_asked_is_not_blamed(self):
+        self.assertFalse(setup_flow._cc_lacks_static_openmp(os.path.join(self.tmp.name, "no-such-gcc")))
+
+
+
+class DownloadProgressTest(HomeTestCase):
+    def test_resumed_download_speed_ignores_bytes_already_on_disk(self):
+        entry = mock.Mock(repo="tester/m", revision="main", include=None, exclude=None, id="m")
+        model_dir = os.path.join(self.tmp.name, "model")
+        os.makedirs(model_dir)
+        stream = io.StringIO()
+        stream.isatty = lambda: True
+        ui = setup_flow.UI(False, stream=stream)
+        clock = {"t": 1_000.0}
+        total = 1_000_000_000
+
+        def pull(*args, progress, **kwargs):
+            clock["t"] = 1_000.0
+            progress({"file": "config.json", "done": 1_000, "total": total, "fresh": 0})
+            clock["t"] = 1_000.3
+            progress({"file": "model.safetensors", "done": 900_000_000, "total": total, "fresh": 0})
+            clock["t"] = 1_002.3
+            progress({"file": "model.safetensors", "done": 902_000_000, "total": total, "fresh": 2_000_000})
+
+        with mock.patch.object(setup_download, "hf_token", return_value=None), \
+             mock.patch.object(setup_download, "list_repo_files",
+                               return_value=[{"path": "model.safetensors", "size": total}]), \
+             mock.patch.object(setup_download, "bytes_present", return_value=900_000_000), \
+             mock.patch.object(setup_hw, "disk_free", return_value=None), \
+             mock.patch.object(setup_hw, "is_wsl", return_value=False), \
+             mock.patch.object(setup_flow.time, "time", side_effect=lambda: clock["t"]), \
+             mock.patch.object(setup_flow, "write_state"), \
+             mock.patch.object(setup_flow, "write_state_throttled"), \
+             mock.patch.object(setup_download, "download_repo", side_effect=pull):
+            setup_flow.download_model(ui, entry, model_dir)
+        text = stream.getvalue()
+        self.assertIn("resuming:", text)
+        lines = [line.strip() for line in text.split("\r") if line.strip()]
+        verified = next(line for line in lines if "90.0%" in line)
+        self.assertIn("?", verified)
+        self.assertNotIn("MB/s", verified)
+        moving = next(line for line in lines if "90.2%" in line)
+        self.assertIn("1.0 MB/s", moving)
+        self.assertIn("2 min left", moving)
+
+
+class SetupPortValidation(unittest.TestCase):
+    def test_explicit_invalid_port_stops_before_setup_work(self):
+        # In particular, zero must not disappear into the default-port fallback.
+        for port in (0, -1, 65536):
+            for saved in (None, {"status": "ready", "port": 8123}):
+                with self.subTest(port=port, saved=saved), \
+                     mock.patch.object(setup_flow, "load_config", return_value=saved) as load, \
+                     mock.patch.object(setup_flow, "write_state") as state, \
+                     mock.patch.object(setup_hw, "detect", side_effect=AssertionError("hardware probed")) as detect:
+                    with self.assertRaisesRegex(setup_flow.SetupError, "port must be from 1 to 65535"):
+                        setup_flow.cmd_setup(setup_args(port=port))
+                    load.assert_not_called()
+                    state.assert_not_called()
+                    detect.assert_not_called()
 
 
 class PortFreeTest(unittest.TestCase):
@@ -2390,6 +3008,1186 @@ class PortFreeTest(unittest.TestCase):
         finally:
             server.close()
         self.assertTrue(setup_flow.port_free("127.0.0.1", free_port()))
+
+
+# ---------------------------------------------------------------- the SYCL backend (setup_sycl.py)
+
+import setup_sycl  # noqa: E402
+
+LDCONFIG_ARC = """1290 libs found in cache `/etc/ld.so.cache'
+	libze_loader.so.1 (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libze_loader.so.1
+	libze_loader.so (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libze_loader.so
+	libze_intel_gpu.so.1 (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libze_intel_gpu.so.1
+	libhwloc.so.15 (libc6,x86-64) => /usr/lib/x86_64-linux-gnu/libhwloc.so.15
+"""
+ICPX_VERSION = ("Intel(R) oneAPI DPC++/C++ Compiler 2026.2.0 (2026.2.0.20261001)\n"
+                "Target: x86_64-unknown-linux-gnu\nThread model: posix\n")
+UBUNTU_2604 = {"ID": "ubuntu", "ID_LIKE": "debian", "VERSION_ID": "26.04", "PRETTY_NAME": "Ubuntu 26.04.1 LTS"}
+UBUNTU_2404 = {"ID": "ubuntu", "ID_LIKE": "debian", "VERSION_ID": "24.04"}
+DEBIAN_13 = {"ID": "debian", "VERSION_ID": "13"}
+FEDORA_43 = {"ID": "fedora", "VERSION_ID": "43"}
+ROCKY_9 = {"ID": "rocky", "ID_LIKE": "rhel centos fedora", "VERSION_ID": "9.5"}
+
+
+def oneapi_tree(root, version="2026.2", latest=True):
+    """A oneAPI folder as the installer lays it out: compiler/<version> with icpx and the runtime's
+    libraries, umf/<version>, setvars.sh, the "latest" links"""
+    comp = Path(root, "compiler", version)
+    (comp / "bin").mkdir(parents=True)
+    (comp / "bin" / "icpx").write_text("#!/bin/sh\n")
+    (comp / "lib").mkdir()
+    for name in ("libsycl.so.9", "libintlc.so.5", "libur_loader.so.0", "libur_adapter_level_zero.so.0"):
+        (comp / "lib" / name).write_text("")
+    umf = Path(root, "umf", "1.2", "lib")
+    umf.mkdir(parents=True)
+    (umf / "libumf.so.1").write_text("")
+    Path(root, "setvars.sh").write_text("# setvars\n")
+    if latest:
+        Path(root, "compiler", "latest").symlink_to(version)
+        Path(root, "umf", "latest").symlink_to("1.2")
+    return str(comp / "bin" / "icpx")
+
+
+class SyclToolchain(unittest.TestCase):
+    def test_icpx_on_the_path_wins(self):
+        self.assertEqual(setup_sycl.find_icpx({}, which=lambda name: f"/usr/bin/{name}"), "/usr/bin/icpx")
+
+    def test_icpx_from_cmplr_root_oneapi_root_and_the_newest_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            icpx = oneapi_tree(tmp)
+            nothing = lambda name: None
+            self.assertEqual(setup_sycl.find_icpx({"CMPLR_ROOT": str(Path(tmp, "compiler", "2026.2"))}, nothing), icpx)
+            self.assertEqual(setup_sycl.find_icpx({"ONEAPI_ROOT": tmp}, nothing),
+                             str(Path(tmp, "compiler", "latest", "bin", "icpx")))
+        with tempfile.TemporaryDirectory() as tmp:
+            oneapi_tree(tmp, "2026.2", latest=False)
+            newer = Path(tmp, "compiler", "2026.10", "bin")
+            newer.mkdir(parents=True)
+            (newer / "icpx").write_text("")
+            self.assertEqual(setup_sycl.find_icpx({"ONEAPI_ROOT": tmp}, lambda name: None), str(newer / "icpx"))
+        with mock.patch.object(setup_sycl, "ONEAPI_DEFAULT_ROOTS", ()):
+            self.assertIsNone(setup_sycl.find_icpx({}, lambda name: None))
+
+    def test_the_version(self):
+        self.assertEqual(setup_sycl.parse_icpx_version(ICPX_VERSION), "2026.2.0")
+        self.assertEqual(setup_sycl.parse_icpx_version(
+            "Intel(R) oneAPI DPC++/C++ Compiler 2025.3.3 (2025.3.3.20251215)"), "2025.3.3")
+        self.assertIsNone(setup_sycl.parse_icpx_version("clang version 21"))
+        self.assertIsNone(setup_sycl.parse_icpx_version(""))
+
+    def test_the_runtime_folders_are_real_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = os.path.realpath(tmp)
+            oneapi_tree(tmp)
+            icpx = setup_sycl.find_icpx({"ONEAPI_ROOT": tmp}, lambda name: None)
+            self.assertEqual(setup_sycl.compiler_root(icpx), os.path.join(tmp, "compiler", "2026.2"))
+            self.assertEqual(setup_sycl.oneapi_root_of(icpx), tmp)
+            self.assertEqual(setup_sycl.runtime_library_dirs(icpx),
+                             [os.path.join(tmp, "compiler", "2026.2", "lib"), os.path.join(tmp, "umf", "1.2", "lib")])
+
+    def test_ldconfig(self):
+        found = setup_sycl.parse_ldconfig(LDCONFIG_ARC)
+        self.assertEqual(found["libze_loader.so.1"], "/usr/lib/x86_64-linux-gnu/libze_loader.so.1")
+        self.assertNotIn("1290", found)
+        self.assertEqual(setup_sycl.find_library("libze_loader.so.1", found), found["libze_loader.so.1"])
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "libumf.so.1").write_text("")
+            with mock.patch.object(setup_sycl, "SYSTEM_LIB_DIRS", ()):
+                self.assertEqual(setup_sycl.find_library("libumf.so.1", {}, [tmp]), os.path.join(tmp, "libumf.so.1"))
+                self.assertIsNone(setup_sycl.find_library("libnothing.so.1", {}, [tmp]))
+
+    def info(self, tmp, ldconfig=LDCONFIG_ARC, have=("ocloc", "g++", "ldconfig")):
+        icpx = oneapi_tree(tmp)
+
+        def run(cmd):
+            return ICPX_VERSION if cmd[0].endswith("icpx") else ldconfig
+        which = lambda name: (icpx if name == "icpx" else f"/usr/bin/{name}" if name in have else None)
+        with mock.patch.object(setup_sycl.shutil, "which", side_effect=which), \
+                mock.patch.object(setup_sycl, "SYSTEM_LIB_DIRS", ()):
+            return setup_sycl.toolchain_info({}, which=which, run=run)
+
+    def test_everything_there(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            info = self.info(tmp)
+        self.assertEqual(info["icpx_version"], "2026.2.0")
+        self.assertTrue(info["setvars"].endswith("setvars.sh"))
+        self.assertEqual(info["ocloc"], "/usr/bin/ocloc")
+        self.assertEqual(info["ze_loader"], "/usr/lib/x86_64-linux-gnu/libze_loader.so.1")
+        self.assertEqual(info["ze_gpu"], "/usr/lib/x86_64-linux-gnu/libze_intel_gpu.so.1")
+        self.assertEqual(len(info["sycl_lib_dirs"]), 2)
+
+    def test_the_compiler_without_the_runtime(self):
+        # the control host's case: oneAPI installed, no Level Zero, no ocloc
+        with tempfile.TemporaryDirectory() as tmp:
+            info = self.info(tmp, ldconfig="", have=("g++",))
+        self.assertTrue(info["icpx"])
+        self.assertIsNone(info["ze_loader"])
+        self.assertIsNone(info["ze_gpu"])
+        self.assertIsNone(info["ocloc"])
+        self.assertEqual(setup_sycl.needs_for([{"family": "bmg"}], dict(info, can_build=True))[0],
+                         ["runtime", "ocloc", "hwloc"])
+
+    def test_the_setup_toolchain_carries_it(self):
+        info = {"icpx": "/opt/intel/oneapi/compiler/latest/bin/icpx", "cxx": "/usr/bin/g++",
+                "ze_loader": "/l/libze_loader.so.1", "ze_gpu": "/l/libze_intel_gpu.so.1", "hwloc": "/l/h"}
+        with mock.patch.object(setup_flow.sys, "platform", "linux"), \
+                mock.patch.object(setup_flow.shutil, "which", side_effect={"gcc": "/usr/bin/gcc"}.get), \
+                mock.patch.object(setup_sycl, "toolchain_info", return_value=info), \
+                mock.patch.object(setup_flow, "gnu_make", return_value="/usr/bin/make"), \
+                mock.patch.object(setup_flow, "_nvcc", return_value=None), \
+                mock.patch.object(setup_flow, "_cc_finds_vulkan_h", return_value=False):
+            tc = setup_flow.toolchain(str(C_DIR))
+            self.assertTrue(tc["can_build_sycl"])
+            self.assertTrue(tc["sycl_runtime"])
+            with mock.patch.object(setup_sycl, "toolchain_info", return_value=dict(info, icpx=None, ze_gpu=None)):
+                tc = setup_flow.toolchain(str(C_DIR))
+            self.assertFalse(tc["can_build_sycl"])
+            self.assertFalse(tc["sycl_runtime"])
+        with mock.patch.object(setup_flow.sys, "platform", "darwin"), \
+                mock.patch.object(setup_sycl, "toolchain_info", side_effect=AssertionError("probed")), \
+                mock.patch.object(setup_flow, "gnu_make", return_value="/usr/bin/make"), \
+                mock.patch.object(setup_flow, "_nvcc", return_value=None):
+            self.assertFalse(setup_flow.toolchain(str(C_DIR))["can_build_sycl"])
+
+
+B60_CARD = {"index": 1, "pci_address": "0000:46:00.0", "device_id": "0xe211", "name": "Arc Pro B60",
+            "family": "bmg", "driver": "xe", "render_node": "/dev/dri/renderD129", "render_access": True,
+            "render_group": "render", "integrated": False, "total_bytes": 24480 * 2**20}
+TC_SYCL = dict(TC_ALL, icpx="/opt/intel/oneapi/compiler/latest/bin/icpx", icpx_version="2026.2.0",
+               oneapi_root="/opt/intel/oneapi", setvars="/opt/intel/oneapi/setvars.sh", ocloc="/usr/bin/ocloc",
+               cxx="/usr/bin/g++", ze_loader="/usr/lib/libze_loader.so.1", ze_gpu="/usr/lib/libze_intel_gpu.so.1",
+               hwloc="/usr/lib/libhwloc.so.15", opencl_icd=True,
+               sycl_lib_dirs=["/opt/intel/oneapi/compiler/2026.2/lib", "/opt/intel/oneapi/umf/1.2/lib"],
+               can_build_sycl=True, sycl_runtime=True)
+TC_NO_ONEAPI = dict(TC_SYCL, icpx=None, icpx_version=None, oneapi_root=None, setvars=None, ocloc=None,
+                    ze_loader=None, ze_gpu=None, sycl_lib_dirs=[], can_build_sycl=False, sycl_runtime=False)
+
+
+class SyclNeeds(unittest.TestCase):
+    def test_nothing_missing(self):
+        self.assertEqual(setup_sycl.needs_for([B60_CARD], TC_SYCL), ([], []))
+
+    def test_every_piece(self):
+        tc = dict(TC_NO_ONEAPI, can_build=False, hwloc=None)
+        self.assertEqual(setup_sycl.needs_for([B60_CARD], tc)[0], ["build", "compiler", "runtime", "ocloc", "hwloc"])
+        self.assertEqual(setup_sycl.needs_for([B60_CARD], dict(TC_SYCL, cxx=None))[0], ["cxx"])
+
+    def test_an_unknown_part_needs_no_ocloc(self):
+        # its build is SPIR-V, which the driver compiles at first use
+        card = dict(B60_CARD, family=None, device_id="0x56a0")
+        self.assertEqual(setup_sycl.needs_for([card], dict(TC_SYCL, ocloc=None))[0], [])
+
+    def test_a_render_node_this_user_cannot_open(self):
+        card = dict(B60_CARD, render_access=False, render_group="render")
+        self.assertEqual(setup_sycl.needs_for([card, B60_CARD], TC_SYCL), ([], ["render"]))
+
+
+class SyclInstallPlan(unittest.TestCase):
+    def plan(self, needs, os_info, kind="debian", **kw):
+        kw.setdefault("exists", lambda path: False)
+        kw.setdefault("which", lambda name: f"/usr/bin/{name}")
+        return setup_sycl.install_plan(needs, os_info, kind, **kw)
+
+    def test_ubuntu_everything(self):
+        plan = self.plan(["compiler", "runtime", "ocloc"], UBUNTU_2604, groups=["render"], user="ana")
+        self.assertEqual([s["show"] for s in plan["steps"]], [
+            "curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB "
+            "| sudo gpg --dearmor --yes -o /usr/share/keyrings/oneapi-archive-keyring.gpg",
+            "echo 'deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi "
+            "all main' | sudo tee /etc/apt/sources.list.d/oneAPI.list > /dev/null",
+            "sudo apt-get update",
+            "sudo apt-get install -y intel-oneapi-compiler-dpcpp-cpp intel-opencl-icd libze-intel-gpu1 libze1 intel-ocloc",
+            "sudo usermod -aG render ana"])
+        self.assertTrue(plan["relogin"])
+        self.assertEqual(plan["manual"], [])
+        self.assertEqual(plan["repository"]["list"], "/etc/apt/sources.list.d/oneAPI.list")
+        sources = {item["what"]: item["source"] for item in plan["items"]}
+        self.assertEqual(sources[setup_sycl.NEED_WHAT["compiler"]],
+                         "Intel's oneAPI repository, https://apt.repos.intel.com/oneapi")
+        self.assertEqual(sources[setup_sycl.NEED_WHAT["runtime"]], "your distribution's archive")
+        text = "\n".join(setup_sycl.describe_plan(plan, "/s/logs/install-sycl.log"))
+        for piece in ("intel-oneapi-compiler-dpcpp-cpp", "GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB",
+                      "/etc/apt/sources.list.d/oneAPI.list", "/s/logs/install-sycl.log",
+                      "sudo usermod -aG render ana", "next login"):
+            self.assertIn(piece, text)
+
+    def test_the_repository_once_and_its_tools_first(self):
+        plan = self.plan(["compiler"], UBUNTU_2604, exists=lambda path: path == setup_sycl.ONEAPI_APT["list"])
+        self.assertEqual([s["show"] for s in plan["steps"]],
+                         ["sudo apt-get update", "sudo apt-get install -y intel-oneapi-compiler-dpcpp-cpp"])
+        self.assertNotIn("repository", plan)
+        plan = self.plan(["compiler"], UBUNTU_2604, which=lambda name: None)
+        self.assertEqual([s["show"] for s in plan["steps"]][:2],
+                         ["sudo apt-get update", "sudo apt-get install -y ca-certificates curl gnupg"])
+
+    def test_as_root_no_sudo(self):
+        plan = self.plan(["runtime", "build"], UBUNTU_2604, root=True)
+        self.assertEqual([s["show"] for s in plan["steps"]],
+                         ["apt-get update", "apt-get install -y intel-opencl-icd libze-intel-gpu1 libze1 build-essential"])
+
+    def test_a_release_whose_runtime_predates_the_card(self):
+        plan = self.plan(["compiler", "runtime", "ocloc"], UBUNTU_2404)
+        self.assertIn("sudo apt-get install -y intel-oneapi-compiler-dpcpp-cpp", [s["show"] for s in plan["steps"]])
+        self.assertEqual(len(plan["manual"]), 2)
+        self.assertIn("predate the card", plan["manual"][0])
+        self.assertIn("https://dgpu-docs.intel.com", plan["manual"][0])
+        self.assertEqual(setup_sycl.distro_runtime_suffices(DEBIAN_13), True)
+        self.assertEqual(setup_sycl.distro_runtime_suffices({"ID": "debian", "VERSION_ID": "12"}), False)
+        self.assertIsNone(setup_sycl.distro_runtime_suffices({"ID": "linuxmint", "VERSION_ID": "22"}))
+
+    def test_fedora_and_its_rebuilds(self):
+        plan = self.plan(["compiler", "runtime", "cxx"], FEDORA_43, kind="fedora")
+        shown = [s["show"] for s in plan["steps"]]
+        self.assertTrue(shown[0].startswith("printf '[oneAPI]\\nname=Intel oneAPI repository\\nbaseurl=https://yum.repos.intel.com/oneapi"))
+        self.assertTrue(shown[0].endswith("| sudo tee /etc/yum.repos.d/oneAPI.repo > /dev/null"))
+        self.assertEqual(shown[1], "sudo dnf install -y intel-oneapi-compiler-dpcpp-cpp intel-compute-runtime "
+                                   "oneapi-level-zero gcc-c++")
+        plan = self.plan(["compiler", "runtime"], ROCKY_9, kind="fedora")
+        self.assertEqual([s["show"] for s in plan["steps"]][1], "sudo dnf install -y intel-oneapi-compiler-dpcpp-cpp")
+        self.assertIn("Intel's packages", plan["manual"][0])
+
+    def test_elsewhere_in_words(self):
+        plan = self.plan(["compiler", "runtime", "build"], {"ID": "arch"}, kind="arch")
+        self.assertEqual(plan["steps"], [])
+        self.assertEqual(len(plan["manual"]), 3)
+        self.assertIn(setup_sycl.ONEAPI_DOWNLOAD, plan["manual"][0])
+
+    def test_steps(self):
+        self.assertTrue(setup_sycl.can_run_steps(root=True, which=lambda name: None))
+        self.assertTrue(setup_sycl.can_run_steps(root=False, which=lambda name: "/usr/bin/sudo"))
+        self.assertFalse(setup_sycl.can_run_steps(root=False, which=lambda name: None))
+
+
+class FakeProcess:
+    def __init__(self, cmd, lines, code):
+        self.cmd, self.stdout, self.code = cmd, iter(lines), code
+
+    def wait(self):
+        return self.code
+
+
+class SyclInstallRun(unittest.TestCase):
+    def test_each_step_printed_run_and_logged(self):
+        plan = {"steps": [{"show": "sudo apt-get update"}, {"show": "sudo apt-get install -y libze1"}]}
+        ran = []
+
+        def popen(cmd, **kw):
+            ran.append(cmd)
+            return FakeProcess(cmd, ["Reading package lists... Done\n"], 0)
+        said = []
+        with tempfile.TemporaryDirectory() as tmp:
+            log = os.path.join(tmp, "logs", "install-sycl.log")
+            self.assertEqual(setup_sycl.run_install(plan, log, said.append, popen), (True, None))
+            text = Path(log).read_text()
+        self.assertEqual(ran, [["sh", "-c", "sudo apt-get update"], ["sh", "-c", "sudo apt-get install -y libze1"]])
+        self.assertEqual(said[0], "  running: sudo apt-get update")
+        self.assertIn("$ sudo apt-get install -y libze1\nReading package lists... Done\n[exit 0]", text)
+
+    def test_the_first_failure_stops(self):
+        plan = {"steps": [{"show": "sudo apt-get update"}, {"show": "sudo apt-get install -y libze1"}]}
+        popen = lambda cmd, **kw: FakeProcess(cmd, ["E: no network\n"], 100)
+        with tempfile.TemporaryDirectory() as tmp:
+            log = os.path.join(tmp, "install-sycl.log")
+            ok, step = setup_sycl.run_install(plan, log, lambda *_: None, popen)
+            self.assertFalse(ok)
+            self.assertEqual(step["show"], "sudo apt-get update")
+            self.assertIn("[exit 100]", Path(log).read_text())
+            self.assertNotIn("libze1", Path(log).read_text())
+
+
+class SyclEnvironments(unittest.TestCase):
+    def test_the_plan_for_the_cards_named(self):
+        build_plan = mock.Mock(side_effect=ValueError("no model"))
+        with mock.patch.dict(sys.modules, {"resource_plan": mock.Mock(build_plan=build_plan)}):
+            self.assertEqual(setup_flow.plan_summary("/m", 0, "0,2"), ("plan not available (no model)", []))
+            setup_flow.plan_summary("/m", 8192, None)
+            setup_flow.plan_summary("/m", 0, "auto")
+        self.assertEqual(build_plan.call_args_list, [mock.call("/m", gpu_indices=[0, 2]),
+                                                     mock.call("/m", context=8192), mock.call("/m")])
+
+    def test_build_environment_with_setvars(self):
+        sourced = []
+
+        def source(path, env):
+            sourced.append(path)
+            return dict(env, CMPLR_ROOT="/opt/intel/oneapi/compiler/2026.2", PATH=os.pathsep.join(["/opt/intel/oneapi/x/bin", "/usr/bin"]))
+        env = setup_sycl.build_environment(TC_SYCL, {"PATH": "/usr/bin", "LD_LIBRARY_PATH": "/home/me/lib"}, source)
+        self.assertEqual(sourced, ["/opt/intel/oneapi/setvars.sh"])
+        self.assertEqual(env["PATH"].split(os.pathsep)[:2], ["/opt/intel/oneapi/compiler/latest/bin", "/opt/intel/oneapi/x/bin"])
+        self.assertEqual(env["LIBRARY_PATH"], os.pathsep.join(TC_SYCL["sycl_lib_dirs"]))
+        self.assertEqual(env["LD_LIBRARY_PATH"].split(os.pathsep)[-1], "/home/me/lib")
+        # sourced already: not again; a setvars that fails leaves the environment as it was
+        env = setup_sycl.build_environment(TC_SYCL, {"PATH": "/usr/bin", "SETVARS_COMPLETED": "1"},
+                                           lambda *a: self.fail("sourced twice"))
+        self.assertTrue(env["PATH"].startswith("/opt/intel/oneapi/compiler/latest/bin" + os.pathsep))
+        env = setup_sycl.build_environment(TC_SYCL, {"PATH": "/usr/bin"}, lambda *a: None)
+        self.assertIn("/usr/bin", env["PATH"])
+
+    def test_source_setvars_reads_the_environment_it_made(self):
+        done = types_ns(stdout=b"PATH=/x:/usr/bin\0CMPLR_ROOT=/opt/c\0BASH_FUNC_x%%=() { :; }\0")
+        env = setup_sycl.source_setvars("/opt/intel/oneapi/setvars.sh", {}, run=lambda *a, **k: done)
+        self.assertEqual(env, {"PATH": "/x:/usr/bin", "CMPLR_ROOT": "/opt/c"})
+        self.assertIsNone(setup_sycl.source_setvars("/s.sh", {}, run=lambda *a, **k: types_ns(stdout=b"PATH=/x\0")))
+
+    def test_runtime_environment_saved_and_applied(self):
+        self.assertEqual(setup_sycl.runtime_environment(TC_SYCL),
+                         {"LD_LIBRARY_PATH": os.pathsep.join(TC_SYCL["sycl_lib_dirs"])})
+        self.assertEqual(setup_sycl.runtime_environment(TC_NO_ONEAPI), {})
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(setup_sycl.sys, "platform", "linux"):
+            lib = os.path.join(tmp, "lib")
+            os.mkdir(lib)
+            cfg = {"backend": "sycl", "sycl_lib_dirs": [lib, f"{tmp}/gone"]}
+            environ = {"LD_LIBRARY_PATH": "/home/me/lib"}
+            self.assertTrue(setup_sycl.apply_saved_runtime(environ, cfg))
+            self.assertEqual(environ["LD_LIBRARY_PATH"], os.pathsep.join([lib, "/home/me/lib"]))
+            self.assertFalse(setup_sycl.apply_saved_runtime(environ, cfg))          # once
+            environ = {}
+            self.assertTrue(setup_sycl.apply_saved_runtime(environ, dict(cfg, backend="cpu")))   # a SYCL engine kept for the CPU
+            self.assertEqual(environ, {"LD_LIBRARY_PATH": lib})
+            environ = {}
+            self.assertFalse(setup_sycl.apply_saved_runtime(environ, {"backend": "cuda", "env": {}}))
+            self.assertFalse(setup_sycl.apply_saved_runtime(environ, None))
+            self.assertEqual(environ, {})
+
+
+
+# ---------------------------------------------------------------- the SYCL backend in the setup
+
+PVC_CARD = dict(B60_CARD, index=0, pci_address="0000:29:00.0", device_id="0x0bda", name="Data Center GPU Max 1100",
+                family="pvc", driver="i915", render_node="/dev/dri/renderD128", total_bytes=48 * 2**30)
+A770_CARD = dict(B60_CARD, index=0, device_id="0x56a0", name="Arc A770", family=None)
+
+
+def intel_hw(*cards, vulkan=None, nvidia=(), version="26.04"):
+    hw = hw_report(vulkan=vulkan, nvidia=nvidia)
+    hw["os"].update(version_id=version, pretty_name=f"Ubuntu {version}")
+    hw["intel"] = list(cards)
+    hw["gpu"]["intel"] = list(cards)
+    hw["gpu"]["has_gpu"] = True
+    return hw
+
+
+class SyclBackendChoice(unittest.TestCase):
+    def choose(self, hw, family="qwen36", tc=TC_SYCL, requested="auto", platform="linux", gpus="auto",
+               exclude=()):
+        with modeled(platform), tempfile.TemporaryDirectory() as empty, \
+                mock.patch.object(setup_flow, "HERE", empty):
+            return setup_flow.choose_backend(hw, family_by_id(family), tc, requested, exclude=exclude, gpus=gpus)
+
+    def test_a_battlemage_card_with_its_toolchain(self):
+        decision = self.choose(intel_hw(B60_CARD))
+        self.assertEqual(decision["backend"], "sycl")
+        self.assertEqual(decision["make_args"], ["SYCL_DEVICES=bmg"])
+        self.assertEqual(decision["gpu"], "Intel Arc Pro B60")
+        self.assertEqual(decision["reason"], "Intel Arc Pro B60 (Battlemage, card 1) with the oneAPI 2026.2.0 "
+                                             "compiler and Level Zero")
+        self.assertNotIn("sycl_install", decision)
+
+    def test_a_data_center_gpu_max(self):
+        decision = self.choose(intel_hw(PVC_CARD))
+        self.assertEqual(decision["backend"], "sycl")
+        self.assertEqual(decision["make_args"], ["SYCL_DEVICES=pvc"])
+        self.assertIn("Data Center GPU Max, card 0", decision["reason"])
+
+    def test_a_card_of_no_family_the_build_knows(self):
+        decision = self.choose(intel_hw(A770_CARD))
+        self.assertEqual(decision["backend"], "cpu")
+        self.assertIn("--backend sycl builds it as SPIR-V", decision["notes"][0])
+        self.assertIn("Intel Arc A770 found", decision["reason"])
+        decision = self.choose(intel_hw(A770_CARD), requested="sycl", tc=dict(TC_SYCL, ocloc=None))
+        self.assertEqual(decision["backend"], "sycl")
+        self.assertEqual(decision["make_args"], ["SYCL_TARGETS=spir64"])     # no ocloc needed
+
+    def test_without_the_toolchain_the_install_step(self):
+        decision = self.choose(intel_hw(B60_CARD), tc=TC_NO_ONEAPI)
+        self.assertEqual(decision["backend"], "cpu")
+        offer = decision["sycl_install"]
+        self.assertEqual(offer["needs"], ["compiler", "runtime", "ocloc"])
+        self.assertEqual(offer["cards"], [B60_CARD])
+        self.assertIn("sudo apt-get install -y intel-oneapi-compiler-dpcpp-cpp intel-opencl-icd libze-intel-gpu1 "
+                      "libze1 intel-ocloc", [s["show"] for s in offer["plan"]["steps"]])
+        # asked for by name: the offer, and nothing down the chain yet
+        decision = self.choose(intel_hw(B60_CARD, vulkan=DGPU), tc=TC_NO_ONEAPI, requested="sycl")
+        self.assertEqual(decision["backend"], "cpu")
+        self.assertIn("sycl_install", decision)
+        self.assertEqual(decision["reason"], "the SYCL backend, once what it needs is installed")
+
+    def test_the_install_step_comes_before_vulkan(self):
+        arc_vk = {"name": "Intel(R) Arc(TM) Pro B60 Graphics", "type": "discrete", "vendor": "Intel",
+                  "api_version": "1.4.318", "api_version_raw": (1 << 22) | (4 << 12) | 318}
+        decision = self.choose(intel_hw(B60_CARD, vulkan=arc_vk), tc=TC_NO_ONEAPI)
+        self.assertEqual(decision["backend"], "vulkan")       # what runs when the offer is refused
+        self.assertIn("sycl_install", decision)              # offered first (offer_sycl_install)
+        self.assertEqual(self.choose(intel_hw(B60_CARD, vulkan=arc_vk))["backend"], "sycl")
+
+    def test_cuda_stays_first_unless_sycl_is_asked_for(self):
+        hw = intel_hw(B60_CARD, nvidia=[RTX])
+        self.assertEqual(self.choose(hw)["backend"], "cuda")
+        self.assertEqual(self.choose(hw, requested="sycl")["backend"], "sycl")
+        # an NVIDIA card CUDA cannot build for: the Intel card next
+        decision = self.choose(hw, tc=dict(TC_SYCL, nvcc=None, can_build_cuda=False))
+        self.assertEqual(decision["backend"], "sycl")
+        self.assertEqual(decision["missing"][0][0], "cuda")
+
+    def test_engines_not_measured_on_the_sycl_backend_take_it_when_asked(self):
+        decision = self.choose(intel_hw(B60_CARD), family="glm")
+        self.assertEqual(decision["backend"], "cpu")
+        self.assertIn("was not measured on the SYCL backend", decision["notes"][0])
+        self.assertEqual(self.choose(intel_hw(B60_CARD), family="glm", requested="sycl")["backend"], "sycl")
+        for family in sorted(setup_flow.SYCL_MEASURED):
+            self.assertIn(family, setup_flow.SYCL_ENGINES)
+
+    def test_the_sycl_engines_are_the_ones_the_makefile_links_with_the_sycl_objects(self):
+        """SYCL_ENGINES against the Makefile's link rules, so the two cannot drift: an engine whose rule takes
+        $(CUDA_OBJ) (the sycl/ objects under SYCL=1) has a SYCL path; one whose rule takes $(CHAIN_CUDA_OBJ),
+        $(INK_CUDA_OBJ) or $(DSV4_CUDA_OBJ) links -lsycl with no backend; hy4_flash is the one engine named
+        as lacking the backend's symbols."""
+        import re
+        text = (Path(setup_flow.__file__).parent / "Makefile").read_text(encoding="utf-8")
+        target = {"glm": "colibri", "kimi": "kimi_k3", "qwen_image": "qwenimage"}
+        takes = set()
+        for engine in setup_flow.CUDA_ENGINES:
+            name = target.get(engine, engine)
+            rule = re.search(r"^%s\$\(EXE\):([^\n]*)" % re.escape(name), text, re.MULTILINE)
+            if rule is None:
+                continue   # deepseek_v4's rule is in Makefile.deepseek-v4
+            if "$(CUDA_OBJ)" in rule.group(1):
+                takes.add(engine)
+        self.assertEqual(setup_flow.SYCL_ENGINES | setup_flow.SYCL_UNDEFINED_SYMBOLS, takes)
+        self.assertEqual(setup_flow.SYCL_ENGINES & setup_flow.SYCL_UNDEFINED_SYMBOLS, set())
+        for engine in ("olmoe", "laya", "gliner_decide", "hy4_flash"):
+            self.assertNotIn(engine, setup_flow.SYCL_ENGINES)
+            decision = self.choose(intel_hw(B60_CARD), family=engine)
+            self.assertEqual(decision["backend"], "cpu")
+            self.assertIn("has no SYCL path", decision["notes"][0])
+
+    def test_engines_without_a_sycl_path(self):
+        self.assertEqual(setup_flow.SYCL_ENGINES & {"inkling", "deepseek_v4"}, set())
+        decision = self.choose(intel_hw(B60_CARD), family="inkling")
+        self.assertIn("has no SYCL path", decision["notes"][0])
+        with self.assertRaisesRegex(setup_flow.SetupError, "Inkling.* has no SYCL path"):
+            self.choose(intel_hw(B60_CARD), family="inkling", requested="sycl")
+
+    def test_asked_for_where_it_cannot_be(self):
+        with self.assertRaisesRegex(setup_flow.SetupError, "no Intel GPU on the PCI bus"):
+            self.choose(hw_report(vulkan=DGPU), requested="sycl")
+        with self.assertRaisesRegex(setup_flow.SetupError, "builds on Linux only"):
+            self.choose(intel_hw(B60_CARD), requested="sycl", platform="darwin")
+        with self.assertRaisesRegex(setup_flow.SetupError, "no kernel driver is bound"):
+            self.choose(intel_hw(dict(B60_CARD, driver=None)), requested="sycl", gpus="1")
+        with self.assertRaisesRegex(setup_flow.SetupError, "--gpu 5: no such Intel card"):
+            self.choose(intel_hw(B60_CARD), requested="sycl", gpus="5")
+        decision = self.choose(intel_hw(dict(B60_CARD, driver=None)))
+        self.assertEqual(decision["backend"], "cpu")
+        self.assertIn("no Intel card with a kernel driver bound", decision["notes"][0])
+
+    def test_the_cards_gpu_names(self):
+        first = dict(B60_CARD, index=0, pci_address="0000:42:00.0", render_node="/dev/dri/renderD128")
+        decision = self.choose(intel_hw(first, B60_CARD), gpus="1")
+        self.assertEqual(decision["intel"], [B60_CARD])
+        self.assertIn("card 1", decision["reason"])
+        decision = self.choose(intel_hw(first, B60_CARD))
+        self.assertEqual(decision["intel"], [first, B60_CARD])
+        self.assertIn("and 1 more", decision["reason"])
+        igpu = dict(A770_CARD, index=0, pci_address="0000:00:02.0", integrated=True, name="Arc Graphics")
+        self.assertEqual(setup_flow.sycl_cards([igpu, B60_CARD]), [B60_CARD])
+        self.assertEqual(setup_flow.sycl_cards([igpu]), [igpu])
+        self.assertEqual(setup_flow.parse_gpus(" 0, 1"), "0,1")
+        for bad in ("one", "1,1", "-1", "1;2"):
+            with self.assertRaises(setup_flow.SetupError):
+                setup_flow.parse_gpus(bad)
+
+    def test_a_render_node_this_user_cannot_open(self):
+        card = dict(B60_CARD, render_access=False)
+        with mock.patch.object(setup_flow.getpass, "getuser", return_value="ana"):
+            decision = self.choose(intel_hw(card))
+        plan = decision["sycl_install"]["plan"]
+        self.assertEqual([s["show"] for s in plan["steps"]], ["sudo usermod -aG render ana"])
+        self.assertTrue(plan["relogin"])
+
+    def test_after_a_failed_build_the_next_backend(self):
+        hw = intel_hw(B60_CARD, vulkan=DGPU)
+        self.assertEqual(self.choose(hw, exclude=("sycl",))["backend"], "vulkan")
+        self.assertEqual(self.choose(hw, requested="sycl", exclude=("sycl",))["backend"], "vulkan")
+        decision = self.choose(intel_hw(B60_CARD), exclude=("sycl",))
+        self.assertEqual(decision["backend"], "cpu")
+        self.assertIn("its SYCL build failed", decision["reason"])
+
+    def test_a_release_archive_cannot_build_it(self):
+        decision = self.choose(intel_hw(B60_CARD), tc=dict(TC_SYCL, source_checkout=False))
+        self.assertIn("source checkout", decision["notes"][0])
+
+
+class SyclBuild(HomeTestCase):
+    def test_the_make_command(self):
+        built_env = {"PATH": "/opt/intel/oneapi/compiler/latest/bin:/usr/bin"}
+        with modeled("linux"), mock.patch.dict(os.environ, {"ARCH": "sapphirerapids"}), \
+                mock.patch.object(setup_sycl, "build_environment", return_value=built_env) as env:
+            cmd, cwd, got = setup_flow.make_command(family_by_id("qwen36"), "sycl", TC_SYCL, ["SYCL_DEVICES=bmg"])
+        self.assertEqual(cmd[3:], ["qwen36", "ARCH=sapphirerapids", "SYCL=1", "coli-sycl-list",
+                                   "sycl/tests/test_sycl_hello", "SYCL_DEVICES=bmg"])
+        self.assertNotIn("VK=1", cmd)
+        self.assertIs(got, built_env)
+        env.assert_called_once_with(TC_SYCL)
+
+    def test_the_build_logs_to_its_own_file(self):
+        self.assertEqual(setup_flow.build_log_name("sycl"), "build-sycl")
+        engines = os.path.join(self.tmp.name, "c")
+        os.makedirs(engines)
+        Path(engines, "qwen36").write_bytes(b"\x7fELF libsycl.so.9")
+        fake = types_ns(stdout=iter(["icpx -fsycl ...\n"]), returncode=0, wait=lambda: 0)
+        said = []
+        with modeled("linux"), mock.patch.object(setup_flow, "HERE", engines), \
+                mock.patch.object(setup_sycl, "build_environment", return_value={}), \
+                mock.patch.object(setup_flow.subprocess, "Popen", return_value=fake):
+            setup_flow.build_engine(family_by_id("qwen36"), "sycl", TC_SYCL, out=said.append,
+                                    make_args=["SYCL_DEVICES=bmg"])
+        self.assertIn("make qwen36 ARCH=", said[0])
+        self.assertIn("SYCL=1 coli-sycl-list sycl/tests/test_sycl_hello SYCL_DEVICES=bmg", said[0])
+        self.assertIn(os.path.join("logs", "build-sycl.log"), said[0])
+        self.assertIn("icpx -fsycl", Path(self.home, "logs", "build-sycl.log").read_text())
+
+    def test_a_sycl_engine_is_known_by_what_it_links(self):
+        path = Path(self.tmp.name, "engine")
+        for content, expected in ((b"libsycl.so.9 libintlc.so.5", "sycl"), (b"libsycl.so.9 libvulkan.so.1", "sycl")):
+            path.write_bytes(b"\x7fELF" + content)
+            self.assertEqual(setup_flow.binary_backend(str(path)), expected)
+        self.assertEqual(setup_flow.binary_backends(str(path)), {"sycl", "vulkan"})
+
+    def test_the_run_configuration(self):
+        family = family_by_id("qwen36")
+        args = setup_flow.launcher_args("sycl", "/m", "127.0.0.1", 8000, family=family, gpus="1")
+        self.assertEqual(args[args.index("--gpu") + 1], "1")
+        self.assertIn("--auto-tier", args)
+        env = setup_flow.run_environment("sycl", "/e/qwen36", family, intel_hw(B60_CARD), TC_SYCL)
+        self.assertEqual(env, {"COLI_ENGINE_DIR": os.path.abspath("/e"),
+                               "LD_LIBRARY_PATH": os.pathsep.join(TC_SYCL["sycl_lib_dirs"])})
+        info = {"backend": "sycl", "engine": "/e/qwen36", "launcher_dir": "/e", "source": "built", "gpu": "Intel Arc Pro B60"}
+        cfg = setup_flow.make_config(model_dir="/m", family=family, entry=None, engine_info=info, hw=intel_hw(B60_CARD),
+                                     host="127.0.0.1", port=8000, tc=TC_SYCL, gpus="1")
+        self.assertEqual(cfg["sycl_lib_dirs"], TC_SYCL["sycl_lib_dirs"])
+        self.assertEqual(cfg["gpus"], "1")
+        cpu = setup_flow.make_config(model_dir="/m", family=family, entry=None,
+                                     engine_info=dict(info, backend="cpu"), hw=hw_report(), host="127.0.0.1",
+                                     port=8000, tc=TC_SYCL)
+        self.assertNotIn("sycl_lib_dirs", cpu)       # a CPU engine (no libsycl in the file) needs none
+
+    def test_start_keeps_the_oneapi_folders_in_front(self):
+        launcher = os.path.join(self.tmp.name, "coli")
+        Path(launcher).write_text("")
+        cfg = {"port": 8123, "host": "127.0.0.1", "launcher": launcher, "args": ["web"], "family": "qwen36",
+               "backend": "sycl", "env": {"LD_LIBRARY_PATH": "/opt/intel/oneapi/compiler/2026.2/lib"},
+               "urls": setup_flow.urls("127.0.0.1", 8123)}
+        process = mock.Mock(pid=1)
+        process.wait.return_value = 0
+        with mock.patch.dict(os.environ, {"LD_LIBRARY_PATH": "/home/me/lib"}), \
+                mock.patch.object(setup_flow, "server_status", return_value={"state": "stopped"}), \
+                mock.patch.object(setup_flow, "port_free", return_value=True), \
+                mock.patch.object(setup_flow.subprocess, "Popen", return_value=process) as popen:
+            setup_flow.start_server(cfg, background=False, out=lambda *_: None)
+        self.assertEqual(popen.call_args.kwargs["env"]["LD_LIBRARY_PATH"],
+                         os.pathsep.join(["/opt/intel/oneapi/compiler/2026.2/lib", "/home/me/lib"]))
+
+    def test_a_rerun_finds_the_toolchain_arrived(self):
+        cards = [{"index": 1, "name": "Arc Pro B60", "family": "bmg", "driver": "xe", "integrated": False,
+                  "render_node": "/dev/dri/renderD129"}]
+        cfg = {"backend": "cpu", "gpu_pending": ["sycl"], "intel": cards, "gpus": "1", "family": "qwen36"}
+        with mock.patch.object(setup_flow.os, "access", return_value=True):
+            self.assertTrue(setup_flow.gpu_now_buildable(cfg, TC_SYCL))
+            self.assertFalse(setup_flow.gpu_now_buildable(cfg, dict(TC_SYCL, ze_gpu=None)))
+            self.assertFalse(setup_flow.gpu_now_buildable(cfg, TC_NO_ONEAPI))
+        with mock.patch.object(setup_flow.os, "access", return_value=False):
+            self.assertFalse(setup_flow.gpu_now_buildable(cfg, TC_SYCL))
+
+    def test_the_make_command_builds_the_checks_programs(self):
+        with modeled("linux"), mock.patch.object(setup_sycl, "build_environment", return_value={}):
+            cmd, _cwd, _env = setup_flow.make_command(family_by_id("qwen36"), "sycl", TC_SYCL, ["SYCL_DEVICES=bmg"])
+        self.assertIn("coli-sycl-list", cmd)
+        self.assertIn("sycl/tests/test_sycl_hello", cmd)
+
+    def test_a_rerun_rebuilds_for_the_kept_cards(self):
+        engines = os.path.join(self.tmp.name, "c")
+        os.makedirs(engines)
+        engine = Path(engines, "qwen36")
+        engine.write_bytes(b"\x7fELF libsycl.so.9")
+        cfg = {"family": "qwen36", "engine": str(engine), "port": 8000, "gpus": "auto",
+               "intel": [{"index": 0, "family": "pvc", "driver": "i915", "integrated": False}]}
+        with modeled("linux"), mock.patch.object(setup_flow, "HERE", engines), \
+                mock.patch.object(setup_flow, "server_status", return_value={"state": "stopped"}), \
+                mock.patch.object(setup_flow, "refresh_engine", return_value="present") as refresh:
+            setup_flow.refresh_configured(cfg, out=lambda *_: None, tc=TC_SYCL)
+        self.assertEqual(refresh.call_args.args[1], "sycl")
+        self.assertEqual(refresh.call_args.kwargs["make_args"], ["SYCL_DEVICES=pvc"])
+
+
+class AnsweringUI(setup_flow.UI):
+    """A terminal whose user answers `answer` to every question"""
+
+    def __init__(self, interactive, answer=False):
+        super().__init__(interactive, stream=io.StringIO())
+        self.answer, self.asked = answer, []
+
+    def confirm(self, question, default=True):
+        self.asked.append(question)
+        return self.answer if self.interactive else default
+
+    def text(self):
+        return self.stream.getvalue()
+
+
+class SyclInstallOffer(HomeTestCase):
+    def offer(self, ui, requested="auto", tc=TC_NO_ONEAPI, after=TC_SYCL, ran=(True, None), sudo=True, **args):
+        hw = intel_hw(B60_CARD)
+        with modeled("linux"), tempfile.TemporaryDirectory() as empty, \
+                mock.patch.object(setup_flow, "HERE", empty):
+            family = family_by_id("qwen36")
+            decision = setup_flow.choose_backend(hw, family, tc, requested)
+            with mock.patch.object(setup_sycl, "run_install", return_value=ran) as run, \
+                    mock.patch.object(setup_sycl, "can_run_steps", return_value=sudo), \
+                    mock.patch.object(setup_flow, "toolchain", return_value=after), \
+                    mock.patch.object(setup_hw, "detect_intel", return_value=[B60_CARD]):
+                result = setup_flow.offer_sycl_install(ui, setup_args(**args), decision, hw, family, tc, requested)
+        return result, run
+
+    def test_accepted(self):
+        ui = AnsweringUI(True, answer=True)
+        (decision, tc, hw), run = self.offer(ui)
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[1], os.path.join(self.home, "logs", "install-sycl.log"))
+        self.assertEqual(ui.asked, ["  Install them now?"])
+        self.assertEqual(decision["backend"], "sycl")
+        self.assertIs(tc, TC_SYCL)
+        text = ui.text()
+        for piece in ("The SYCL backend runs Qwen", "Intel Arc Pro B60, card 1", "intel-oneapi-compiler-dpcpp-cpp",
+                      "apt.repos.intel.com/oneapi", "sudo apt-get update", "install-sycl.log", "installed (log:"):
+            self.assertIn(piece, text)
+        self.assertNotIn("CUDA", text)
+
+    def test_refused(self):
+        ui = AnsweringUI(True, answer=False)
+        (decision, _tc, _hw), run = self.offer(ui)
+        run.assert_not_called()
+        self.assertEqual(decision["backend"], "cpu")
+        self.assertTrue(decision["asked"])
+        self.assertNotIn("sycl_install", decision)
+        kind, hint = decision["missing"][-1]
+        self.assertEqual(kind, "sycl")
+        self.assertTrue(hint.startswith("run  curl -fsSL https://apt.repos.intel.com/"))
+        self.assertTrue(hint.endswith("then rerun `coli setup`"))
+
+    def test_yes_alone_installs_nothing(self):
+        ui = AnsweringUI(False)
+        (decision, _tc, _hw), run = self.offer(ui, yes=True)
+        run.assert_not_called()
+        self.assertEqual(ui.asked, [])
+        self.assertIn("--yes alone changes nothing on the system", ui.text())
+        self.assertEqual(decision["missing"][-1][0], "sycl")
+
+    def test_install_unattended(self):
+        ui = AnsweringUI(False)
+        (decision, _tc, _hw), run = self.offer(ui, yes=True, install=True)
+        run.assert_called_once()
+        self.assertEqual(ui.asked, [])
+        self.assertIn("--install: installing them now.", ui.text())
+        self.assertEqual(decision["backend"], "sycl")
+
+    def test_json_never_installs(self):
+        ui = AnsweringUI(False)
+        (_decision, _tc, _hw), run = self.offer(ui, json=True, install=True)
+        run.assert_not_called()
+
+    def test_no_sudo(self):
+        ui = AnsweringUI(True, answer=True)
+        (decision, _tc, _hw), run = self.offer(ui, sudo=False)
+        run.assert_not_called()
+        self.assertIn("sudo is not available", ui.text())
+        self.assertEqual(decision["backend"], "cpu")
+
+    def test_a_failed_install_goes_on_down_the_chain(self):
+        ui = AnsweringUI(True, answer=True)
+        (decision, _tc, _hw), run = self.offer(ui, ran=(False, {"show": "sudo apt-get update"}))
+        self.assertIn("the install stopped at: sudo apt-get update", ui.text())
+        self.assertEqual(decision["backend"], "cpu")
+        self.assertEqual(decision["missing"][-1][0], "sycl")
+
+    def test_still_missing_after_the_install(self):
+        ui = AnsweringUI(True, answer=True)
+        (decision, _tc, _hw), _run = self.offer(ui, after=dict(TC_SYCL, ocloc=None))
+        self.assertIn("still lacks: ocloc", ui.text())
+        self.assertEqual(decision["backend"], "cpu")
+
+    def test_asked_for_by_name_a_no_stops_the_setup(self):
+        with self.assertRaisesRegex(setup_flow.SetupError, "the SYCL backend needs what is listed above"):
+            self.offer(AnsweringUI(True, answer=False), requested="sycl")
+
+    def test_a_new_group_counts_from_the_next_login(self):
+        card = dict(B60_CARD, render_access=False)
+        hw = intel_hw(card)
+        ui = AnsweringUI(True, answer=True)
+        with modeled("linux"), tempfile.TemporaryDirectory() as empty, \
+                mock.patch.object(setup_flow, "HERE", empty), \
+                mock.patch.object(setup_flow.getpass, "getuser", return_value="ana"):
+            family = family_by_id("qwen36")
+            decision = setup_flow.choose_backend(hw, family, TC_SYCL)
+            with mock.patch.object(setup_sycl, "run_install", return_value=(True, None)), \
+                    mock.patch.object(setup_sycl, "can_run_steps", return_value=True), \
+                    mock.patch.object(setup_flow, "toolchain", return_value=TC_SYCL), \
+                    mock.patch.object(setup_hw, "detect_intel", return_value=[card]):
+                decision, _tc, _hw = setup_flow.offer_sycl_install(ui, setup_args(), decision, hw, family, TC_SYCL,
+                                                                   "auto")
+        self.assertIn("counts from your next login", ui.text())
+        self.assertEqual(decision["missing"][-1], ("sycl", "log in again (a new group counts from the next login) ; "
+                                                           "then rerun `coli setup`"))
+
+
+
+class SyclWholeSetup(SetupFixture):
+    """`coli setup` on a machine with an Arc Pro B60: the SYCL engine built, its run configuration"""
+
+    def setUp(self):
+        super().setUp()
+        self.built = []
+        Path(self.engines, "qwen36").write_bytes(b"\x7fELF plain")     # a CPU engine built before
+
+        def build(family, backend, tc, out=print, make_args=(), update=False):
+            self.built.append((backend, list(make_args)))
+            if backend == "sycl" and getattr(self, "sycl_build_fails", False):
+                raise setup_flow.BuildError("the qwen36 SYCL build failed", "sycl",
+                                            setup_flow.log_path("build-sycl"))
+            Path(self.engines, "qwen36").write_bytes(b"\x7fELF " + (b"libsycl.so.9" if backend == "sycl" else b"cpu"))
+            return os.path.join(self.engines, "qwen36")
+        self.check_rows = [{"id": "gpu.sycl.list", "status": "pass", "summary": "card 1, B60: listed"},
+                           {"id": "gpu.sycl.kernel", "status": "pass", "summary": "card 1, B60: bit-exact"},
+                           {"id": "gpu.sycl.forward", "status": "pass", "summary": "card 1, B60: 16 tokens"}]
+        self.checked = []
+
+        def checks(cfg, out=print, forward=True):
+            self.checked.append(cfg)
+            for row in self.check_rows:
+                out(f"  [SYCL] {row['status']}: {row['summary']}")
+            return self.check_rows
+        for patcher in (mock.patch.object(setup_hw, "detect", return_value=intel_hw(B60_CARD)),
+                        mock.patch.object(setup_flow, "toolchain", return_value=TC_SYCL),
+                        mock.patch.object(setup_flow, "build_engine", side_effect=build),
+                        mock.patch.object(setup_flow, "run_sycl_checks", side_effect=checks),
+                        mock.patch.dict(os.environ, {"COLI_GPUS": ""})):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_the_sycl_engine_and_its_configuration(self):
+        code, text = self.run_setup(pick="tiny", gpu="1")
+        self.assertEqual(code, 0, text)
+        self.assertIn("Engine: qwen36 with SYCL (Intel Arc Pro B60 (Battlemage, card 1) with the oneAPI 2026.2.0 "
+                      "compiler and Level Zero)", text)
+        self.assertEqual(self.built, [("sycl", ["SYCL_DEVICES=bmg"])])
+        cfg = setup_flow.load_config()
+        self.assertEqual(cfg["backend"], "sycl")
+        self.assertEqual(cfg["args"][cfg["args"].index("--gpu") + 1], "1")
+        self.assertIn("--auto-tier", cfg["args"])
+        self.assertEqual(cfg["env"]["LD_LIBRARY_PATH"], os.pathsep.join(TC_SYCL["sycl_lib_dirs"]))
+        self.assertEqual(cfg["sycl_lib_dirs"], TC_SYCL["sycl_lib_dirs"])
+        self.assertEqual(cfg["gpus"], "1")
+        self.assertEqual(cfg["intel"][0]["pci_address"], "0000:46:00.0")
+        self.assertEqual(cfg["gpu_pending"], [])
+        self.assertNotIn("CUDA", text)
+
+    def test_the_plan_sees_the_cards_the_run_will_use(self):
+        # the planner lists the cards with coli-sycl-list, which loads libsycl: the runtime's folders
+        # on this process's path first, as every later coli command has them; and only card 1
+        lib = os.path.join(self.tmp.name, "oneapi-lib")
+        os.makedirs(lib)
+        seen = []
+
+        def plan(model_dir, ctx=0, gpus=None):
+            seen.append((gpus, os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep)[0]))
+            return "dense part 2.0 GB", []
+        with mock.patch.object(setup_sycl.sys, "platform", "linux"), \
+                mock.patch.object(setup_flow, "toolchain", return_value=dict(TC_SYCL, sycl_lib_dirs=[lib])), \
+                mock.patch.object(setup_flow, "plan_summary", side_effect=plan):
+            code, text = self.run_setup(pick="tiny", gpu="1")
+        self.assertEqual(code, 0, text)
+        self.assertEqual(seen, [("1", lib)])
+
+    def test_the_level_zero_checks_end_the_setup(self):
+        code, text = self.run_setup(pick="tiny", gpu="1")
+        self.assertEqual(code, 0, text)
+        self.assertEqual(len(self.checked), 1)
+        self.assertEqual(self.checked[0]["backend"], "sycl")
+        self.assertEqual(self.checked[0]["gpus"], "1")
+        self.assertIn("Level Zero checks on the Intel card (the SYCL backend)", text)
+        self.assertIn("The Intel card is working as expected.", text)
+        self.assertLess(text.index("The Intel card is working"), text.index("Saved the run configuration"))
+
+    def test_a_failed_check_stops_the_setup(self):
+        self.check_rows = self.check_rows[:1] + [{"id": "gpu.sycl.kernel", "status": "fail",
+                                                  "summary": "card 1, B60: [SYCL] hello: FAIL device 1"}]
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            code, text = self.run_setup(pick="tiny", gpu="1")
+        self.assertNotEqual(code, 0)
+        text += errors.getvalue()
+        self.assertIn("did not pass the Level Zero check gpu.sycl.kernel: card 1, B60: [SYCL] hello: FAIL device 1 "
+                      f"(log: {os.path.join(self.home, 'logs', 'check-sycl.log')})", text)
+        self.assertNotIn("working as expected", text)
+        self.assertEqual(setup_flow.load_config()["status"], "pending")
+
+    def test_no_checks_off_the_sycl_backend(self):
+        self.sycl_build_fails = True
+        code, text = self.run_setup(pick="tiny")
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.checked, [])
+
+    def test_the_cards_from_coli_gpus(self):
+        with mock.patch.dict(os.environ, {"COLI_GPUS": "1"}):
+            code, text = self.run_setup(pick="tiny")
+        self.assertEqual(code, 0, text)
+        self.assertEqual(setup_flow.load_config()["gpus"], "1")
+
+    def test_a_failed_build_falls_back_to_the_cpu(self):
+        self.sycl_build_fails = True
+        code, text = self.run_setup(pick="tiny")
+        self.assertEqual(code, 0, text)
+        self.assertIn("the SYCL build failed (full log: ", text)
+        self.assertIn("build-sycl.log): using the CPU", text)
+        cfg = setup_flow.load_config()
+        self.assertEqual(cfg["backend"], "cpu")
+        self.assertEqual(cfg["failed_builds"], ["sycl"])
+        self.assertEqual([b for b, _ in self.built], ["sycl", "cpu"])
+
+    def test_without_the_toolchain_yes_alone_continues_on_the_cpu(self):
+        with mock.patch.object(setup_flow, "toolchain", return_value=TC_NO_ONEAPI), \
+                mock.patch.object(setup_sycl, "run_install") as run:
+            code, text = self.run_setup(pick="tiny")
+        self.assertEqual(code, 0, text)
+        run.assert_not_called()
+        self.assertIn("--yes alone changes nothing on the system", text)
+        self.assertIn("to use the Intel card with the SYCL backend:  run  curl -fsSL", text)
+        cfg = setup_flow.load_config()
+        self.assertEqual(cfg["backend"], "cpu")
+        self.assertEqual(cfg["gpu_pending"], ["sycl"])
+
+    def test_install_then_the_sycl_engine(self):
+        run = mock.Mock(return_value=(True, None))
+        with mock.patch.object(setup_flow, "toolchain", side_effect=lambda *a: TC_SYCL if run.called else TC_NO_ONEAPI), \
+                mock.patch.object(setup_hw, "detect_intel", return_value=[B60_CARD]), \
+                mock.patch.object(setup_sycl, "can_run_steps", return_value=True), \
+                mock.patch.object(setup_sycl, "run_install", run):
+            code, text = self.run_setup(pick="tiny", install=True)
+        self.assertEqual(code, 0, text)
+        run.assert_called_once()
+        self.assertIn("--install: installing them now.", text)
+        self.assertEqual(setup_flow.load_config()["backend"], "sycl")
+
+
+
+def load_launcher():
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("coli_sycl_runtime_test", str(C_DIR / "coli"))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+class SyclRuntimeInTheLauncher(HomeTestCase):
+    """What the setup saved for a SYCL engine, applied by every `coli` command"""
+
+    def test_the_saved_folders_go_in_front(self):
+        lib = os.path.join(self.tmp.name, "oneapi", "lib")
+        os.makedirs(lib)
+        os.makedirs(self.home)
+        Path(self.home, "setup.json").write_text(json.dumps({"backend": "sycl", "sycl_lib_dirs": [lib]}))
+        coli = load_launcher()
+        with mock.patch.object(coli.sys, "platform", "linux"), mock.patch.object(setup_sycl.sys, "platform", "linux"), \
+                mock.patch.dict(os.environ, {"LD_LIBRARY_PATH": "/home/me/lib"}):
+            self.assertTrue(coli.saved_sycl_runtime())
+            self.assertEqual(os.environ["LD_LIBRARY_PATH"], os.pathsep.join([lib, "/home/me/lib"]))
+            self.assertFalse(coli.saved_sycl_runtime())           # already there
+        with mock.patch.object(coli.sys, "platform", "darwin"):
+            self.assertFalse(coli.saved_sycl_runtime())
+
+    def test_no_setup_and_a_broken_one_change_nothing(self):
+        coli = load_launcher()
+        with mock.patch.object(coli.sys, "platform", "linux"), mock.patch.dict(os.environ, {"LD_LIBRARY_PATH": "/x"}):
+            self.assertFalse(coli.saved_sycl_runtime())
+            os.makedirs(self.home)
+            Path(self.home, "setup.json").write_text("{not json")
+            self.assertFalse(coli.saved_sycl_runtime())
+            Path(self.home, "setup.json").write_text(json.dumps({"backend": "sycl", "sycl_lib_dirs": "/not/a/list"}))
+            self.assertFalse(coli.saved_sycl_runtime())
+            self.assertEqual(os.environ["LD_LIBRARY_PATH"], "/x")
+
+
+
+SYCL_LIST_JSON = json.dumps({"devices": [
+    {"index": 0, "name": "Intel(R) Arc(TM) Pro B60 Graphics", "pci_address": "0000:42:00.0", "pci_device_id": "0xe211",
+     "profile": "bmg-sg16", "integrated": False, "total_bytes": 24 * 2**30, "free_bytes": 23 * 2**30,
+     "platform": "Intel(R) oneAPI Unified Runtime over Level-Zero", "driver": "1.13.35563"},
+    {"index": 1, "name": "Intel(R) Arc(TM) Pro B60 Graphics", "pci_address": "0000:46:00.0", "pci_device_id": "0xe211",
+     "profile": "bmg-sg16", "integrated": False, "total_bytes": 24 * 2**30, "free_bytes": 23 * 2**30,
+     "platform": "Intel(R) oneAPI Unified Runtime over Level-Zero", "driver": "1.13.35563"}]})
+HELLO_1 = ("[SYCL] device 1: Intel(R) Arc(TM) Pro B60 Graphics, 24.0 GB, profile bmg-sg16, 160 EUs, SLM 128 KiB, xmx on\n"
+           "[SYCL] hello: device 1, Intel(R) Arc(TM) Pro B60 Graphics, 0000:46:00.0: 4194304 words copied to the card, "
+           "computed and copied back, bit-exact\n")
+ENGINE_LOG = ("[SYCL] device 1: Intel(R) Arc(TM) Pro B60 Graphics, 24.0 GB, profile bmg-sg16, 160 EUs, SLM 128 KiB, "
+              "xmx on, free memory 23.1 GB from the device\n[qwen36] ready\n")
+
+
+class FakeServer:
+    """`coli web` as check_forward starts it: writes the engine's log, exits when stopped"""
+
+    def __init__(self, log_text, exits=False):
+        self.log_text, self.exits, self.stopped, self.pid = log_text, exits, False, 999999999
+        self.returncode = 1 if exits else None
+        self.cmd = None
+
+    def __call__(self, cmd, stdout=None, **kw):
+        self.cmd, self.env = cmd, kw.get("env")
+        stdout.write(self.log_text)
+        stdout.flush()
+        return self
+
+    def poll(self):
+        if self.exits or self.stopped:
+            self.returncode = self.returncode if self.exits else 0
+            return self.returncode
+        return None
+
+    def wait(self, timeout=None):
+        return self.poll()
+
+    def stop(self, port):
+        self.port, self.stopped = port, True
+
+
+class SyclLevelZeroChecks(HomeTestCase):
+    def setUp(self):
+        super().setUp()
+        self.dir = os.path.join(self.tmp.name, "c")
+        os.makedirs(os.path.join(self.dir, "sycl", "tests"))
+        Path(self.dir, "coli-sycl-list").write_text("")
+        Path(self.dir, "sycl", "tests", "test_sycl_hello").write_text("")
+        self.log = os.path.join(self.home, "logs", "check-sycl.log")
+        self.ran = []
+        self.answers = {"coli-sycl-list": (0, SYCL_LIST_JSON), "test_sycl_hello": (0, HELLO_1)}
+
+    def fake_run(self, cmd, env, timeout):
+        self.ran.append(cmd)
+        return self.answers[os.path.basename(cmd[0])]
+
+    def checks(self, gpus="1", forward=None, expected=None):
+        said = []
+        with mock.patch.object(setup_sycl, "_run_check", side_effect=self.fake_run):
+            rows = setup_sycl.level_zero_checks(self.dir, gpus, env={}, expected=expected, forward=forward,
+                                                say=said.append, log_path=self.log)
+        return rows, said
+
+    def test_listed_then_a_kernel_on_each_card(self):
+        rows, said = self.checks()
+        self.assertEqual([(r["id"], r["status"]) for r in rows], [("gpu.sycl.list", "pass"), ("gpu.sycl.kernel", "pass")])
+        self.assertEqual(said[0], "  [SYCL] pass: card 1, Intel(R) Arc(TM) Pro B60 Graphics (0000:46:00.0): listed on "
+                                  "Level Zero, driver 1.13.35563, no device opened")
+        self.assertEqual(said[1], "  [SYCL] pass: card 1, Intel(R) Arc(TM) Pro B60 Graphics: a kernel over 4194304 "
+                                  "words, copied there and back, bit-exact against the host")
+        self.assertEqual(self.ran[0][1:], ["--json"])
+        self.assertEqual(self.ran[1][1:], ["--device", "1"])
+        log = Path(self.log).read_text()
+        self.assertIn("coli-sycl-list --json", log)
+        self.assertIn("bit-exact\n[exit 0]", log)
+        for line in said:
+            self.assertNotIn("CUDA", line)
+
+    def test_auto_takes_every_discrete_card(self):
+        self.answers["test_sycl_hello"] = (0, HELLO_1.replace("device 1", "device 0").replace("46:00", "42:00") + HELLO_1)
+        rows, _said = self.checks(gpus="auto")
+        self.assertEqual(self.ran[1][1:], ["--device", "0,1"])
+        self.assertEqual([r["details"]["index"] for r in rows if r["id"] == "gpu.sycl.kernel"], [0, 1])
+
+    def test_what_the_list_check_refuses(self):
+        cases = (
+            ((0, json.dumps({"devices": []})), "1", None, "the SYCL runtime sees no GPU"),
+            ((1, "error while loading shared libraries: libumf.so.1"), "1", None, "libumf.so.1"),
+            ((0, SYCL_LIST_JSON.replace("Level-Zero", "OpenCL")), "1", None, "not Level Zero"),
+            ((0, SYCL_LIST_JSON), "3", None, "no card 3 among the 2"),
+            ((0, SYCL_LIST_JSON), "1", {1: "0000:9a:00.0"}, "its numbers differ"),
+        )
+        for answer, gpus, expected, words in cases:
+            with self.subTest(words=words):
+                self.answers["coli-sycl-list"] = answer
+                self.ran = []
+                rows, said = self.checks(gpus=gpus, expected=expected)
+                self.assertEqual(rows[-1]["status"], "fail")
+                self.assertIn(words, rows[-1]["summary"])
+                self.assertTrue(said[-1].startswith("  [SYCL] FAIL: "))
+                self.assertEqual(len(self.ran), 1)        # no kernel after a failed list
+        os.remove(os.path.join(self.dir, "coli-sycl-list"))
+        rows, _said = self.checks()
+        self.assertIn("make coli-sycl-list SYCL=1", rows[0]["summary"])
+
+    def test_what_the_kernel_check_refuses(self):
+        for answer, words in (
+                ((1, "[SYCL] hello: FAIL device 1, Intel(R) Arc(TM) Pro B60 Graphics, 0000:46:00.0: 12 of 4194304 "
+                     "words differ from the host\n"), "12 of 4194304 words differ"),
+                ((3, "[SYCL] device 1: cannot open: UR_RESULT_ERROR_DEVICE_LOST\n"), "cannot open"),
+                ((None, "no answer in 300 s"), "no answer in 300 s")):
+            with self.subTest(words=words):
+                self.answers["test_sycl_hello"] = answer
+                forward = mock.Mock()
+                rows, _said = self.checks(forward=forward)
+                self.assertEqual(rows[-1]["id"], "gpu.sycl.kernel")
+                self.assertEqual(rows[-1]["status"], "fail")
+                self.assertIn(words, rows[-1]["summary"])
+                forward.assert_not_called()           # no forward after a failed kernel
+
+    def forward(self, server, gpus="1", answer=None, devices=None, models=None):
+        def http(url, body=None, timeout=5.0, api_key=None):
+            self.assertEqual(api_key, "k")
+            if url.endswith("/health"):
+                return (None, None) if server.exits else (200, {"status": "ok"})
+            if url.endswith("/v1/models"):
+                return models or (200, {"object": "list", "data": [{"id": "qwen36-35b", "object": "model"}]})
+            self.request = body
+            return answer or (200, {"usage": {"completion_tokens": 16},
+                                    "choices": [{"message": {"content": "Hello! How can I help?"}}]})
+        devices = devices or [{"index": 1, "name": "Intel(R) Arc(TM) Pro B60 Graphics"}]
+        with mock.patch.object(setup_sycl.os, "killpg", create=True) as killpg:
+            rows = setup_sycl.check_forward("/c/coli", ["web", "--model", "/m", "--host", "0.0.0.0", "--port", "8000",
+                                                        "--gpu", gpus, "--auto-tier"],
+                                            devices, gpus, {"COLI_API_KEY": "k"}, self.log, http=http, popen=server,
+                                            stop=server.stop, sleep=lambda s: None)
+        killpg.assert_not_called()      # stopped by `coli stop`
+        return rows
+
+    def test_the_first_forward(self):
+        server = FakeServer(ENGINE_LOG)
+        rows = self.forward(server)
+        self.assertEqual(rows[0]["status"], "pass", rows)
+        self.assertEqual(rows[0]["summary"], "card 1, Intel(R) Arc(TM) Pro B60 Graphics: the engine's first forward, "
+                                             f"16 tokens of a greedy answer (log: {self.log})")
+        self.assertEqual(server.cmd[1:6], ["/c/coli", "web", "--model", "/m", "--host"])
+        self.assertEqual(server.cmd[server.cmd.index("--host") + 1], "127.0.0.1")
+        self.assertEqual(int(server.cmd[server.cmd.index("--port") + 1]), server.port)
+        self.assertIn("--no-ui", server.cmd)
+        self.assertEqual(self.request["model"], "qwen36-35b")       # the id the server lists: it answers no other
+        self.assertEqual(self.request["temperature"], 0)
+        self.assertEqual(self.request["max_tokens"], setup_sycl.FORWARD_TOKENS)
+        self.assertIn("[SYCL] device 1: Intel(R) Arc(TM) Pro B60 Graphics", Path(self.log).read_text())
+
+    def test_what_the_forward_check_refuses(self):
+        rows = self.forward(FakeServer("[qwen36] ready\n"))
+        self.assertIn("names no card 1, Intel(R) Arc(TM) Pro B60 Graphics", rows[0]["summary"])
+        rows = self.forward(FakeServer("[qwen36] ready\n"), gpus="auto")
+        self.assertIn("it ran on the CPU", rows[0]["summary"])
+        rows = self.forward(FakeServer(ENGINE_LOG), answer=(200, {"usage": {"completion_tokens": 0}}))
+        self.assertIn("the answer had no tokens", rows[0]["summary"])
+        rows = self.forward(FakeServer(ENGINE_LOG), answer=(500, {"error": "engine died"}))
+        self.assertIn("the chat completion answered 500", rows[0]["summary"])
+        rows = self.forward(FakeServer(ENGINE_LOG), models=(200, {"object": "list", "data": []}))
+        self.assertIn("the server listed no model (200:", rows[0]["summary"])
+        server = FakeServer("LOAD_FAIL cannot open the card\n", exits=True)
+        rows = self.forward(server)
+        self.assertIn("the server exited (code 1) before it answered", rows[0]["summary"])
+        self.assertIn("LOAD_FAIL cannot open the card", rows[0]["summary"])
+
+    def test_auto_names_the_cards_the_engine_opened(self):
+        rows = self.forward(FakeServer(ENGINE_LOG), gpus="auto")
+        self.assertEqual([r["details"]["index"] for r in rows], [1])
+        backend = "[SYCL] device 1: Intel(R) Arc(TM) Pro B60 Graphics arch=bmg sg=16/32 eu=160\n"
+        rows = self.forward(FakeServer(backend), gpus="auto")
+        self.assertEqual([(r["status"], r["details"]["index"]) for r in rows], [("pass", 1)])
+
+    def test_a_card_that_did_not_open_is_not_a_card_the_engine_used(self):
+        # its other "[SYCL] device N:" lines are no proof, even with a comma in the error's text
+        log = "[SYCL] device 1: cannot open: UR_RESULT_ERROR_DEVICE_LOST, code 20\n[qwen36] ready\n"
+        self.assertEqual(self.forward(FakeServer(log))[0]["status"], "fail")
+        rows = self.forward(FakeServer(log), gpus="auto")
+        self.assertIn("it ran on the CPU", rows[0]["summary"])
+
+    def test_the_forward_reads_its_own_part_of_the_log(self):
+        # the kernel check's program opens the card too and prints the same line: not the engine's
+        Path(self.log).parent.mkdir(parents=True, exist_ok=True)
+        Path(self.log).write_text(HELLO_1)
+        rows = self.forward(FakeServer("[qwen36] ready\n"))
+        self.assertEqual(rows[0]["status"], "fail")
+
+    def test_a_skipped_forward(self):
+        rows, said = self.checks(forward="the first forward: a colibri server is running")
+        self.assertEqual(rows[-1]["status"], "skip")
+        self.assertEqual(said[-1], "  [SYCL] skip: the first forward: a colibri server is running")
+
+    def test_the_setup_runs_them_on_its_configuration(self):
+        cfg = {"engine": os.path.join(self.dir, "qwen36"), "launcher": os.path.join(self.dir, "coli"), "port": 8000,
+               "gpus": "1", "args": ["web", "--model", "/m", "--gpu", "1"], "backend": "sycl",
+               "env": {"LD_LIBRARY_PATH": "/opt/intel/oneapi/compiler/2026.2/lib"},
+               "intel": [{"index": 1, "pci_address": "0000:46:00.0"}]}
+        with mock.patch.object(setup_flow, "server_status", return_value={"state": "stopped"}), \
+                mock.patch.object(setup_sycl, "level_zero_checks", return_value=[]) as checks:
+            setup_flow.run_sycl_checks(cfg, out=lambda *_: None)
+        args, kw = checks.call_args
+        self.assertEqual(args, (self.dir, "1"))
+        self.assertEqual(kw["expected"], {1: "0000:46:00.0"})
+        self.assertTrue(kw["env"]["LD_LIBRARY_PATH"].startswith("/opt/intel/oneapi/compiler/2026.2/lib"))
+        self.assertTrue(callable(kw["forward"]))
+        self.assertEqual(kw["log_path"], self.log)
+        with mock.patch.object(setup_flow, "server_status", return_value={"state": "ready"}), \
+                mock.patch.object(setup_sycl, "level_zero_checks", return_value=[]) as checks:
+            setup_flow.run_sycl_checks(cfg, out=lambda *_: None)
+        self.assertIn("a colibri server is running on port 8000", checks.call_args.kwargs["forward"])
+
+
+class SyclDoctor(HomeTestCase):
+    """`coli doctor --gpu` runs the setup's Level Zero checks on a SYCL engine"""
+
+    def doctor(self, rows, model=True, gpu="1", sycl=True):
+        coli = load_launcher()
+        model_dir = os.path.join(self.tmp.name, "model")
+        os.makedirs(model_dir, exist_ok=True)
+        Path(model_dir, "config.json").write_text(json.dumps({"model_type": "qwen3_5_moe_text"}))
+        a = argparse.Namespace(model=model_dir if model else None, gpu=gpu, json=True, deep=False, ctx=0, ram=0,
+                               vram=0, policy="quality")
+        report = {"schema_version": 1, "status": "ok", "model": model_dir, "mode": "standard", "checks": [], "plan": None}
+        out = io.StringIO()
+        with mock.patch.object(coli, "run_doctor", create=True), \
+                mock.patch("doctor.run_doctor", return_value=report), \
+                mock.patch.object(coli, "sycl_binary", return_value=sycl), \
+                mock.patch.object(setup_sycl, "level_zero_checks", return_value=rows) as checks, \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = coli.cmd_doctor(a)
+        return code, json.loads(out.getvalue()), checks, model_dir
+
+    def test_the_checks_join_the_report(self):
+        rows = [{"id": "gpu.sycl.list", "status": "pass", "summary": "card 1: listed"},
+                {"id": "gpu.sycl.kernel", "status": "pass", "summary": "card 1: bit-exact"}]
+        code, report, checks, _model = self.doctor(rows)
+        self.assertEqual(code, 0)
+        self.assertEqual(report["checks"], rows)
+        args, kw = checks.call_args
+        self.assertEqual(args[1], "1")
+        self.assertTrue(callable(kw["forward"]))
+        self.assertEqual(kw["log_path"], os.path.join(self.home, "logs", "check-sycl.log"))
+
+    def test_a_failed_check_fails_the_doctor(self):
+        code, report, _checks, _model = self.doctor([{"id": "gpu.sycl.list", "status": "fail", "summary": "no GPU"}])
+        self.assertEqual(code, 1)
+        self.assertEqual(report["status"], "error")
+
+    def test_not_without_gpu_or_on_another_engine(self):
+        _code, report, checks, _model = self.doctor([], gpu=None)
+        checks.assert_not_called()
+        _code, report, checks, _model = self.doctor([], sycl=False)
+        checks.assert_not_called()
+
+    def test_the_setups_model_when_none_is_given(self):
+        os.makedirs(self.home)
+        model_dir = os.path.join(self.tmp.name, "model")
+        Path(self.home, "setup.json").write_text(json.dumps({"model_dir": model_dir, "backend": "sycl"}))
+        _code, report, checks, _model = self.doctor([], model=False)
+        checks.assert_called_once()
+
+
+def types_ns(**kw):
+    return argparse.Namespace(**kw)
 
 if __name__ == "__main__":
     unittest.main()

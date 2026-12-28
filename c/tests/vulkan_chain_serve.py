@@ -18,7 +18,9 @@ COLI_VK_CHAIN in the caller's environment picks the chain's mode (default 1; 2 r
 prompts on the device and decode on the CPU, the state moving between them).
 CHAIN_SERVE_PAIRS=1 with CHAIN_SERVE_SLOTS=n sends the turns n at a time, one a slot,
 together: their decode rows run in the same steps (several conversations in one forward).
-CHAIN_SERVE_LONG=n (with CHAIN_SERVE_PAIRS) puts n bytes before each group's first prompt.
+CHAIN_SERVE_LONG=n (with CHAIN_SERVE_PAIRS) puts n bytes before each group's first prompt;
+CHAIN_SERVE_LONG_ONCE=1, before the first group's only (the later conversations in that slot
+are shorter: a place's mirrors cut to them). Without CHAIN_SERVE_PAIRS, before the first turn.
 CHAIN_SERVE_TEXT=1 compares each frame's kind, id and text only (a device lost mid-session:
 the state rebuilt on the CPU sums in another order, the numbers move in their last digits).
 CHAIN_SERVE_BACKEND=cuda runs the chain session on the CUDA chain instead (COLI_CUDA=1).
@@ -82,6 +84,8 @@ def session(engine, snap, extra, chain):
     nslots = int(os.environ.get("CHAIN_SERVE_SLOTS", "1"))
     if os.environ.get("CHAIN_SERVE_PAIRS") == "1" and nslots > 1:
         return pairs(p, err, turns, nslots)
+    if LONG and turns:   # one session: its first turn a long conversation, the later ones shorter
+        turns[0] = (bytes(97 + (t * 7) % 26 for t in range(LONG)) + turns[0][0],) + tuple(turns[0][1:])
     interleave = os.environ.get("CHAIN_SERVE_INTERLEAVE") == "1" and nslots > 1
     sched = []   # (turn index, slot); -1: a foreign turn on another slot between two of slot 0's
     for i in range(len(turns)):
@@ -130,17 +134,22 @@ def session(engine, snap, extra, chain):
 def pairs(p, err, turns, nslots):
     """CHAIN_SERVE_PAIRS=1: the turns go nslots at a time, one a slot, written together, so
     the engine prefills them one after the other and decodes their rows in the same steps
-    (several conversations in one forward). The frames come in the engine's order, which
-    the CPU's session and the chain's share."""
+    (several conversations in one forward). The frames come in the engine's order; with
+    fewer places than slots on the chain a request waits for one (COLI_VK_CHAIN_MUX), so
+    the requests' frames interleave otherwise than the CPU's: main compares each request's
+    own frames, in order."""
     turns = [t for t in turns if t is not None]
     out = []
     for k in range(0, len(turns), nslots):
         group = turns[k:k + nslots]
         wire = b""
         for j, (prompt, max_tok, ext) in enumerate(group):
-            if j == 0 and LONG:   # a conversation past the places' first mirrors (they grow)
+            if j == 0 and LONG and (k == 0 or not LONG_ONCE):   # a conversation past the places' first mirrors (they grow)
                 prompt = bytes(97 + (t * 7) % 26 for t in range(LONG)) + prompt
-            hdr = f"SUBMIT r{k + j} {j} {len(prompt)} {max_tok + 8 * j} 0 1" + (f" {ext}" if ext else "") + "\n"
+            dialect = os.environ.get("CHAIN_SERVE_DIALECT", "")   # as session's: numeric ids for glm53 and colibri
+            rid = f"{k + j + 1}" if dialect in ("numeric", "colibri") else f"r{k + j}"
+            hdr = (f"SUBMIT {rid} {j} {len(prompt)} {max_tok + 8 * j} 0 1" + (" 0" if dialect == "colibri" else "") +
+                   (f" {ext}" if ext else "") + "\n")
             wire += hdr.encode() + prompt + b"\n"
         p.stdin.write(wire)
         p.stdin.flush()
@@ -171,6 +180,7 @@ WORST = [0.0]
 
 TEXT = os.environ.get("CHAIN_SERVE_TEXT") == "1"
 LONG = int(os.environ.get("CHAIN_SERVE_LONG", "0"))
+LONG_ONCE = os.environ.get("CHAIN_SERVE_LONG_ONCE") == "1"
 
 
 def close(a, b):
@@ -209,6 +219,10 @@ def main():
     expect = os.environ.get("CHAIN_SERVE_EXPECT")
     if expect and not re.search(expect, err):
         sys.exit(f"FAIL: the chain session's stderr has no {expect!r}\n" + err[-3000:])
+    if os.environ.get("CHAIN_SERVE_PAIRS") == "1":   # each request's frames in order, the requests in id order
+        def by_id(frames):
+            return [f for rid in sorted({f.split(b" ")[1] for f in frames}) for f in frames if f.split(b" ")[1] == rid]
+        cpu, dev = by_id(cpu), by_id(dev)
     if len(cpu) != len(dev) or not all(close(a, b) for a, b in zip(cpu, dev)):
         for a, b in zip(cpu, dev):
             if not close(a, b):

@@ -21,7 +21,7 @@ from family_registry import family_by_id, family_ids
 from openai_server import (APIError, engine_exit_status, APIHandler, APIServer, ClientCancelled,
                            CONTINUATION_FAMILIES, _marker_cuts,
                            DEFAULT_CHAT_STOP_SEQUENCES, END, GenerationScheduler,
-                           LOGPROBS_TOP_K_CAP, logprobs_options,
+                           LOGPROBS_TOP_K_CAP, logprobs_options, seed_option,
                            READY, Engine, InklingStreamSplit, StopFilter, ThinkingStreamSplit,
                            _engine_error, _image_bytes_from_url, cap_for_arch,
                            conversation_cache_slot, model_arch,
@@ -31,7 +31,7 @@ from openai_server import (APIError, engine_exit_status, APIHandler, APIServer, 
                            read_engine_turn, render_chat, render_chat_qwen, render_chat_for_arch,
                            render_chat_glm53, render_chat_inkling, render_chat_kimi,
                             render_chat_olmoe, render_chat_qwen,
-                            render_chat_qwen38, render_chat_v4, render_chat_dsv41,
+                            render_chat_qwen38, render_chat_v4, render_chat_dsv41, render_chat_ergo,
                             render_chat_mimo,
                            _dsv4_tool_calls, serve,
                            resolve_generation_prompt, split_thinking_reply,
@@ -57,6 +57,22 @@ def echo_record(pos, data, lp, topk):
             "bytes": data,
             "lp": lp,
             "topk": topk}
+
+
+@contextlib.contextmanager
+def _json_decoder_limit():
+    """json.loads raising RecursionError on a deeply nested array, as a decoder at its limit does.
+    How deep that is depends on the interpreter and its C stack (Python 3.12 stops near 1,000
+    levels; 3.14 with a large stack parses 100,000), so these tests make the limit happen at
+    their input on every version and check the server's policy, not the interpreter's."""
+    real = json.loads
+
+    def limited(s, *args, **kwargs):
+        if isinstance(s, str) and '[' * 64 in s:
+            raise RecursionError('maximum recursion depth exceeded while decoding a JSON array')
+        return real(s, *args, **kwargs)
+    with patch.object(json, 'loads', limited):
+        yield
 
 
 def _spawn_test_server(case, engine, kv_slots=1, max_tokens=16):
@@ -613,6 +629,41 @@ class TemplateTest(unittest.TestCase):
             self.assertNotEqual(render_chat_for_arch(history, True, "xhigh"),
                                 render_chat_qwen38(history, True, "xhigh"))
 
+    def test_embedded_history_json_limits_keep_renderer_error_policy(self):
+        bad_arguments = ('[' * 10000 + '0' + ']' * 10000, '9' * 10000)
+        with _json_decoder_limit():
+            for arch in ('glm', 'glm53', 'qwen36', 'qwen38', 'mimo', 'olmoe'):
+                for raw in bad_arguments:
+                    with self.subTest(arch=arch, nested=raw.startswith('[')):
+                        engine = ScriptedEngine()
+                        base = _spawn_test_server(self, engine)
+                        body = {'model': 'test-model', 'messages': [
+                            {'role': 'user', 'content': 'run'},
+                            {'role': 'assistant', 'content': '', 'tool_calls': [
+                                {'id': 'x', 'type': 'function', 'function': {
+                                    'name': 'f', 'arguments': raw}}]},
+                            {'role': 'tool', 'tool_call_id': 'x', 'content': 'done'},
+                            {'role': 'user', 'content': 'continue'}]}
+                        with patch('openai_server.ARCH', arch), patch('openai_server._TOOL_FALLBACK', True):
+                            if arch in ('glm', 'glm53'):
+                                with _post_chat(base, body) as response:
+                                    self.assertEqual(response.status, 200)
+                                self.assertEqual(len(engine.calls), 1)
+                            else:
+                                status, error = _error_body(self, lambda: _post_chat(base, body))
+                                self.assertEqual(status, 400)
+                                self.assertIn('arguments', error['param'])
+                                self.assertEqual(engine.calls, [])
+
+    def test_coder_history_json_nesting_is_a_client_error(self):
+        raw = '[' * 10000 + '0' + ']' * 10000
+        with _json_decoder_limit(), self.assertRaises(APIError) as caught:
+            openai_server.render_chat_qwen3_coder([
+                {'role': 'assistant', 'content': '', 'tool_calls': [
+                    {'function': {'name': 'f', 'arguments': raw}}]}])
+        self.assertEqual(caught.exception.status, 400)
+        self.assertEqual(caught.exception.param, 'messages.0.tool_calls.0.function.arguments')
+
     def test_kimi_renders_tool_declaration_and_choice(self):
         tools = [{"type": "function", "function": {
             "name": "get_weather", "parameters": {"type": "object"}}}]
@@ -634,6 +685,29 @@ class TemplateTest(unittest.TestCase):
         self.assertIn("\ntool-choiceThe system is invoked with `tool_choice=required`.", prompt)
         self.assertTrue(prompt.endswith("G 0\n"))
 
+    def test_kimi_renders_the_thinking_effort_as_the_reference_does(self):
+        """K3 and K3.1's template: a thinking-effort system message after the tools, its
+        values low, high and max; nothing without thinking or without an effort."""
+        body = ("`thinking_effort` guides on how much to think in your thinking channel "
+                "(not including the response channel), supported values include `low`, "
+                "`medium`, `high`, and `max`.\n"
+                "Now the system is invoked with `thinking_effort=max`.")
+        prompt = render_chat_kimi([{"role": "user", "content": "Hi"}], True, "max")
+        self.assertEqual(prompt, "K3CHAT1\n"
+                         f"Y 15 {len(body.encode('utf-8'))}\nthinking-effort{body}"
+                         "M user 2\nHiG 1\n")
+        for asked, sent in (("minimal", "low"), ("low", "low"), ("medium", "high"),
+                            ("high", "high"), ("xhigh", "max")):
+            self.assertIn(f"`thinking_effort={sent}`.", render_chat_kimi(
+                [{"role": "user", "content": "Hi"}], True, asked))
+        for thinking, effort in ((False, "max"), (True, None), (True, "none"), (True, "bogus")):
+            self.assertNotIn("thinking-effort", render_chat_kimi(
+                [{"role": "user", "content": "Hi"}], thinking, effort))
+        tools = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]
+        prompt = render_chat_kimi([{"role": "user", "content": "Hi"}], True, "low", tools)
+        self.assertLess(prompt.index("tool-declare"), prompt.index("thinking-effort"))
+        self.assertLess(prompt.index("thinking-effort"), prompt.index("M user"))
+
     def test_kimi_renders_tool_calls_and_results(self):
         messages = [
             {"role": "user", "content": "Weather in Rome?"},
@@ -653,6 +727,18 @@ class TemplateTest(unittest.TestCase):
         self.assertIn("V 6 7 4\nmetricbooleantrue", prompt)
         # O: the result resolves its name through tool_call_id
         self.assertIn("O 1 11 5\nget_weathersunny", prompt)
+
+    def test_kimi_argument_fallback_keeps_trailing_data(self):
+        for raw in ('{} trailing', '{"city":"Rome"} trailing', '{}{}'):
+            with self.subTest(raw=raw):
+                records = openai_server._k3_call_records(
+                    [{'function': {'name': 'f', 'arguments': raw}}], 'tool_calls')
+                self.assertEqual(records, [f'J 1 {len(raw)}\nf{raw}'])
+
+    def test_kimi_argument_parser_allows_only_whitespace_after_object(self):
+        self.assertEqual(openai_server._k3_parse_arguments(' {} \n'), [])
+        self.assertEqual(openai_server._k3_parse_arguments(' {"n":1e2} \t'),
+                         [('n', 'number', '1e2')])
 
     def test_kimi_tool_results_resort_by_call_id(self):
         messages = [
@@ -910,6 +996,17 @@ class TemplateTest(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 with patch.dict("openai_server.os.environ", {"COLI_TEMP": invalid}):
                     self.assertEqual(generation_options({}, 8)[1], 0.7)
+
+    def test_coli_top_p_is_the_default_for_requests_that_omit_top_p(self):
+        with patch.dict("openai_server.os.environ", {"COLI_TOP_P": "0.95"}):
+            self.assertEqual(generation_options({}, 8)[2], 0.95)
+            self.assertEqual(generation_options({"top_p": 0.5}, 8)[2], 0.5)
+        with patch.dict("openai_server.os.environ", {"COLI_TOP_P": "1"}):
+            self.assertEqual(generation_options({}, 8)[2], 1.0)
+        for invalid in ("malformed", "0", "-0.5", "1.5", "nan", "1e999"):
+            with self.subTest(invalid=invalid):
+                with patch.dict("openai_server.os.environ", {"COLI_TOP_P": invalid}):
+                    self.assertEqual(generation_options({}, 8)[2], 0.9)
 
     def test_validates_stop_sequences(self):
         self.assertEqual(generation_options({"stop": "END"}, 8)[4], ("END",))
@@ -1595,6 +1692,43 @@ class ProtocolTest(unittest.TestCase):
             listener.close()
 
 
+class ChatRedirectTest(unittest.TestCase):
+    """The API's own address, where the dashboard was before the chat UI, sends a browser on to
+    `coli web`'s chat: at the host the browser used, the UI's port. A plain `coli serve`, or
+    `coli web --no-ui`, has no chat to send it to: a 404 as before."""
+
+    def _get(self, chat_port, host):
+        server = APIServer(("127.0.0.1", 0), FakeEngine(), "test")
+        server.chat_port = chat_port
+        thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, timeout=2)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.scheduler.close)
+        conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        conn.request("GET", "/", headers={"Host": host % server.server_port})
+        response = conn.getresponse()
+        response.read()
+        conn.close()
+        return response.status, response.getheader("Location")
+
+    def test_the_root_sends_a_browser_to_the_chat(self):
+        self.assertEqual(self._get(8790, "127.0.0.1:%d"), (302, "http://127.0.0.1:8790/"))
+        self.assertEqual(self._get(8790, "localhost:%d"), (302, "http://localhost:8790/"))
+        self.assertEqual(self._get(9001, "[::1]:%d"), (302, "http://[::1]:9001/"))
+
+    def test_without_a_chat_the_root_is_not_found(self):
+        self.assertEqual(self._get(None, "127.0.0.1:%d")[0], 404)
+
+    def test_the_chat_location_keeps_the_host(self):
+        for host, want in (("192.168.1.20:8000", "http://192.168.1.20:8790/"), ("box.lan:8000", "http://box.lan:8790/"),
+                           ("[fe80::1]:8000", "http://[fe80::1]:8790/"), ("::1", "http://[::1]:8790/"),
+                           ("example", "http://example:8790/"), ("", "http://127.0.0.1:8790/"), (None, "http://127.0.0.1:8790/")):
+            with self.subTest(host=host):
+                self.assertEqual(openai_server.chat_location(host, 8790), want)
+
+
 class GenerationMetricsTest(unittest.TestCase):
     def setUp(self):
         self.server = APIServer(("127.0.0.1", 0), FakeEngine(), "test")
@@ -1767,6 +1901,70 @@ class SchedulerTest(unittest.TestCase):
                 self.assertEqual(caught.exception.code, "queue_full")
                 self.assertEqual(list(scheduler.queue), [older])
                 self.assertEqual(scheduler.snapshot()["rejected"], 1)
+
+    def test_preferred_slot_is_taken_when_free_and_left_when_busy(self):
+        # conversation_cache_slot's slot is a preference: free, it is the pick; busy with
+        # another conversation, a free slot is taken at once instead of waiting for it.
+        scheduler = GenerationScheduler(max_queue=0, queue_timeout=0.01, capacity=3)
+        with scheduler.admit(prefer=2) as (_, slot):
+            self.assertEqual(slot, 2)
+            with patch.object(scheduler.condition, "wait", side_effect=AssertionError("waited for a busy preferred slot")):
+                with scheduler.admit(prefer=2) as (_, other):
+                    self.assertEqual(other, 0)
+                    self.assertEqual(scheduler.snapshot()["active"], 2)
+        stats = scheduler.snapshot()
+        self.assertEqual((stats["rejected"], stats["timed_out"], stats["completed"]), (0, 0, 2))
+
+    def test_cache_key_avoids_hash_collision_eviction_and_sticks_to_slot(self):
+        # Two distinct conversations that hash to the same prefer slot should not evict
+        # each other when another slot is unused, and each subsequent turn should hit
+        # the exact slot that already holds its prefix.
+        scheduler = GenerationScheduler(max_queue=0, queue_timeout=0.01, capacity=3)
+        with scheduler.admit(prefer=1, cache_key=b"conv-A") as (_, slot_a1):
+            self.assertEqual(slot_a1, 1)
+        with scheduler.admit(prefer=1, cache_key=b"conv-B") as (_, slot_b1):
+            self.assertEqual(slot_b1, 0)  # unused slot instead of evicting conv-A in slot 1
+        with scheduler.admit(prefer=1, cache_key=b"conv-A") as (_, slot_a2):
+            self.assertEqual(slot_a2, 1)  # exact prefix hit
+        with scheduler.admit(prefer=1, cache_key=b"conv-B") as (_, slot_b2):
+            self.assertEqual(slot_b2, 0)  # follows its cached slot instead of prefer=1
+
+    def test_cache_key_evicts_lru_cold_slot_not_lowest_id(self):
+        # Fill all 3 slots, refresh slot 0 so slot 1 becomes the LRU cold slot; a new
+        # conversation must evict slot 1 rather than slot 0 (min(candidates)).
+        scheduler = GenerationScheduler(max_queue=0, queue_timeout=0.01, capacity=3)
+        with scheduler.admit(prefer=0, cache_key=b"k0") as (_, s0):
+            self.assertEqual(s0, 0)
+        with scheduler.admit(prefer=1, cache_key=b"k1") as (_, s1):
+            self.assertEqual(s1, 1)
+        with scheduler.admit(prefer=2, cache_key=b"k2") as (_, s2):
+            self.assertEqual(s2, 2)
+        # Touch k0 (slot 0) so slot 1 is now the least recently used.
+        with scheduler.admit(prefer=0, cache_key=b"k0") as (_, s0_again):
+            self.assertEqual(s0_again, 0)
+        with scheduler.admit(prefer=0, cache_key=b"k3") as (_, s3):
+            self.assertEqual(s3, 1)  # evicts LRU slot 1, preserving hot slot 0
+
+    def test_pinned_slot_clears_previous_cache_key(self):
+        scheduler = GenerationScheduler(max_queue=0, queue_timeout=0.01, capacity=2)
+        with scheduler.admit(prefer=0, cache_key=b"conv-A") as (_, s0):
+            self.assertEqual(s0, 0)
+        # An explicit pinned request overwrites slot 0 without a cache_key.
+        with scheduler.admit(slot=0) as (_, pinned):
+            self.assertEqual(pinned, 0)
+        # conv-A no longer matches slot 0; it prefers the unused slot 1 over hot slot 0.
+        with scheduler.admit(prefer=0, cache_key=b"conv-A") as (_, s_next):
+            self.assertEqual(s_next, 1)
+
+    def test_preference_does_not_bypass_older_any_slot_waiter(self):
+        scheduler = GenerationScheduler(max_queue=1, capacity=2)
+        older = (object(), None)
+        scheduler.queue.append(older)
+        with self.assertRaises(APIError) as caught:
+            with scheduler.admit(prefer=1):
+                self.fail("bypassed older waiter")
+        self.assertEqual(caught.exception.code, "queue_full")
+        self.assertEqual(list(scheduler.queue), [older])
 
     def test_zero_queue_rejects_busy_pinned_slot_with_spare_capacity(self):
         scheduler = GenerationScheduler(max_queue=0, queue_timeout=0.01, capacity=2)
@@ -2553,10 +2751,11 @@ class DispatcherTest(unittest.TestCase):
         self.assertEqual(process.writes[-1].split(), [b"STOP", request_id])
 
 
-def _capture_frames(body, path="/v1/completions"):
+def _capture_frames(body, path="/v1/completions", seeds=False):
     """Sends `body` to `path` against a FakeProcess-backed Engine/APIServer
     and returns (status, parsed_response, frames_written_to_the_engine).
     Shared by the test classes below so the harness lives in one place.
+    `seeds` stands in for an engine whose family seeds its requests.
     """
     frames = []
 
@@ -2569,6 +2768,7 @@ def _capture_frames(body, path="/v1/completions"):
     process = FakeProcess(respond)
     with patch("openai_server.subprocess.Popen", return_value=process):
         engine = Engine("glm", "model")
+    engine.supports_seed = seeds
     server = APIServer(("127.0.0.1", 0), engine, "test-model", "secret", 16)
     thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
     thread.start()
@@ -2717,6 +2917,68 @@ class SeedWireFrameTest(unittest.TestCase):
         self.assertEqual(frames_seeded, frames_plain)
 
 
+class SeededEngineWireTest(unittest.TestCase):
+    """On an engine that seeds its requests, a request's `seed` adds exactly one
+    key to its SUBMIT header, and a request without one keeps the header it had."""
+
+    base = {"model": "test-model", "prompt": "Complete me", "temperature": 0.8, "max_tokens": 4}
+
+    def test_seed_adds_one_key_and_nothing_else(self):
+        _, _, plain = _capture_frames(self.base, seeds=True)
+        self.assertEqual(plain, [b"SUBMIT 1 0 11 4 0.8 0.9\nComplete me\n"])
+        for seed, key in ((1234, b"seed=1234"), (0, b"seed=0"), (-7, b"seed=-7"),
+                          (2 ** 63 - 1, b"seed=9223372036854775807"),
+                          (-2 ** 63, b"seed=-9223372036854775808")):
+            with self.subTest(seed=seed):
+                status, _, frames = _capture_frames({**self.base, "seed": seed}, seeds=True)
+                self.assertEqual(status, 200)
+                # glm's header carries the seventh (gbytes) field ahead of its keys
+                self.assertEqual(frames, [b"SUBMIT 1 0 11 4 0.8 0.9 0 " + key + b"\nComplete me\n"])
+
+    def test_seed_rides_with_the_other_keys(self):
+        self.assertEqual(openai_server._engine_extension_args(0), {})
+        self.assertEqual(openai_server._engine_extension_args(2, 5),
+                         {"logprobs": 2, "seed": 5, "gbytes_before_ext": True})
+        self.assertEqual(openai_server._engine_extension_args(0, 0),
+                         {"seed": 0, "gbytes_before_ext": True})
+
+    def test_chat_request_carries_its_seed(self):
+        base = {"model": "test-model", "messages": [{"role": "user", "content": "Hi"}],
+                "temperature": 0.8, "max_tokens": 4}
+        _, _, plain = _capture_frames(base, path="/v1/chat/completions", seeds=True)
+        _, _, seeded = _capture_frames({**base, "seed": 99}, path="/v1/chat/completions", seeds=True)
+        head, _, rest = plain[0].partition(b"\n")
+        self.assertEqual(seeded, [head + b" 0 seed=99\n" + rest])
+
+    def test_a_seed_the_engine_cannot_take_is_a_named_400(self):
+        with self.assertRaises(HTTPError) as caught:
+            _capture_frames({**self.base, "seed": 2 ** 63}, seeds=True)
+        self.assertEqual(caught.exception.code, 400)
+        self.assertEqual(json.load(caught.exception)["error"]["param"], "seed")
+
+
+class SeedOptionValueTest(unittest.TestCase):
+    def test_an_engine_that_seeds_takes_any_int64(self):
+        for seed in (0, 1, -1, 2 ** 63 - 1, -2 ** 63):
+            with self.subTest(seed=seed):
+                self.assertEqual(seed_option({"seed": seed}, True), seed)
+        self.assertIsNone(seed_option({}, True))
+        self.assertIsNone(seed_option({"seed": None}, True))
+
+    def test_an_engine_that_seeds_refuses_anything_else(self):
+        for seed in (2 ** 63, -2 ** 63 - 1, 1.0, 1.5, "7", True, False, [1], {"v": 1}):
+            with self.subTest(seed=seed):
+                with self.assertRaises(APIError) as caught:
+                    seed_option({"seed": seed}, True)
+                self.assertEqual((caught.exception.status, caught.exception.param,
+                                  caught.exception.code), (400, "seed", "invalid_value"))
+
+    def test_an_engine_that_does_not_seed_ignores_the_field_as_before(self):
+        for seed in (1234, 2 ** 70, "7", True):
+            with self.subTest(seed=seed):
+                self.assertIsNone(seed_option({"seed": seed}, False))
+
+
 class CompletionTokenIdsTest(unittest.TestCase):
     def test_glm_token_ids_reach_the_engine_without_text_tokenization(self):
         body = {"model": "test-model", "prompt": [12, 345, 6],
@@ -2744,7 +3006,7 @@ class CompletionTokenIdsTest(unittest.TestCase):
     def test_malformed_token_ids_are_refused_before_generation(self):
         engine = ScriptedEngine()
         base = _spawn_test_server(self, engine)
-        for prompt in ([], [True], [1.0], [-1], [2147483648], [1, "2"], [[1, 2]]):
+        for prompt in ([], [True], [1.0], [-1], [2147483648], [1, "2"], [[1, 2], []]):
             with self.subTest(prompt=prompt):
                 status, error = _error_body(self, lambda: _post_completions(base, {
                     "model": "test-model", "prompt": prompt}))
@@ -2855,6 +3117,10 @@ class CapSentinelShimTest(unittest.TestCase):
             "qwen38", None, {"COLI_PLAN_CAP": "11", "COLI_PROFILE_CAP": "7"}), 7)
         self.assertEqual(cap_for_arch(
             "qwen38", 5, {"COLI_PLAN_CAP": "11", "COLI_PROFILE_CAP": "7"}), 5)
+        # #2785: OLMoE sizes its own cache from the plan's RAM_GB
+        self.assertEqual(cap_for_arch("olmoe", None, planned), 0)
+        self.assertEqual(cap_for_arch(
+            "olmoe", None, {"COLI_PLAN_CAP": "11", "COLI_PROFILE_CAP": "7"}), 7)
 
     def test_engine_consumes_profile_cap_without_leaking_private_env(self):
         process = FakeProcess(lambda _process, _frame: None)
@@ -2950,6 +3216,21 @@ class CapSentinelShimTest(unittest.TestCase):
                 self.assertEqual(cap_for_arch(arch, 2, {}, model=model), 2)
                 planner.assert_not_called()
 
+    def test_inkling_ram_plan_sizes_the_expert_cache(self):
+        # Inkling's eight legacy slots read nearly every routed expert of a step from the page
+        # cache (Inkling-2 routes eight): Inkling-2-Mini, whole in RAM, decoded at 4.3 tok/s on
+        # the CPU. The plan's slots instead, never below the legacy eight
+        model = self._model("inkling2_loop_text")
+        for planned, expected in ((0, 8), (3, 8), (128, 128)):
+            with self.subTest(planned=planned), patch("resource_plan.build_plan", return_value={
+                    "tiers": {"ram": {"cache_slots_per_layer": planned}}}):
+                self.assertEqual(cap_for_arch("inkling", None, {}, model=model), expected)
+        with patch("resource_plan.build_plan", side_effect=ValueError("no safetensors shards")):
+            self.assertEqual(cap_for_arch("inkling", None, {}, model=model), 8)
+        with patch("resource_plan.build_plan") as planner:
+            self.assertEqual(cap_for_arch("inkling", 3, {}, model=model), 3)
+            planner.assert_not_called()
+
     def test_v41_explicit_and_calibrated_caps_bypass_planning(self):
         for cap, env, expected in ((7, {}, 7), (0, {}, 0),
                                    (None, {"COLI_PROFILE_CAP": "12"}, 12),
@@ -2959,14 +3240,16 @@ class CapSentinelShimTest(unittest.TestCase):
                                  expected)
                 planner.assert_not_called()
 
-    def test_v41_insufficient_ram_refuses_before_spawning(self):
+    def test_v41_insufficient_ram_starts_at_one_slot(self):
+        # no room for one slot a layer in the plan (which counts no card): one slot, the rest from
+        # the disk, not a refusal (a 16 GB box with a 12 GB card refused depending on the moment)
         model = self._model("deepseek_v41")
-        with patch("resource_plan.build_plan", return_value={
-                "tiers": {"ram": {"cache_slots_per_layer": 0}}}), \
-                patch("openai_server.subprocess.Popen") as popen:
-            with self.assertRaisesRegex(ValueError, "one expert slot"):
-                Engine("deepseek_v41", model, env={"RAM_GB": "8"})
-            popen.assert_not_called()
+        for arch in ("deepseek_v41", "mimo"):
+            with self.subTest(arch=arch), patch("resource_plan.build_plan", return_value={
+                    "tiers": {"ram": {"cache_slots_per_layer": 0}}}), \
+                    patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.assertEqual(cap_for_arch(arch, None, {"RAM_GB": "8"}, model=model), 1)
+                self.assertIn("from the disk", err.getvalue())
 
     def test_model_arch_reads_model_type(self):
         self.assertEqual(model_arch(self._model("glm_moe_dsa")), "glm")
@@ -2994,6 +3277,26 @@ class CapSentinelShimTest(unittest.TestCase):
         self.assertEqual(env["V4_MTP_CONF"], "0.7")  # explicit override wins
         self.assertEqual(env["V4_MTP_GPU"], "0")     # GPU drafting opt-in, off by default
 
+    def test_direct_v4_server_libomp_team_sleeps_when_idle(self):
+        # an idle served engine must not spin: OMP_WAIT_POLICY=active alone is
+        # an infinite KMP_BLOCKTIME in LLVM's libomp (#341, #2286)
+        env = {}
+        explicit = {"KMP_BLOCKTIME": "0"}
+        passive = {"OMP_WAIT_POLICY": "PASSIVE"}
+        with patch("openai_server.sys.platform", "win32"):
+            for e in (env, explicit, passive):
+                tune_child_env(e, "deepseek_v4")
+        self.assertEqual(env["OMP_WAIT_POLICY"], "active")
+        self.assertEqual(env["KMP_BLOCKTIME"], "200")
+        self.assertEqual(explicit["KMP_BLOCKTIME"], "0")
+        # libomp gives passive its blocktime 0 only while KMP_BLOCKTIME is unset
+        self.assertNotIn("KMP_BLOCKTIME", passive)
+        # macOS's libomp is left as it was (#707)
+        mac = {}
+        with patch("openai_server.sys.platform", "darwin"):
+            tune_child_env(mac, "deepseek_v4")
+        self.assertNotIn("KMP_BLOCKTIME", mac)
+
     def test_direct_v4_server_preserves_explicit_omp_threads(self):
         env = {"OMP_NUM_THREADS": "3"}
         tune_child_env(env, "deepseek_v4")
@@ -3002,7 +3305,7 @@ class CapSentinelShimTest(unittest.TestCase):
     def test_direct_v4_server_honours_omp_kill_switch(self):
         env = {"COLI_NO_OMP_TUNE": "1"}
         tune_child_env(env, "deepseek_v4")
-        for key in ("OMP_NUM_THREADS", "OMP_WAIT_POLICY", "GOMP_SPINCOUNT",
+        for key in ("OMP_NUM_THREADS", "OMP_WAIT_POLICY", "GOMP_SPINCOUNT", "KMP_BLOCKTIME",
                     "OMP_DYNAMIC", "OMP_PROC_BIND", "OMP_PLACES"):
             self.assertNotIn(key, env)
 
@@ -3107,6 +3410,27 @@ class EngineRestartTest(unittest.TestCase):
         self.assertEqual(fresh.closed, 0)
         self.assertEqual(server.pinned_prefixes, {})   # the photos lived in the dead KV
 
+    def test_keep_engine_takes_the_context_the_new_engine_holds(self):
+        # a restart with less free RAM plans a smaller context: /health and the request
+        # clamp must say so, not the first engine's figures
+        dead, fresh = _DeadableEngine("dead"), _DeadableEngine("fresh")
+        dead.context_limit, dead.max_tokens = 31744, 31744
+        fresh.context_limit, fresh.max_tokens = 20480, 20480
+        server = self._server(dead)
+        server.context_limit, server.max_tokens = 31744, 31744
+        stopping = threading.Event()
+        thread = threading.Thread(target=openai_server.keep_engine,
+                                  args=(server, lambda: fresh, stopping, 0.01, (0.01, 0.02), 0.01),
+                                  daemon=True)
+        thread.start()
+        dead.alive = False
+        deadline = time.monotonic() + 2
+        while server.engine is not fresh and time.monotonic() < deadline:
+            time.sleep(0.01)
+        stopping.set()
+        thread.join(timeout=2)
+        self.assertEqual((server.context_limit, server.max_tokens), (20480, 20480))
+
     def test_keep_engine_tries_a_failed_start_again(self):
         dead, fresh = _DeadableEngine("dead"), _DeadableEngine("fresh")
         dead.alive = False
@@ -3162,6 +3486,200 @@ class EngineRestartTest(unittest.TestCase):
         self.assertEqual(starts, [])
         self.assertIs(server.engine, dead)
         self.assertEqual(dead.closed, 0)       # serve()'s teardown closes it
+
+    def test_stalled_generation_is_reaped_before_replacement(self):
+        def first_token(process, frame):
+            # one DATA frame, then nothing: the CANCEL is never answered
+            if frame.startswith(b"SUBMIT "):
+                process.stdout.feed(b"DATA %s 1\nA\n" % frame.split()[1])
+
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                process = FakeProcess(first_token if cancel else (lambda process, frame: None))
+                env = dict(os.environ, COLI_ENGINE_STALL_TIMEOUT="0.1" if not cancel else "10",
+                           COLI_ENGINE_CANCEL_TIMEOUT="0.1")
+                with patch("openai_server.subprocess.Popen", return_value=process):
+                    engine = Engine("olmoe", "model", env=env)
+                server = self._server(engine)
+                server.pinned_prefixes[0] = ("old prefix", 3)
+                stopping = threading.Event()
+                errors = []
+                fresh = _DeadableEngine("replacement")
+
+                def generate():
+                    try:
+                        with server.scheduler.admit():
+                            engine.generate("hello", 8, 0.7, 0.9, lambda _: None,
+                                            cancelled=lambda: cancel)
+                    except Exception as error:
+                        errors.append(error)
+
+                def start():
+                    self.assertIsNotNone(process.poll())
+                    self.assertTrue(server.scheduler.paused)
+                    self.assertEqual(server.pinned_prefixes, {})
+                    return fresh
+
+                request = threading.Thread(target=generate, daemon=True)
+                watcher = threading.Thread(target=openai_server.keep_engine,
+                    args=(server, start, stopping, 0.01, (0.01, 0.02), 0.01), daemon=True)
+                request.start()
+                watcher.start()
+                try:
+                    deadline = time.monotonic() + 3
+                    while server.engine is not fresh and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertIs(server.engine, fresh)
+                    request.join(timeout=1)
+                    self.assertFalse(request.is_alive())
+                    self.assertEqual(len(errors), 1)
+                    self.assertEqual(server.scheduler.active, 0)
+                    self.assertFalse(engine.pending)
+                    self.assertIn("cancellation" if cancel else "sent nothing", engine._stall_error)
+                    with server.scheduler.admit():
+                        output = []
+                        server.engine.generate("next request", 8, 0.7, 0.9, output.append)
+                        self.assertEqual("".join(output), "Héllo")
+                        self.assertEqual(len(fresh.calls), 1)
+                finally:
+                    stopping.set()
+                    process.kill()
+                    watcher.join(timeout=2)
+                    request.join(timeout=2)
+                    engine.close()
+
+    def test_stalled_engine_reap_failure_keeps_admission_paused(self):
+        process = FakeProcess(lambda process, frame: None)
+        with patch("openai_server.subprocess.Popen", return_value=process):
+            engine = Engine("olmoe", "model")
+        engine._stall_error = "engine cancellation timed out"
+        server = self._server(engine)
+        stopping = threading.Event()
+        starts = []
+
+        def stuck_kill():
+            self.assertTrue(server.scheduler.paused)
+            stopping.set()  # the process does not exit, even after the kill request
+
+        try:
+            with patch.object(process, "kill", side_effect=stuck_kill):
+                openai_server.keep_engine(server, lambda: starts.append(1), stopping,
+                                          0.01, (0.01, 0.02), 0.01)
+            self.assertEqual(starts, [])
+            self.assertTrue(server.scheduler.paused)
+            self.assertIsNone(process.poll())
+            self.assertFalse(engine.alive)
+            self.assertTrue(engine.abort_stalled(engine._stall_error))
+            self.assertIsNotNone(process.poll())
+        finally:
+            process.kill()
+            engine.close()
+
+    def test_stall_timeout_counts_from_the_requests_last_frame(self):
+        process = FakeProcess(lambda process, frame: None)
+        env = dict(os.environ, COLI_ENGINE_STALL_TIMEOUT="60")
+        with patch("openai_server.subprocess.Popen", return_value=process):
+            engine = Engine("olmoe", "model", env=env)
+        entry = openai_server._Pending()
+        entry.progress_at -= 120   # a long silent prefill, or a long run before this frame
+        stale = entry.progress_at
+        with engine.pending_lock:
+            engine.pending["7"] = entry
+        try:
+            process.stdout.feed(b"ACCEPT 7 4\n")
+            deadline = time.monotonic() + 2
+            while entry.progress_at == stale and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertIsNone(engine.stalled_reason())
+            entry.progress_at -= 120
+            self.assertIn("sent nothing for request 7", engine.stalled_reason())
+        finally:
+            engine.close()
+
+    def test_no_deadline_is_on_unless_set(self):
+        # a day on the prompt, a day between two tokens, a day after a CANCEL: a slow engine
+        # that is working is not the watchdog's to kill until the server says what slow is
+        for unset in (None, "0", ""):
+            with self.subTest(unset=unset):
+                process = FakeProcess(lambda process, frame: None)
+                names = ("COLI_ENGINE_STALL_TIMEOUT", "COLI_ENGINE_DECODE_STALL_TIMEOUT",
+                         "COLI_ENGINE_CANCEL_TIMEOUT")
+                env = {k: v for k, v in os.environ.items() if k not in names}
+                if unset is not None:
+                    env.update(dict.fromkeys(names, unset))
+                with patch("openai_server.subprocess.Popen", return_value=process):
+                    engine = Engine("olmoe", "model", env=env)
+                entry = openai_server._Pending()
+                entry.progress_at -= 86400
+                with engine.pending_lock:
+                    engine.pending["7"] = entry
+                try:
+                    self.assertIsNone(engine.stalled_reason())
+                    entry.decoding_at = entry.progress_at
+                    self.assertIsNone(engine.stalled_reason())
+                    entry.cancel_at = entry.progress_at
+                    self.assertIsNone(engine.stalled_reason())
+                finally:
+                    engine.close()
+
+    def test_decode_stall_deadline_waits_out_the_prompt_and_bounds_decoding(self):
+        for decode, expected in (("300", "while decoding"), ("0", None)):
+            with self.subTest(decode=decode):
+                process = FakeProcess(lambda process, frame: None)
+                env = {k: v for k, v in os.environ.items()
+                       if k not in ("COLI_ENGINE_STALL_TIMEOUT", "COLI_ENGINE_DECODE_STALL_TIMEOUT")}
+                env["COLI_ENGINE_DECODE_STALL_TIMEOUT"] = decode
+                with patch("openai_server.subprocess.Popen", return_value=process):
+                    engine = Engine("olmoe", "model", env=env)
+                entry = openai_server._Pending()
+                entry.progress_at -= 86400   # a day reading the prompt is not a stall
+                with engine.pending_lock:
+                    engine.pending["7"] = entry
+                try:
+                    self.assertIsNone(engine.stalled_reason())
+                    process.stdout.feed(b"DATA 7 1\nA\n")
+                    deadline = time.monotonic() + 2
+                    while entry.decoding_at is None and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    self.assertIsNotNone(entry.decoding_at)
+                    self.assertIsNone(engine.stalled_reason())
+                    entry.progress_at -= 301   # past the 300 s between tokens
+                    reason = engine.stalled_reason()
+                    if expected is None:
+                        self.assertIsNone(reason)
+                    else:
+                        self.assertIn(expected, reason)
+                finally:
+                    engine.close()
+
+    def test_cancel_deadline_starts_with_the_first_token(self):
+        process = FakeProcess(lambda process, frame: None)
+        with patch("openai_server.subprocess.Popen", return_value=process):
+            engine = Engine("olmoe", "model", env=dict(os.environ, COLI_ENGINE_CANCEL_TIMEOUT="30"))
+        entry = openai_server._Pending()
+        now = time.monotonic()
+        entry.cancel_at = now - 3600   # cancelled during a long prompt: not timed
+        with engine.pending_lock:
+            engine.pending["7"] = entry
+        try:
+            self.assertIsNone(engine.stalled_reason())
+            entry.progress_at = entry.decoding_at = now - 1   # the prompt ended a second ago
+            self.assertIsNone(engine.stalled_reason())
+            entry.decoding_at = now - engine.cancel_timeout - 1
+            self.assertIn("cancellation timed out", engine.stalled_reason())
+        finally:
+            engine.close()
+
+    def test_engine_timeout_settings_reject_unbounded_values(self):
+        for name, values in (("COLI_ENGINE_STALL_TIMEOUT", ("-1", "nan", "inf")),
+                             ("COLI_ENGINE_DECODE_STALL_TIMEOUT", ("-1", "nan", "inf")),
+                             ("COLI_ENGINE_CANCEL_TIMEOUT", ("-1", "nan", "inf"))):
+            for value in values:
+                with self.subTest(name=name, value=value), \
+                     patch("openai_server.subprocess.Popen") as popen:
+                    with self.assertRaises(ValueError):
+                        Engine("olmoe", "model", env=dict(os.environ, **{name: value}))
+                    popen.assert_not_called()
 
     def test_engine_alive_follows_the_process_and_its_reader(self):
         process = FakeProcess(lambda process, frame: None)
@@ -3424,6 +3942,15 @@ class HTTPTest(unittest.TestCase):
             urlopen(self.base + "/metrics", timeout=2)
         self.addCleanup(caught.exception.close)
         self.assertEqual(caught.exception.code, 401)
+
+    def test_health_says_whether_a_request_that_names_no_thinking_thinks(self):
+        for arch, flavor, env, expected in (("qwen36", None, "0", False), ("qwen36", None, "1", True),
+                                            ("mimo", None, "0", True), ("inkling", None, "0", False),
+                                            ("olmoe", None, "1", None), ("qwen36", "qwen3_coder", "1", None)):
+            with self.subTest(arch=arch, flavor=flavor, env=env), \
+                 patch.object(openai_server, "ARCH", arch), patch.object(openai_server, "CHAT_FLAVOR", flavor), \
+                 patch.dict(os.environ, {"COLI_THINK": env}), self.request("/health") as response:
+                self.assertIs(json.load(response)["thinking_default"], expected)
 
     def test_health_reports_scheduler_and_kv_slots(self):
         with self.request("/health") as response:
@@ -3870,6 +4397,47 @@ class HTTPTest(unittest.TestCase):
                 self.assertEqual(response.status, 200)
         self.assertEqual(self.engine.calls[-1][0], render_chat_qwen38(history, True, "xhigh"))
 
+    def test_ergo_thinks_unless_told(self):
+        """Ergo's template leaves the reasoning block open unless enable_thinking is false. A
+        request with no thinking field got the closed block, and the model answered "Is 397 a
+        prime number?" with no reasoning ("No, 397 is not prime"); the same prompt with the
+        block open reasons its way to "prime"."""
+        history = [{"role": "user", "content": "Is 397 a prime number?"}]
+        cases = (({}, render_chat_ergo(history, True)),
+                 ({"reasoning_effort": "off"}, render_chat_ergo(history, False)),
+                 ({"enable_thinking": False}, render_chat_ergo(history, False)))
+        self.assertTrue(cases[0][1].endswith("Assistant<ctrl0><ctrl1>"))
+        with patch("openai_server.ARCH", "ergo"), patch("openai_server.CHAT_FLAVOR", None), \
+                patch.dict(os.environ, {"COLI_THINK": "0"}):
+            for extra, expected in cases:
+                with self.subTest(extra=extra):
+                    with self.request("/v1/chat/completions", {
+                            "model": "test-model", "messages": history, **extra}) as response:
+                        self.assertEqual(response.status, 200)
+                    self.assertEqual(self.engine.calls[-1][0], expected)
+
+    def test_chat_template_kwargs_reach_the_template(self):
+        """Many OpenAI-compatible clients turn a Qwen model's thinking off with
+        chat_template_kwargs; it was ignored, and Qwen3.8 reasoned at xhigh. The body's own
+        key still wins, and a chat_template_kwargs that is not an object is refused."""
+        history = [{"role": "user", "content": "Capital of France?"}]
+        off = {"chat_template_kwargs": {"enable_thinking": False}}
+        cases = ((off, render_chat_qwen38(history, False, None)),
+                 (dict(off, enable_thinking=True), render_chat_qwen38(history, True, "xhigh")),
+                 ({"chat_template_kwargs": {"reasoning_effort": "low"}}, render_chat_qwen38(history, True, "low")))
+        with patch("openai_server.ARCH", "qwen36"), patch("openai_server.CHAT_FLAVOR", "qwen38"):
+            for extra, expected in cases:
+                with self.subTest(extra=extra):
+                    with self.request("/v1/chat/completions", {
+                            "model": "test-model", "messages": history, **extra}) as response:
+                        self.assertEqual(response.status, 200)
+                    self.assertEqual(self.engine.calls[-1][0], expected)
+            with self.assertRaises(HTTPError) as caught:
+                self.request("/v1/chat/completions", {
+                    "model": "test-model", "messages": history, "chat_template_kwargs": [1]})
+            self.addCleanup(caught.exception.close)
+            self.assertEqual(caught.exception.code, 400)
+
     def test_a_well_formed_forced_tool_choice_still_runs(self):
         """The read above must not change the shape clients actually send."""
         with self.request("/v1/chat/completions", {
@@ -4044,7 +4612,9 @@ class HTTPTest(unittest.TestCase):
                 with patch("openai_server.ARCH", arch):
                     with self.request("/v1/chat/completions", request("this")) as response:
                         self.assertEqual(response.status, 200)
-                self.assertIn("look at this", self.engine.calls[-1][0])
+                # V4.1 joins content blocks on a blank line, as its encoding.py does
+                joined = "look at \n\nthis" if arch == "deepseek_v41" else "look at this"
+                self.assertIn(joined, self.engine.calls[-1][0])
 
 class ClientHangupTest(unittest.TestCase):
     """A client that disconnects mid-response must not print a traceback.
@@ -4139,46 +4709,6 @@ class ClientHangupTest(unittest.TestCase):
         with urlopen(f"http://127.0.0.1:{self.server.server_port}/health",
                      timeout=2) as response:
             self.assertEqual(json.load(response)["status"], "ok")
-
-
-class StaticServingTest(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        root = Path(self.tmp.name)
-        dist = root / "dist"
-        dist.mkdir()
-        (dist / "index.html").write_text("dashboard", encoding="utf-8")
-        sibling = root / "dist-private"
-        sibling.mkdir()
-        (sibling / "secret.txt").write_text("private", encoding="utf-8")
-        self.web_dist = patch.object(APIHandler, "WEB_DIST", dist)
-        self.web_dist.start()
-        self.server = APIServer(("127.0.0.1", 0), FakeEngine(), "test-model")
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-        self.base = f"http://127.0.0.1:{self.server.server_port}"
-
-    def tearDown(self):
-        self.server.scheduler.close()
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=2)
-        self.web_dist.stop()
-        self.tmp.cleanup()
-
-    def test_static_root_stays_inside_dist_directory(self):
-        with urlopen(self.base + "/", timeout=2) as response:
-            self.assertEqual(response.read(), b"dashboard")
-        with self.assertRaises(HTTPError) as caught:
-            urlopen(self.base + "/%2e%2e/dist-private/secret.txt", timeout=2)
-        self.addCleanup(caught.exception.close)
-        self.assertEqual(caught.exception.code, 404)
-
-    def test_nul_in_the_path_is_not_found(self):
-        with self.assertRaises(HTTPError) as caught:
-            urlopen(self.base + "/%00", timeout=2)
-        self.addCleanup(caught.exception.close)
-        self.assertEqual(caught.exception.code, 404)
 
 
 class SchedulerHTTPTest(unittest.TestCase):
@@ -5491,11 +6021,11 @@ class KeepAliveFramingTest(unittest.TestCase):
         self.assertEqual(status, 200, "the 401's unread body desynchronised the connection")
         self.assertEqual(json.loads(payload)["object"], "chat.completion")
 
-    def test_unknown_model_does_not_desync_the_next_request(self):
+    def test_refused_model_does_not_desync_the_next_request(self):
         server = self._server()
         conn = self._conn(server)
-        status, _ = self._post(conn, body=dict(self.CHAT, model="nope"))
-        self.assertEqual(status, 404)
+        status, _ = self._post(conn, body=dict(self.CHAT, model=["nope"]))
+        self.assertEqual(status, 400)
         status, _ = self._post(conn)
         self.assertEqual(status, 200)
 
@@ -5542,6 +6072,46 @@ class KeepAliveFramingTest(unittest.TestCase):
                                  b"Content-Length: abc\r\n\r\n{}"))
         self.assertIn("400", raw.splitlines()[0])
         self.assertNotIn("<STILL-OPEN>", raw)
+
+    def test_body_over_the_cap_reads_its_400_with_linger(self):
+        """COLI_BODY_LINGER_S: a client still sending a body over the cap reads the 400, on a
+        kept-alive connection and with Connection: close. Off, the close over the unread body
+        is an RST, and an image upload of 4.08 MiB saw ConnectionAbortedError 10053 instead."""
+        server = self._server()
+        payload = b"x" * (16 << 20)   # far past the loopback buffers: the client is still sending
+        for connection in (b"keep-alive", b"close"):
+            with patch.object(openai_server, "MAX_BODY", 1024), \
+                    patch.object(APIHandler, "BODY_LINGER_S", 5):
+                sock = socket.create_connection(("127.0.0.1", server.server_port), timeout=10)
+                self.addCleanup(sock.close)
+                sock.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                             b"Content-Type: application/json\r\nConnection: " + connection +
+                             b"\r\nContent-Length: %d\r\n\r\n" % len(payload) + payload)
+                raw = b""
+                while chunk := sock.recv(65536):
+                    raw += chunk
+            self.assertIn(b" 400 ", raw.split(b"\r\n", 1)[0], connection)
+            self.assertIn(b"Request body must be between 1 and 1024 bytes.", raw, connection)
+
+    def test_idle_keep_alive_timeout_does_not_linger(self):
+        """The read deadline closing an idle kept-alive connection answered nothing: no linger, even
+        though the previous (fully read) request's headers still carry a Content-Length."""
+        server = self._server()
+        with patch.object(APIHandler, "BODY_LINGER_S", 5), patch.object(APIHandler, "READ_DEADLINE", 1), \
+                patch.object(APIHandler, "_linger_close") as linger:
+            raw = self._raw(server, self._request_bytes(self.CHAT))   # reads to the server's close
+        self.assertIn("200", raw.splitlines()[0])
+        self.assertNotIn("<STILL-OPEN>", raw)
+        linger.assert_not_called()
+
+    def test_body_under_a_raised_cap_is_read(self):
+        """A body over the 4 MiB default but under a raised MAX_BODY gets past the size check."""
+        server = self._server()
+        body = dict(self.CHAT, model=7, pad="x" * (5 << 20))
+        with patch.object(openai_server, "MAX_BODY", 8 << 20):
+            status, raw = self._post(self._conn(server), body)
+        self.assertEqual(status, 400)   # the model check, after the body was read
+        self.assertIn(b"`model` must be a string", raw)
 
     # --- a streaming 200 is close-framed, and says so ------------------------------------
 
@@ -5846,6 +6416,46 @@ class ImageUrlPathGuard(unittest.TestCase):
         self.assertNotIn("secret-name", str(caught.exception))
 
 
+def _png_header(width, height):
+    """a PNG's signature, IHDR and a few bytes of IDAT: Pillow reads its size from the header
+    and decodes nothing until asked"""
+    import zlib
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(b"\x00" * 16)) + chunk(b"IEND", b"")
+
+
+class ImagePixelCeiling(unittest.TestCase):
+    """A request's picture past MAX_IMAGE_PIXELS is refused from its header, before a
+    preprocessor decodes it whole: a few KB of PNG can name 10000 x 10000 pixels."""
+
+    def setUp(self):
+        try:
+            import PIL  # noqa: F401
+        except ImportError:
+            self.skipTest("Pillow is not installed")
+
+    def uri(self, data):
+        import base64
+        return "data:image/png;base64," + base64.b64encode(data).decode()
+
+    def test_a_picture_past_the_ceiling_is_refused(self):
+        big = _png_header(10000, 10000)
+        self.assertLess(len(big), 200)
+        with self.assertRaises(APIError) as caught:
+            _image_bytes_from_url(self.uri(big))
+        self.assertEqual(caught.exception.status, 400)
+        self.assertIn("10000x10000", str(caught.exception))
+
+    def test_a_picture_at_the_ceiling_passes(self):
+        side = _png_header(8192, 8192)
+        self.assertEqual(_image_bytes_from_url(self.uri(side)), side)
+        small = _png_header(640, 480)
+        self.assertEqual(_image_bytes_from_url(self.uri(small)), small)
+
+
 class ContextExceededMessageTest(unittest.TestCase):
     """#1376: the engine writes `CONTEXT_EXCEEDED prompt_tokens=N requested=M
     capacity=C`. The message took fields[2] ("requested=M", the completion
@@ -6121,6 +6731,124 @@ class WriteFailureHTTPTest(unittest.TestCase):
         # (generate() never returned normally).
         self.assertNotIn(b"engine_error", raw)
         self.assertNotIn(b"data: [DONE]", raw)
+
+
+class QueueHeartbeatTest(unittest.TestCase):
+    """A streamed request waiting in the queue opens its stream after QUEUE_HEARTBEAT_S and beats an SSE comment
+    until its admission (_QueueHeartbeat): an agent's timeout to the first byte no longer ends it behind another
+    conversation's long prompt."""
+
+    def _server(self, queue_timeout=300):
+        server = APIServer(("127.0.0.1", 0), FakeEngine(), "test-model", "secret", 16, queue_timeout=queue_timeout)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def _open(self, server, path, body):
+        payload = json.dumps(body).encode()
+        sock = socket.create_connection(("127.0.0.1", server.server_port), 5)
+        sock.sendall((f"POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret\r\n"
+                      f"Content-Type: application/json\r\nContent-Length: {len(payload)}\r\n\r\n").encode() + payload)
+        sock.settimeout(5)
+        self.addCleanup(sock.close)
+        return sock
+
+    def _read_until(self, sock, marker, got=b""):
+        while marker not in got:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            got += chunk
+        return got
+
+    def _read_all(self, sock, got=b""):
+        while True:
+            chunk = sock.recv(4096)
+            if not chunk:
+                return got
+            got += chunk
+
+    def test_a_queued_stream_opens_and_beats_then_streams_once_admitted(self):
+        for path, body, first in (("/v1/chat/completions", {"model": "test-model", "stream": True,
+                                                            "messages": [{"role": "user", "content": "hi"}]}, b"data: [DONE]"),
+                                  ("/v1/messages", {"model": "test-model", "stream": True, "max_tokens": 8,
+                                                    "messages": [{"role": "user", "content": "hi"}]}, b"message_stop")):
+            with self.subTest(path=path), patch.object(openai_server, "QUEUE_HEARTBEAT_S", 0.05), \
+                    patch.object(openai_server, "QUEUE_HEARTBEAT_EVERY_S", 0.05):
+                server = self._server()
+                server.scheduler.pause()   # the engine busy with another conversation
+                sock = self._open(server, path, body)
+                got = self._read_until(sock, b": waiting in the queue\n\n")
+                got = self._read_until(sock, b": waiting in the queue\n\n", got.replace(b": waiting in the queue\n\n", b"", 1))
+                self.assertTrue(got.startswith(b"HTTP/1.1 200"), got[:80])
+                self.assertIn(b"text/event-stream", got)
+                server.scheduler.resume()
+                got = self._read_all(sock, got)
+                self.assertEqual(got.count(b"HTTP/1.1"), 1)   # one status line: the early one
+                self.assertIn(first, got)
+                self.assertIn(b"llo", got)
+
+    def test_a_stream_admitted_at_once_sends_no_beat(self):
+        with patch.object(openai_server, "QUEUE_HEARTBEAT_S", 0.05):
+            server = self._server()
+            sock = self._open(server, "/v1/chat/completions", {"model": "test-model", "stream": True,
+                                                               "messages": [{"role": "user", "content": "hi"}]})
+            got = self._read_all(sock)
+            self.assertNotIn(b"waiting in the queue", got)
+            self.assertIn(b"x-colibri-queue-wait-ms", got)   # the headers of an admitted stream, as before
+            self.assertIn(b"data: [DONE]", got)
+
+    def test_a_queue_timeout_after_the_early_headers_is_a_stream_error(self):
+        with patch.object(openai_server, "QUEUE_HEARTBEAT_S", 0.05), patch.object(openai_server, "QUEUE_HEARTBEAT_EVERY_S", 0.05):
+            server = self._server(queue_timeout=0.4)
+            server.scheduler.pause()
+            sock = self._open(server, "/v1/chat/completions", {"model": "test-model", "stream": True,
+                                                               "messages": [{"role": "user", "content": "hi"}]})
+            got = self._read_all(sock)
+            self.assertTrue(got.startswith(b"HTTP/1.1 200"), got[:80])
+            self.assertEqual(got.count(b"HTTP/1.1"), 1)
+            self.assertIn(b'"code": "queue_timeout"', got)
+            self.assertNotIn(b"data: [DONE]", got)
+
+    def test_a_second_wait_on_an_open_stream_only_beats(self):
+        """#3575: the retry after a context compaction waits in the queue again on the stream its first wait opened
+        (and the summary runs on it): that heartbeat sends no second status line, only its comments."""
+        class Handler:
+            def __init__(self, open_already):
+                self.wfile, self.opened, self._early_stream = io.BytesIO(), 0, open_already
+
+            def _send_stream_headers(self, request_id):
+                self.opened += 1
+                self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+
+        with patch.object(openai_server, "QUEUE_HEARTBEAT_EVERY_S", 0.02):
+            for open_already, status_lines in ((False, 1), (True, 0)):
+                with self.subTest(open_already=open_already):
+                    handler = Handler(open_already)
+                    with openai_server._QueueHeartbeat(handler, "r", 0.01):
+                        time.sleep(0.15)
+                    sent = handler.wfile.getvalue()
+                    self.assertEqual((handler.opened, sent.count(b"HTTP/1.1")), (status_lines, status_lines))
+                    self.assertIn(b": waiting in the queue", sent)
+                    self.assertTrue(handler._early_stream)
+
+    def test_a_request_not_streamed_waits_as_before(self):
+        with patch.object(openai_server, "QUEUE_HEARTBEAT_S", 0.05), patch.object(openai_server, "QUEUE_HEARTBEAT_EVERY_S", 0.05):
+            server = self._server()
+            server.scheduler.pause()
+            sock = self._open(server, "/v1/chat/completions", {"model": "test-model",
+                                                               "messages": [{"role": "user", "content": "hi"}]})
+            sock.settimeout(0.4)
+            with self.assertRaises(socket.timeout):
+                sock.recv(4096)
+            server.scheduler.resume()
+            sock.settimeout(5)
+            got = self._read_until(sock, b"llo")
+            self.assertTrue(got.startswith(b"HTTP/1.1 200"), got[:80])
+            self.assertIn(b"application/json", got)
 
 
 class PendingMapCleanupTest(unittest.TestCase):
@@ -6773,8 +7501,8 @@ class LogprobsHTTPTest(unittest.TestCase):
         # The extension keys must land where the engine's own SUBMIT parser expects them:
         # coli_submit_parse reads seven numeric fields, while a sibling engine's parser
         # reads six and takes its keys straight after top_p. Sending the field to that one
-        # puts a bare `0` where its parser wants `key=value`, and the engine answers
-        # "bad submit extension" before it ever sees the prompt.
+        # puts a bare `0` where its parser wants `key=value`, and the engine refuses the
+        # header ("bad submit header") before it ever sees the prompt.
         original = openai_server.ARCH
         try:
             openai_server.ARCH = "glm"
@@ -7599,6 +8327,52 @@ class ChatFlavorLogprobsGateTest(unittest.TestCase):
                     else:
                         self.assertEqual(engine.supports_logprobs_echo,
                                          family_id in declared)
+                    # a completion runs no flavor's parser: the family's wire decides alone
+                    self.assertEqual(engine.supports_completion_echo, family_id in declared)
+
+    def test_mistral_large4_rewrites_a_completion_so_its_echo_stays_closed(self):
+        # generate() turns Mistral-Large-4's [THINK] into <think> on every endpoint, so the
+        # generated records would no longer describe the text a completion returns.
+        engine = self._engine("glm", "mistral_large4")
+        self.assertFalse(engine.supports_logprobs_echo)
+        self.assertFalse(engine.supports_completion_echo)
+
+    def test_a_completion_echo_passes_on_a_qwen36_engine_with_the_qwen38_template(self):
+        # What coli bench reads a Qwen3.8-27B (or Qwen3-Coder, Flint, Muse Spark, LFM3)
+        # checkpoint of the qwen36 engine through: the raw prompt, read out from 0.
+        submits = []
+
+        def respond(process, frame):
+            if not frame.startswith(b"SUBMIT "):
+                return
+            submits.append(frame.split(b"\n", 1)[0])
+            request_id = frame.split()[1]
+            process.stdout.feed(b"ACCEPT " + request_id + b" 3\n")
+            process.stdout.feed(b"ECHO " + request_id + b" 3 0 nan 0\nThe\n")
+            process.stdout.feed(b"ECHO " + request_id + b" 4 1 -2.5 1 11 -0.5\n sun\n")
+            process.stdout.feed(b"ECHO " + request_id + b" 6 2 -0.25 1 12 -0.25\n rises\n")
+            process.stdout.feed(b"DATA " + request_id + b" 3 -0.1 1 13 -0.1\n in\n")
+            process.stdout.feed(b"DONE " + request_id + b" STAT 1 2.5 0 1.0 3 0\n")
+
+        process = FakeProcess(respond)
+        with patch("openai_server.ARCH", "qwen36"), patch("openai_server.CHAT_FLAVOR", "qwen38"), \
+                patch("openai_server.subprocess.Popen", return_value=process):
+            engine = Engine("engine", "model", family=family_by_id("qwen36"))
+        self.addCleanup(engine.close)
+        self.assertFalse(engine.supports_logprobs_echo)
+        self.assertTrue(engine.supports_completion_echo)
+        base = _spawn_test_server(self, engine)
+        with patch("openai_server.ARCH", "qwen36"), patch("openai_server.CHAT_FLAVOR", "qwen38"):
+            with _post_completions(base, {"model": "test-model", "prompt": "The sun rises",
+                                          "max_tokens": 1, "temperature": 0, "logprobs": 1,
+                                          "echo": True}) as response:
+                reply = json.load(response)
+        self.assertEqual(len(submits), 1)
+        self.assertIn(b" logprobs=1", submits[0])
+        logprobs = reply["choices"][0]["logprobs"]
+        self.assertEqual(logprobs["tokens"], ["The", " sun", " rises", " in"])
+        self.assertEqual(logprobs["token_logprobs"], [None, -2.5, -0.25, -0.1])
+        self.assertEqual(reply["usage"]["prompt_tokens"], 3)
 
     def test_logprobs_is_refused_on_a_qwen36_engine_with_the_qwen38_template(self):
         engine = self._engine("qwen36", "qwen38")
@@ -8405,6 +9179,30 @@ class EngineLoadFailTest(unittest.TestCase):
             self._engine(f"LOAD_FAIL kind=unsupported {detail}\n".encode(), returncode=1)
         self.assertEqual((caught.exception.kind, caught.exception.detail), ("unsupported", detail))
 
+    def test_a_windows_policy_block_says_what_to_do(self):
+        """#3331: Smart App Control refused an unsigned engine, and the user saw
+        `OSError: [WinError 4551]` and a traceback. The gateway says what blocked it and
+        where to change that; any other start error stays the error it was."""
+        class Refused(OSError):
+            def __init__(self, code):
+                super().__init__(code, "An Application Control policy has blocked this file")
+                self.winerror = code
+        for code in (4551, 1260):
+            with self.subTest(code=code):
+                with patch("openai_server.ARCH", "inkling"), \
+                     patch("openai_server.subprocess.Popen", side_effect=Refused(code)):
+                    with self.assertRaises(openai_server.EngineLoadError) as caught:
+                        Engine("inkling", "model")
+                self.assertEqual(caught.exception.kind, "blocked")
+                self.assertIn(f"WinError {code}", caught.exception.detail)
+                self.assertIn("Smart App Control", caught.exception.detail)
+                self.assertIn("not code-signed", caught.exception.detail)
+        with patch("openai_server.ARCH", "inkling"), \
+             patch("openai_server.subprocess.Popen", side_effect=FileNotFoundError(2, "No such file")):
+            with self.assertRaises(FileNotFoundError):
+                Engine("inkling", "model")
+        self.assertIsNone(openai_server.windows_policy_block(OSError(13, "denied")))
+
     def test_exit_statuses_in_words(self):
         status = openai_server.engine_exit_status
         self.assertIn("illegal instruction", status(0xC000001D))
@@ -8517,6 +9315,125 @@ class ServedModalityTest(unittest.TestCase):
                     "messages": [{"role": "user", "content": "hello"}]}) as response:
                 self.assertEqual(response.status, 200)
             self.assertEqual(len(engine.calls), 1)
+
+
+class CachedTokensUsageTests(unittest.TestCase):
+    """Engine-reported cached prompt tokens on DONE surface as
+    usage.prompt_tokens_details.cached_tokens (#1698)."""
+
+    def test_stats_parses_cached_kv_and_positional_v4_tail(self):
+        legacy = openai_server.Engine._stats(["STAT", "2", "1.0", "50.0", "1.0", "10", "0"])
+        self.assertNotIn("cached_tokens", legacy)
+
+        cold = openai_server.Engine._stats(["STAT", "2", "1.0", "50.0", "1.0", "10", "0", "cached=0"])
+        self.assertEqual(cold["cached_tokens"], 0)
+
+        warm = openai_server.Engine._stats(["STAT", "2", "1.0", "50.0", "1.0", "10", "0", "cached=7"])
+        self.assertEqual(warm["cached_tokens"], 7)
+
+        clamped = openai_server.Engine._stats(["STAT", "2", "1.0", "50.0", "1.0", "10", "0", "cached=25"])
+        self.assertEqual(clamped["cached_tokens"], 10)
+
+        with_cluster = openai_server.Engine._stats([
+            "STAT", "2", "1.0", "50.0", "1.0", "10", "0", "cached=6", "cluster_g_ms=12.5",
+        ])
+        self.assertEqual(with_cluster["cached_tokens"], 6)
+        self.assertEqual(with_cluster["cluster_g_ms"], 12.5)
+
+        v4_positional = openai_server.Engine._stats(["STAT", "2", "1.0", "50.0", "1.0", "10", "0", "8"])
+        self.assertEqual(v4_positional["cached_tokens"], 8)
+
+        malformed = openai_server.Engine._stats(["STAT", "2", "1.0", "50.0", "1.0", "10", "0", "cached=-1"])
+        self.assertNotIn("cached_tokens", malformed)
+
+    def test_usage_includes_prompt_tokens_details_only_when_reported(self):
+        self.assertEqual(
+            openai_server.APIHandler.usage({"prompt_tokens": 10, "completion_tokens": 3}),
+            {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13},
+        )
+        self.assertEqual(
+            openai_server.APIHandler.usage({"prompt_tokens": 10, "completion_tokens": 3, "cached_tokens": 0}),
+            {
+                "prompt_tokens": 10,
+                "completion_tokens": 3,
+                "total_tokens": 13,
+                "prompt_tokens_details": {"cached_tokens": 0},
+            },
+        )
+        self.assertEqual(
+            openai_server.APIHandler.usage({"prompt_tokens": 10, "completion_tokens": 3, "cached_tokens": 7}),
+            {
+                "prompt_tokens": 10,
+                "completion_tokens": 3,
+                "total_tokens": 13,
+                "prompt_tokens_details": {"cached_tokens": 7},
+            },
+        )
+
+    def test_http_chat_and_completions_report_cached_tokens(self):
+        class CachedFakeEngine(FakeEngine):
+            def __init__(self, cached_values):
+                super().__init__()
+                self._cached_values = iter(cached_values)
+
+            def generate(self, *args, **kwargs):
+                stats = super().generate(*args, **kwargs)
+                stats["cached_tokens"] = next(self._cached_values)
+                return stats
+
+        engine = CachedFakeEngine([0, 5, 4, 6])
+        server = openai_server.APIServer(("127.0.0.1", 0), engine, "test-model", "secret", 4)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+
+        def post(path, body):
+            req = Request(
+                base + path,
+                data=json.dumps(body).encode(),
+                headers={"Authorization": "Bearer secret", "Content-Type": "application/json"},
+            )
+            return urlopen(req, timeout=2)
+
+        # 1. Chat completion (non-streaming, cold)
+        with post("/v1/chat/completions", {
+            "model": "test-model", "messages": [{"role": "user", "content": "Hi"}],
+        }) as resp:
+            body = json.load(resp)
+        self.assertEqual(body["usage"]["prompt_tokens_details"], {"cached_tokens": 0})
+
+        # 2. Chat completion (streaming with include_usage, warm)
+        with post("/v1/chat/completions", {
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "Hi again"}],
+            "stream": True,
+            "stream_options": {"include_usage": True},
+        }) as resp:
+            frames = [
+                json.loads(line[6:])
+                for line in resp.read().decode().splitlines()
+                if line.startswith("data: ") and line != "data: [DONE]"
+            ]
+        self.assertEqual(frames[-1]["usage"]["prompt_tokens_details"], {"cached_tokens": 5})
+
+        # 3. Legacy completions (non-streaming)
+        with post("/v1/completions", {"model": "test-model", "prompt": "Hello"}) as resp:
+            body = json.load(resp)
+        self.assertEqual(body["usage"]["prompt_tokens_details"], {"cached_tokens": 4})
+
+        # 4. Legacy completions (streaming with include_usage)
+        with post("/v1/completions", {
+            "model": "test-model", "prompt": "Hello", "stream": True,
+            "stream_options": {"include_usage": True},
+        }) as resp:
+            frames = [
+                json.loads(line[6:])
+                for line in resp.read().decode().splitlines()
+                if line.startswith("data: ") and line != "data: [DONE]"
+            ]
+        self.assertEqual(frames[-1]["usage"]["prompt_tokens_details"], {"cached_tokens": 6})
 
 
 if __name__ == "__main__":

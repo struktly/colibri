@@ -2,10 +2,13 @@
  * One warp per output row, both operands rounded to bf16, f32 accumulate:
  * the same numeric contract as the CPU vdpbf16ps path (matmul_h), so GPU
  * and CPU runs stay closely comparable. */
-#include <cuda_runtime.h>
+#include "backend_gpu_compat.h"   /* nvcc: the CUDA runtime; hipcc (HIP=1): its HIP names */
+#if !defined(__HIP_PLATFORM_AMD__) && !defined(__HIP__)
 #include <cuda_bf16.h>
+#endif
 #include <stdio.h>
 #include "backend_cuda_ink.h"
+#include "cuda_uma.h"
 
 static cudaStream_t g_st;
 static float *g_dx = nullptr, *g_dy = nullptr;      /* device activation buffers */
@@ -33,6 +36,10 @@ extern "C" int ink_cuda_init(int dev) {
 extern "C" size_t ink_cuda_free_bytes(void) {
     size_t fr = 0, to = 0;
     if (cudaMemGetInfo(&fr, &to) != cudaSuccess) return 0;
+    int dev = 0, igpu = 0;   /* shared memory: what the host can give back counts (cuda_uma.h) */
+    if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&igpu, cudaDevAttrIntegrated, dev) == cudaSuccess && igpu)
+        fr = coli_uma_free(fr);
+    else (void)cudaGetLastError();
     return fr;
 }
 
@@ -42,6 +49,11 @@ extern "C" void *ink_cuda_upload(const void *h, size_t n) {
     if (cudaMemcpy(d, h, n, cudaMemcpyHostToDevice) != cudaSuccess) { cudaFree(d); return nullptr; }
     return d;
 }
+
+extern "C" int ink_cuda_download(void *h, const void *d, size_t n) {
+    return cudaMemcpy(h, d, n, cudaMemcpyDeviceToHost) == cudaSuccess ? 0 : -1;
+}
+extern "C" void ink_cuda_free(void *d) { if (d) cudaFree(d); }
 
 /* 4 warps per block, one output row per warp; lanes stride the contraction
  * dim two bf16 at a time (4-byte coalesced loads of the weight row). */
@@ -89,3 +101,8 @@ extern "C" int ink_cuda_matmul_bf16(float *y, const float *x, const void *W, int
     memcpy(y, g_hy, yn);
     return 0;
 }
+
+static const ColiInkCudaOps g_ink_ops = {
+    ink_cuda_init, ink_cuda_free_bytes, ink_cuda_upload, ink_cuda_download, ink_cuda_free, ink_cuda_matmul_bf16,
+};
+extern "C" const ColiInkCudaOps *coli_cuda_ink_ops(void) { return &g_ink_ops; }

@@ -13,7 +13,6 @@
 #undef main
 
 #ifdef _WIN32
-#undef setenv
 #undef unsetenv
 #define unsetenv(name) _putenv_s(name, "")
 #endif
@@ -31,6 +30,7 @@ int main(void) {
     setenv("NOSTREAM", "1", 1);
     setenv("USAGE_SAVE", "0", 1);
     setenv("COLI_CUDA", "1", 1);
+    setenv("COLI_CUDA_CHAIN", "0", 1);           /* unset, the chain would own the DeltaNet layers */
     setenv("COLI_GPUS", "0", 1);
     setenv("QT_NO_WARMSTART", "1", 1);
     setenv("QT_UPLOAD_SYNC", "1", 1);

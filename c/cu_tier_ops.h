@@ -14,8 +14,9 @@
  * 12 FP8 per group, 10 f32, 11 bf16, 100 + t a ggml block type), so the tier's
  * conversions and sizes are the same. What the CUDA backend does not do it declines the
  * way the Vulkan one declines on a device without it, and the tier then does without:
- * no dense chain entries (xb_expert_entry 0), no second device (dev2_open_env 0), no
- * streaming (gemm_rows 0 in xb_stats), no grouped step (xb_step_begin NULL). */
+ * no second device (dev2_open_env 0), no streaming (gemm_rows 0 in xb_stats), no grouped
+ * step (xb_step_begin NULL). The dense chain's entries (xb_expert_entry) are CUDA's CcExpert
+ * (cuda_chain.h), not Vulkan's words. */
 #ifndef COLI_CU_TIER_OPS_H
 #define COLI_CU_TIER_OPS_H
 #include <stddef.h>
@@ -27,7 +28,7 @@
 extern "C" {
 #endif
 
-#define CU_TIER_OPS_VERSION 1
+#define CU_TIER_OPS_VERSION 6
 
 typedef struct {
     int version;                 /* CU_TIER_OPS_VERSION */
@@ -97,6 +98,31 @@ typedef struct {
     int    (*xb_sub_busy)(int h);
     int    (*xb_sub_copy)(int h, ColiVkTensor *const *dst, ColiVkTensor *const *src, int n);
     void   (*xb_sub_copy_drop)(void);
+    /* xb_issue_w and pn more rows: experts of the host pool (pex[q], its row pxr[q], weight pw[q]) over the
+     * first cols of the hidden dimension only, their bytes copied up for the step (the CPU computes the
+     * rest: COLI_VK_HYBRID_SPLIT); their rows after the batch's at the join */
+    int    (*xb_issue_split)(ColiVkExpert *const *ex, const int *rows, int count, const float *const *xrows, const float *wrows,
+                             ColiVkExpert *const *pex, const float *const *pxr, const float *pw, int pn, int cols);
+    /* version 2: a big step's S token rows up once (x, S x D), so that its sub-batches gather their rows on the
+     * device instead of packing each pair's row on the host and copying it up; (0, NULL) forgets them */
+    int    (*xb_step_x)(int S, const float *x);
+    /* version 3: a device tensor refilled as fmt/I/O/gs straight from a block format's rows in page-locked host memory
+     * (no host image), queued on the copy stream the next tensor_commit waits for; 0 where it cannot (a pageable source,
+     * other formats: vk_tier then converts into an image as before) */
+    int    (*tensor_upload_rows)(ColiVkTensor *t, int fmt, int I, int O, int gs, const uint8_t *rows);
+    /* version 4: half h's next sub-batch's output rows straight into dst (page-locked, the yout rows one after another from
+     * dst on); 0 where not, and the join copies them as before */
+    int    (*xb_sub_out)(int h, float *dst);
+    int    (*host_pin)(void *p, size_t bytes);   /* page-locked for the device's copies (cudaHostRegister); 0 on failure */
+    void   (*host_unpin)(void *p);
+    /* version 5: half h's sub-batch done on the device (its copy down landed) without waiting; 1 when none is in flight */
+    int    (*xb_sub_ready)(int h);
+    /* version 6: 1 where the device reads host memory as it is, through the host's page tables (a GB10: ATS) */
+    int    (*ats)(void);
+    /* version 6, with ats(): a tensor over bytes in host memory the caller keeps where they are until it frees it (the
+     * engine's RAM cache), read by the device in place: no allocation, no copy; a GGUF's block formats, whose rows are
+     * those bytes as they are. 0 where it cannot */
+    int    (*tensor_wrap)(ColiVkTensor **t, int fmt, int I, int O, int gs, const void *w, const void *s);
 } CuTierOps;
 
 /* The table. Its calls need the CUDA device open (coli_cuda_init first): available() says

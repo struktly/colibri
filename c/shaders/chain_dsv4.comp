@@ -150,9 +150,12 @@ void attend() {
         int e = l3[lb + j];
         float sc = NEG_INF;
         if (e >= 0) {
-            float d = 0.0;
-            if (e < nwin) { int kb = woff + e * hd; for (int i = 0; i < hd; i++) d += sm[i] * b1[kb + i]; }
-            else { int kb = coff + (e - nwin) * hd; for (int i = 0; i < hd; i++) d += sm[i] * b2[kb + i]; }
+            // fused multiply-adds written out (fma, precise): the prompt's passes (chain_dsv4_pa.comp) and the
+            // split cache's (chain_kvs.comp mode 4) give these bits only when no compiler chooses differently
+            // where to fuse `d += q * k` (NVIDIA's fused one and not the other)
+            precise float d = 0.0;
+            if (e < nwin) { int kb = woff + e * hd; for (int i = 0; i < hd; i++) d = fma(sm[i], b1[kb + i], d); }
+            else { int kb = coff + (e - nwin) * hd; for (int i = 0; i < hd; i++) d = fma(sm[i], b2[kb + i], d); }
             sc = d * scale;
             if (sc > best) best = sc;
         }
@@ -179,14 +182,14 @@ void attend() {
     barrier();
     float den = red[0];
     for (int i = tid; i < hd; i += 256) {
-        float acc = 0.0;
+        precise float acc = 0.0;
         for (int j = 0; j < n; j++) {
             int e = l3[lb + j];
             if (e < 0) continue;
             float w = sm[1024 + j];
             if ((flags & 1) != 0) w = bf16r(w);
             float k = e < nwin ? b1[woff + e * hd + i] : b2[coff + (e - nwin) * hd + i];
-            acc += w * k;
+            acc = fma(w, k, acc);
         }
         float o = acc / den;
         y5[ob + i] = (flags & 1) != 0 ? bf16r(o) : o;
@@ -467,9 +470,12 @@ void score_grid() {
     int jj = tid / IH, h = tid - jj * IH, j = j0 + jj;
     if (jj < P && j < width && j < lens && (mr <= 0 || l3[mb + j] != 0)) {
         int kb = ko + j * kr;
-        float d = 0.0;
-        if (sh) for (int i = 0; i < ID; i++) d += sm[h * ID + i] * b2[kb + i];
-        else for (int i = 0; i < ID; i++) d += b0[qb + h * ID + i] * b2[kb + i];
+        // fused multiply-adds written out (fma, precise), as chain_dsv4_idx.comp's: left to the
+        // compiler, `d += q * k` fused on NVIDIA and on Lavapipe up to Mesa 26.0 and not on Mesa
+        // 26.2's, and mode 11's scores came out in other bits (test_vk_chain's memcmp)
+        precise float d = 0.0;
+        if (sh) for (int i = 0; i < ID; i++) d = fma(sm[h * ID + i], b2[kb + i], d);
+        else for (int i = 0; i < ID; i++) d = fma(b0[qb + h * ID + i], b2[kb + i], d);
         red[tid] = d;
     }
     barrier();
@@ -477,8 +483,8 @@ void score_grid() {
     if (tid < P && jt < width) {
         float v = NEG_INF;
         if (jt < lens && (mr <= 0 || l3[mb + jt] != 0)) {
-            float tot = 0.0;
-            for (int g = 0; g < IH; g++) { float d = red[tid * IH + g]; if (d > 0.0) tot += d * sm[wo + g]; }
+            precise float tot = 0.0;
+            for (int g = 0; g < IH; g++) { float d = red[tid * IH + g]; if (d > 0.0) tot = fma(d, sm[wo + g], tot); }
             v = tot;
         }
         y5[sb + jt] = v;

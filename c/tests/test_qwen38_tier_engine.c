@@ -12,9 +12,10 @@
  *
  * Needs ./qwen38_tiny_fp8 (make qwen38-tiny-fp8-generate). Given a snapshot
  * converted to int4-g64 experts on argv (make qwen38-tiny-int4-check passes
- * ./qwen38_tiny_int4), a third pass checks that the tier declines those
- * experts -- it streams e4m3 bytes only -- and that the engine then computes
- * them on the CPU and reproduces the int4 reference. Include order as in
+ * ./qwen38_tiny_int4), a third pass checks that the tier takes those
+ * experts in its int4 mode (a scale per 64 inputs, the slots' planar blocks,
+ * copied inside qt_note as they pass: the RAM slot is recycled after it) and
+ * that the engine, every issue refused, reproduces the int4 reference. Include order as in
  * test_qwen36_tier_int8_engine.c: engine first, then the fake backend, then
  * the tier source, so the tier's statics (G, qs()) are readable here. */
 #define main qwen38_main_unused
@@ -22,7 +23,6 @@
 #undef main
 
 #ifdef _WIN32
-#undef setenv
 #undef unsetenv
 #define unsetenv(name) _putenv_s(name, "")
 #endif
@@ -38,6 +38,30 @@ static void tk(int ok, const char *what) {
     t_fails++;
 }
 
+/* The load's own steps, model_init then q38_tier_start, with the trunk placed on the
+ * fake tier: a placed matrix keeps only its int8 rows from then on (its BF16 rows freed
+ * at placement, not later in q38_trunk_cpu_int8), and resident_weight_bytes follows.
+ * Q38_TRUNK_CPU_INT8=0 (keep_bf16) leaves the BF16 rows and the count alone. */
+static void trunk_bf16_at_placement(int keep_bf16) {
+    Model m; model_init(&m, "./qwen38_tiny_fp8", 1, 8);
+    uint64_t expect = m.resident_weight_bytes;
+    q38_tier_start(&m, 1);
+    int placed = 0, bf16 = 0, q8 = 0;
+    for (int i = 0; i < g_trunk_n; i++) {
+        Q38Weight *w = g_trunk[i].w;
+        if (!w->gpu) continue;
+        placed++; bf16 += w->data != NULL; q8 += w->q8 != NULL;
+        if (!keep_bf16) expect = expect - q38_weight_bytes(w) + (uint64_t)w->rows * w->cols + (uint64_t)w->rows * sizeof(float);
+    }
+    tk(placed > 0 && placed == qt_dense_count(), "model_init + q38_tier_start placed the trunk");
+    tk(q8 == placed, "every placed matrix has its int8 rows");
+    if (keep_bf16) tk(bf16 == placed, "Q38_TRUNK_CPU_INT8=0: every placed matrix keeps its BF16 rows");
+    else tk(bf16 == 0, "every placed matrix's BF16 rows freed at placement");
+    tk(m.resident_weight_bytes == expect, "resident_weight_bytes counts int8 rows and scales for what was freed");
+    qt_shutdown();
+    q38_model_free(&m);
+}
+
 int main(int argc, char **argv_in) {
     /* the fixture: 4 layers x 4 experts, hidden 32, inter 8, top-2, all
      * routed experts native e4m3 with one 128x128 block scale per matrix */
@@ -46,6 +70,7 @@ int main(int argc, char **argv_in) {
     setenv("NOSTREAM", "1", 1);
     setenv("USAGE_SAVE", "0", 1);               /* leave the fixture directory alone */
     setenv("COLI_CUDA", "1", 1);
+    setenv("COLI_CUDA_CHAIN", "0", 1);          /* the tier on its own; the third pass leaves it unset */
     setenv("COLI_GPUS", "0", 1);
     setenv("QT_NO_WARMSTART", "1", 1);
     /* Deterministic residency: the uploader is a thread, and on a two-vCPU
@@ -114,27 +139,54 @@ int main(int argc, char **argv_in) {
     tk(rc == 0, "engine with the int8 trunk on the fake tier stays within the oracle's limits");
     tk(g_trunk_n > 0 && qt_dense_count() == g_trunk_n, "every offered dense matrix was placed and uploaded");
     tk(fake_uploads >= g_trunk_n, "one upload per placed matrix");
+    size_t budget_off = G.budget[0], trunk_off = G_trunk_bytes[0];
     qt_shutdown();
     tk(qt_dense_count() == 0, "dense handles released at shutdown");
+    trunk_bf16_at_placement(0);
+    setenv("Q38_TRUNK_CPU_INT8", "0", 1);
+    trunk_bf16_at_placement(1);
+    unsetenv("Q38_TRUNK_CPU_INT8");
+
+    /* The same with COLI_CUDA_CHAIN unset, on for native FP8 experts as for a GGUF: the chain's
+     * device memory (q38cc_reserve_bytes) is offered as a component of its own before the FP8
+     * tier sizes its expert budget, so the budget is the one above less the chain's bytes.
+     * Without the offer the promotions fill what the chain allocates after q38_tier_start. */
+    printf(" the CUDA chain's reserve beside the FP8 tier (COLI_CUDA_CHAIN unset)\n");
+    unsetenv("COLI_CUDA_CHAIN");
+    G_offer_n = 0;                               /* offers are per load; this process opens another model */
+    rc = qwen38_main_unused(4, argv);
+    tk(rc == 0, "engine with the chain on the fake tier stays within the oracle's limits");
+    size_t chain = 0; int chain_dev = QT_PLACE_CPU;
+    for (int o = 0; o < G_offer_n; o++)
+        if (!strcmp(G_offer[o].name, "chain")) { chain = G_offer[o].bytes; chain_dev = G_offer[o].dev; }
+    tk(chain > 0 && chain_dev == G.dev[0], "the chain's reserve offered and placed on its card");
+    tk(G_trunk_bytes[0] == trunk_off + chain, "the trunk's bytes on the card count the chain's reserve");
+    tk(G.budget[0] == budget_off - chain, "the expert budget leaves the chain's reserve");
+    qt_shutdown();
+    setenv("COLI_CUDA_CHAIN", "0", 1);
 
     if (argc > 1) {
-        /* Third pass: the int4-g64 sidecar. The tier must stay off -- no
-         * upload, no routed expert ever consulted -- and the CPU must answer
-         * every expert from the sidecar, matching the int4 reference. */
+        /* Third pass: the int4-g64 sidecar. The tier takes its experts in the int4 mode (fmt 4, groups of
+         * 64, planar sources) and copies each one inside qt_note (the engine's LRU recycles the slot, an
+         * interleaved slot comes back through a buffer); its residents are consulted; the fake refuses
+         * every issue, so the CPU answers every expert from the sidecar, matching the int4 reference. */
         printf(" int4-g64 experts (%s)\n", argv_in[1]);
         char ref[2048]; snprintf(ref, sizeof ref, "%s/ref_int4.json", argv_in[1]);
         char *argv4[] = { (char *)"qwen38", (char *)"2", (char *)"8", ref };
         setenv("SNAP", argv_in[1], 1);
         setenv("Q38_EXPERT_INT4", "1", 1);
-        fake_uploads = 0; fake_dense_compute = 0;
-        unsigned long long before = G.miss; for (int i = 0; i < QT_MAX_DEV; i++) before += G.hits[i];
+        setenv("COLI_VULKAN", "0", 1);               /* a build with Vulkan too hands the sidecar to its tier unless told */
+        fake_uploads = 0; fake_dense_compute = 1;   /* the trunk goes to the card as in the second pass: computed there */
         rc = qwen38_main_unused(4, argv4);
         tk(rc == 0, "engine with int4 experts under COLI_CUDA=1 reproduces the int4 reference");
-        tk(!G.on && !G_fp8_stream, "the tier declined: it streams native FP8 experts only");
-        tk(fake_uploads == 0 && qt_dense_count() == 0, "nothing was uploaded, experts or trunk");
+        tk(G.on && G.wfmt == 4 && G.egs == 64 && G_src_planar && !G_fp8_stream, "the tier took them: int4, a scale per 64, planar sources");
+        tk(G_stream && G_note_copy, "copied as they pass, every expert in RAM or not");
+        tk(g_q38_i4_tier, "the int4 tier's flag (the CUDA chain's default, the warm start)");
         unsigned long long consulted = G.miss; for (int i = 0; i < QT_MAX_DEV; i++) consulted += G.hits[i];
-        tk(consulted == before, "qt_issue never took a routed expert off the CPU");
-        unsetenv("Q38_EXPERT_INT4");
+        int resident = 0; for (int i = 0; i < G.nl * G.ne; i++) resident += G.slot[i].resident != 0;
+        tk(resident > 0 && consulted > 0, "experts on the card, the tier consulted for the routed ones");
+        qt_shutdown();
+        unsetenv("Q38_EXPERT_INT4"); unsetenv("COLI_VULKAN");
     }
 
     if (t_fails) { printf("test_qwen38_tier_engine: %d failure(s)\n", t_fails); return 1; }

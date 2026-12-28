@@ -918,7 +918,7 @@ class LoaderStubFixtureTest(unittest.TestCase):
             cls.fixture = None
 
     def test_abi_is_derived_from_the_loader_source(self):
-        """47 mandatory + 22 optional, parsed from backend_loader.c.
+        """47 mandatory + 42 optional, parsed from backend_loader.c.
 
         The counts are a deliberate tripwire: adding a RESOLVE to the loader
         widens the ABI every Windows DLL must satisfy, and that should be a
@@ -929,8 +929,11 @@ class LoaderStubFixtureTest(unittest.TestCase):
         """
         f = self.fixture
         self.assertEqual(len(f.mandatory), 47)
-        self.assertEqual(len(f.optional), 22)  # +expert_mxfp4: optional Kimi SiTU pipeline; +dn_create/free/set_state/get_state/step; +tensor_overwrite; +chain_ops (the dense chain's table); +host_register/host_unregister/planar_rows (the qwen36 tier's host pool); +block_elems/tensor_upload_at (a GGUF's block formats, the tier's arena); +tier_ops (the routed-expert tier's table, cu_tier_ops.h)
-        self.assertEqual(len(f.exports), 69)
+        self.assertEqual(len(f.optional), 42)  # +ragged_forget (drop a reused slot's ragged K/V rows, #3337); +device_ats (a card that reads host memory, the GB10); +tensor_upload_g_at/upload_g_at_ok (int4 experts with group scales in the qwen36 tier's arena); +tensor_dev (an engine's own expert table for the chain's MoE, glm53's MTP head); +hy4_attention (Hy4-Flash's decode attention on the card); +vision_linear/vision_blocks (the Qwen tower's matrices and blocks on the card); +ink_ops (inkling's bf16 matrices, backend_cuda_ink.h); +expert_mxfp4: optional Kimi SiTU pipeline; +dn_create/free/set_state/get_state/step; +tensor_overwrite; +chain_ops (the dense chain's table); +host_register/host_unregister/planar_rows (the qwen36 tier's host pool); +block_elems/tensor_upload_at (a GGUF's block formats, the tier's arena); +tier_ops (the routed-expert tier's table, cu_tier_ops.h); +vision_attention (the Qwen vision tower's attention); +tensor_upload_rows (qwen36's GGUF matrices read straight to the device); +ledger_label/ledger_step (Ledger's memory map and decode window, #3016)
+        self.assertEqual(len(f.exports), 89)
+        for name in ("slot_fill_s4", "host_alloc", "host_free", "tensor_at_g", "tensor_at_f8",
+                     "matmul_i8act", "tuned_default"):
+            self.assertIn("coli_cuda_" + name, f.optional)
         self.assertEqual(len(f.exports), len(f.mandatory) + len(f.optional))
         self.assertIn("coli_cuda_init", f.mandatory)
         self.assertIn("coli_cuda_e8_set_grid", f.optional)
@@ -939,11 +942,26 @@ class LoaderStubFixtureTest(unittest.TestCase):
         # qwen36 tier's arena; a DLL predating them answers 0 (no block format, no arena).
         self.assertIn("coli_cuda_block_elems", f.optional)
         # tier_ops: the engines' routed-expert tier on the device (cu_tier.c); a DLL predating
+        # tensor_upload_rows: a block-format matrix a range of rows at a time (qwen36 reads a
+        # GGUF's straight to the device); a DLL predating it answers 0 and the rows go whole.
+        self.assertIn("coli_cuda_tensor_upload_rows", f.optional)
         # it answers NULL and the tier stays off.
         self.assertIn("coli_cuda_tier_ops", f.optional)
+        # ink_ops: inkling's bf16 matrices on the card (backend_cuda_ink.h); a DLL predating it
+        # answers NULL and inkling.exe runs on Vulkan or the CPU.
+        self.assertIn("coli_cuda_ink_ops", f.optional)
         self.assertIn("coli_cuda_tensor_upload_at", f.optional)
+        # vision_attention: the Qwen vision tower's attention on the card (qwen38_vision.h); a DLL
+        # predating it answers 0 and the tower keeps the CPU's.
+        self.assertIn("coli_cuda_vision_attention", f.optional)
+        # vision_linear / vision_blocks: the tower's matrices and whole blocks on the card; a DLL
+        # predating them answers 0 and the tower takes the matrices one at a time, or the CPU's.
+        self.assertIn("coli_cuda_vision_linear", f.optional)
+        self.assertIn("coli_cuda_vision_blocks", f.optional)
         # attention_project_ragged: paged ragged KV runtime (#795).
         self.assertIn("coli_cuda_attention_project_ragged", f.mandatory)
+        # ragged_forget: invalidate cached ragged KV rows on slot reuse (#3337).
+        self.assertIn("coli_cuda_ragged_forget", f.optional)
         # fp8_set_lut: fmt=8 e4m3 dense/expert kernels (#817).
         self.assertIn("coli_cuda_fp8_set_lut", f.optional)
         # expert_group_pinned: old DLLs remain usable outside SPEC_PIN (#689).
@@ -2961,17 +2979,23 @@ class LoaderPreInitAvailabilityTest(unittest.TestCase):
         self.assertEqual(out.get("backend_loaded"), "0", detail)
         self.assertEqual(out.get("loader_init"), "0", detail)
 
-    def test_the_probe_falls_back_for_a_dll_without_the_export(self):
-        """An older DLL answers through device_count(), not through a crash."""
+    def test_the_probe_names_a_dll_without_the_export(self):
+        """An older DLL answers 0 and says why, not through a crash (#1542).
+
+        device_count() counts the contexts init made, so before init it was 0
+        on a real DLL whatever the fake here returns: the fallback chose the
+        CPU without a word. The message names the export and the two ways out.
+        """
         f = self.fixture
         proc, out = self._probe("probe_older_dll", vendor="cuda",
                                 backend_override=f.cuda_backend_old)
         detail = self._detail(proc)
         self.assertEqual(proc.returncode, 0, "harness failed" + detail)
         self.assertEqual(out.get("backend_loaded_after_probe"), "1", detail)
-        self.assertEqual(out.get("available_before_init"),
-                         str(_DEVICE_COUNT_PROBE),
-                         "the fallback did not reach device_count()" + detail)
+        self.assertEqual(out.get("available_before_init"), "0", detail)
+        err = proc.stderr or ""
+        self.assertIn("missing symbol coli_cuda_available_device_count", err, detail)
+        self.assertIn("COLI_GPUS", err, detail)
 
     def test_the_probe_keeps_the_hip_refusal_before_init(self):
         """A HIP host still refuses without a runtime directory, before init.

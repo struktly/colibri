@@ -6,10 +6,13 @@ Carica `coli` come modulo (ha la guardia __main__) e verifica il contratto:
 - COLI_NO_OMP_TUNE spegne SOLO il blocco OMP, non i default I/O
 - non-win32: env_for non tocca nulla di tutto questo
 """
+import contextlib
 import importlib.machinery
 import importlib.util
+import io
 import os
 import json
+import struct
 import subprocess
 import sys
 import tempfile
@@ -39,6 +42,37 @@ def args(**over):
     return types.SimpleNamespace(**base)
 
 
+class V4GgufCheckpointTest(unittest.TestCase):
+    """The DeepSeek V4 CUDA recipe's 22-slot RAM-cache cap is for a GGUF checkpoint's tier
+    (a directory tools/gguf_import.py made, with its gguf.json), not for safetensors."""
+
+    def test_gguf_import_directory(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertFalse(coli.v4_gguf_checkpoint(d))
+            (Path(d) / "gguf.json").write_text('{"gguf": "x.gguf"}', encoding="utf-8")
+            self.assertTrue(coli.v4_gguf_checkpoint(d))
+
+    def test_no_model(self):
+        self.assertFalse(coli.v4_gguf_checkpoint(None))
+        self.assertFalse(coli.v4_gguf_checkpoint(""))
+
+    def _slots(self, gguf, environ=None):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "config.json").write_text(json.dumps({"model_type": "deepseek_v4"}), encoding="utf-8")
+            if gguf:
+                (Path(d) / "gguf.json").write_text('{"gguf": "x.gguf"}', encoding="utf-8")
+            env = dict({"COLI_CUDA": "1", "COLI_NO_OMP_TUNE": "1"}, **(environ or {}))
+            with mock.patch.dict(os.environ, env, clear=True):
+                return coli.env_for_engine(args(model=d), "deepseek_v4").get("COLI_V4_EXPERT_SLOTS")
+
+    def test_the_cap_follows_the_checkpoint(self):
+        self.assertEqual(self._slots(gguf=True), "22")
+        self.assertIsNone(self._slots(gguf=False))
+
+    def test_a_value_the_user_set_wins(self):
+        self.assertEqual(self._slots(gguf=True, environ={"COLI_V4_EXPERT_SLOTS": "64"}), "64")
+
+
 class EnvDefaultsTest(unittest.TestCase):
     def env_for_with(self, environ, platform, cuda=False):
         """Run env_for on a bare-chat args() under a faked env + platform.
@@ -59,7 +93,13 @@ class EnvDefaultsTest(unittest.TestCase):
         self.assertEqual(e["PIPE"], "1")
         self.assertEqual(e["PILOT_REAL"], "1")
         self.assertEqual(e["OMP_WAIT_POLICY"], "active")
+        self.assertEqual(e["KMP_BLOCKTIME"], "200")  # libomp (clang): no endless idle spin
         self.assertNotIn("OMP_PROC_BIND", e)  # MinGW libgomp: niente affinity
+
+    def test_passive_keeps_libomp_blocktime_zero(self):
+        # libomp gives passive its blocktime 0 only while KMP_BLOCKTIME is unset
+        e = self.env_for_with({"OMP_WAIT_POLICY": "passive"}, "win32")
+        self.assertNotIn("KMP_BLOCKTIME", e)
 
     def test_explicit_override_wins(self):
         e = self.env_for_with({"DIRECT": "0", "PIPE": "0"}, "win32")
@@ -70,14 +110,73 @@ class EnvDefaultsTest(unittest.TestCase):
     def test_kill_switch_scope_is_omp_only(self):
         e = self.env_for_with({"COLI_NO_OMP_TUNE": "1"}, "win32")
         self.assertNotIn("OMP_WAIT_POLICY", e)
+        self.assertNotIn("KMP_BLOCKTIME", e)
         self.assertNotIn("OMP_NUM_THREADS", e)
         self.assertEqual(e["DIRECT"], "1")   # i default I/O restano attivi
         self.assertEqual(e["PIPE"], "1")
 
     def test_non_windows_untouched(self):
         e = self.env_for_with({}, "linux")
-        for k in ("DIRECT", "PIPE", "PILOT_REAL", "OMP_WAIT_POLICY"):
+        for k in ("DIRECT", "PIPE", "PILOT_REAL", "OMP_WAIT_POLICY", "KMP_BLOCKTIME"):
             self.assertNotIn(k, e)
+
+
+class AutoTierKillSwitchTest(unittest.TestCase):
+    """--auto-tier on the GLM path: the plan's team under COLI_NO_OMP_TUNE.
+
+    env_for sets no team of its own under the kill switch (above), and the
+    sibling launcher takes the plan's team out again under it. The model is the
+    smallest one build_plan reads; the machine is 48 cores under a CPU quota of
+    7.65, so the launcher's team and the plan's are both 7. Its free memory is
+    given too: under the Windows platform a host with no /proc/meminfo would
+    otherwise be asked through the Windows API."""
+
+    def team(self, environ, windows_gpu=False):
+        """OMP_NUM_THREADS as the engine gets it. `windows_gpu`: no --auto-tier, the
+        plan a bare Windows launch builds when it finds a card for its CUDA build."""
+        with tempfile.TemporaryDirectory() as tmp:
+            model = Path(tmp)
+            (model / "config.json").write_text(json.dumps({
+                "model_type": "glm_moe_dsa", "num_hidden_layers": 2, "n_routed_experts": 2,
+                "kv_lora_rank": 4, "qk_rope_head_dim": 2, "qk_nope_head_dim": 3,
+                "v_head_dim": 5, "num_attention_heads": 2}), encoding="utf-8")
+            header, end = {}, 0
+            for name, size in (("model.embed_tokens.weight", 100),
+                               ("model.layers.0.self_attn.q_a_proj.weight", 200),
+                               ("model.layers.1.mlp.experts.0.gate_proj.weight", 30),
+                               ("model.layers.1.mlp.experts.0.up_proj.weight", 30)):
+                header[name] = {"dtype": "U8", "shape": [size], "data_offsets": [end, end + size]}
+                end += size
+            raw = json.dumps(header).encode()
+            (model / "model.safetensors").write_bytes(struct.pack("<Q", len(raw)) + raw + bytes(end))
+            launch = args(model=str(model), auto_tier=not windows_gpu,
+                          gpu=None if windows_gpu else "none", kv_slots=1,
+                          no_tune_profile=True, cap=None)
+            card = {"index": 0, "name": "card", "total_bytes": 16 << 30, "free_bytes": 15 << 30}
+            with mock.patch.dict(os.environ, {"HOME": tmp, **environ}, clear=True), \
+                 mock.patch.object(sys, "platform", "win32" if windows_gpu else "linux"), \
+                 mock.patch.object(coli, "cuda_binary", return_value=windows_gpu), \
+                 mock.patch.object(coli, "vulkan_binary", return_value=False), \
+                 mock.patch("resource_plan.discover_gpus", return_value=[card]), \
+                 mock.patch("resource_plan.memory_available", return_value=64 << 30), \
+                 mock.patch("resource_plan.performance_core_count", return_value=None), \
+                 mock.patch("resource_plan.physical_cpu_count", return_value=48), \
+                 mock.patch("resource_plan.cgroup_cpu_quota", return_value=7.65), \
+                 mock.patch("resource_plan.allowed_cpu_count", return_value=None), \
+                 contextlib.redirect_stderr(io.StringIO()):
+                return coli.env_for(launch).get("OMP_NUM_THREADS")
+
+    def test_the_kill_switch_keeps_the_plan_from_choosing_a_team(self):
+        self.assertIsNone(self.team({"COLI_NO_OMP_TUNE": "1"}))
+
+    def test_without_the_kill_switch_the_team_is_set(self):
+        self.assertEqual(self.team({}), "7")
+
+    def test_a_team_asked_for_by_name_stays_under_the_kill_switch(self):
+        self.assertEqual(self.team({"COLI_NO_OMP_TUNE": "1", "OMP_NUM_THREADS": "24"}), "24")
+
+    def test_the_kill_switch_holds_for_the_plan_of_a_bare_windows_launch(self):
+        self.assertIsNone(self.team({"COLI_NO_OMP_TUNE": "1"}, windows_gpu=True))
 
 
 class SiblingPlanRefusalTest(unittest.TestCase):
@@ -150,6 +249,47 @@ class SiblingPlanRefusalTest(unittest.TestCase):
         self.assertIn("invalid resource plan", str(stopped.exception))
         serve.assert_not_called()
         self.assertFalse(pidfile.exists())
+
+    def test_the_refusal_names_the_context_that_starts(self):
+        # #3436: --ctx 128000 left Qwen4's expert cache no slot. A plan stands in whose state takes
+        # 50 KB a token of what the RAM gives the cache; the refusal names the largest --ctx (in
+        # 1024s) that leaves one slot, planned on the refused plan's memory, disk and devices.
+        import resource_plan
+        GB = resource_plan.GB
+        seen = []
+
+        def plan_at(model, ram, ctx, devices, vram, **kw):
+            seen.append((ctx, kw.get("available_memory"), kw.get("available_disk"), kw.get("gpus")))
+            room = 6 * GB - ctx * 50_000
+            return {"model": {"family_id": "qwen38"}, "memory": {"available_bytes": 11 * GB},
+                    "tiers": {"disk": {"available_bytes": 200 * GB},
+                              "vram": {"devices": [{"index": 0, "name": "igpu", "free_bytes": 2 * GB,
+                                                    "reserve_bytes": GB, "usable_bytes": GB}]},
+                              "ram": {"budget_bytes": 9 * GB, "dense_bytes": int(2.8 * GB),
+                                      "sequence_state_bytes": ctx * 50_000,
+                                      "cache_slots_per_layer": max(0, room // (100 << 20))}}}
+
+        environment = mock.patch("resource_plan.environment_for_plan", side_effect=ValueError(
+            "Qwen3.8 RAM budget cannot hold one expert slot per loaded layer"))
+        with mock.patch.object(coli, "need_model"), \
+             mock.patch.object(coli, "engine_for", return_value="/engines/qwen38"), \
+             mock.patch.object(coli, "resource_request", return_value=(0, 128000, None, 0)), \
+             mock.patch("resource_plan.physical_cpu_count", return_value=8), \
+             mock.patch.object(coli, "banner"), mock.patch("resource_plan.build_plan", side_effect=plan_at), \
+             environment, mock.patch.object(coli.subprocess, "Popen") as popen:
+            with self.assertRaises(SystemExit) as stopped:
+                coli.cmd_chat(self.refusal_args(ctx=128000))
+        message = str(stopped.exception)
+        popen.assert_not_called()
+        # one slot (100 MiB) a layer while the state leaves it
+        fit = max(c for c in range(4096, 128000, 1024) if 6 * GB - c * 50_000 >= 100 << 20)
+        self.assertIn(f"--ctx {fit} is the most that starts now", message)
+        self.assertIn("128000 tokens of context take 6.4 GB of conversation state: in the 9.0 GB of RAM "
+                      "the plan has now (2.8 GB of it the dense part) the expert cache gets no slot.", message)
+        self.assertEqual(seen[0][0], 128000)
+        self.assertTrue(all(s[1:3] == (11 * GB, 200 * GB) for s in seen[1:]))
+        self.assertTrue(all(s[3] == [{"index": 0, "name": "igpu", "free_bytes": 2 * GB}] for s in seen[1:]))
+        self.assertLess(len(seen), 12)   # a bisection, not a walk
 
 
 class CudaAutoEnableTest(unittest.TestCase):
@@ -297,6 +437,31 @@ class CudaAutoEnableTest(unittest.TestCase):
         self.assertNotIn("CUDA_EXPERT_GB", e)
 
 
+class CudaDeviceOrderTest(unittest.TestCase):
+    """#2887: --gpu and the setup name nvidia-smi's indices (the PCI bus order); the CUDA runtime counts
+    the fastest device first unless CUDA_DEVICE_ORDER says otherwise, so on two V100s beside a Quadro
+    P2000 --gpu 1,2 opened a V100 and the P2000. Every engine's environment asks for the bus order."""
+
+    def test_the_bus_order_unless_the_user_set_one(self):
+        self.assertEqual(coli.cuda_device_order({})["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
+        self.assertEqual(coli.cuda_device_order({"CUDA_DEVICE_ORDER": "FASTEST_FIRST"})["CUDA_DEVICE_ORDER"],
+                         "FASTEST_FIRST")
+
+    def test_glm_engine_environment(self):
+        e = CudaAutoEnableTest()._env_for("win32", cuda=True, gpus=[
+            {"index": 1, "name": "Tesla V100-SXM2-16GB", "total_bytes": 16 << 30, "free_bytes": 15 << 30},
+            {"index": 2, "name": "Tesla V100-SXM2-16GB", "total_bytes": 16 << 30, "free_bytes": 15 << 30}])
+        self.assertEqual(e["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
+        self.assertEqual(e["COLI_GPUS"], "1,2")
+
+    def test_sibling_engine_environment(self):
+        a = args(cluster_workers=None, cluster_coordinator=None)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(coli.env_for_engine(a, "glm53")["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
+        with mock.patch.dict(os.environ, {"CUDA_DEVICE_ORDER": "FASTEST_FIRST"}, clear=True):
+            self.assertEqual(coli.env_for_engine(a, "glm53")["CUDA_DEVICE_ORDER"], "FASTEST_FIRST")
+
+
 class Dsv4CudaDetectTest(unittest.TestCase):
     """dsv4_cuda_available: the Windows check is a DLL next to the engine, but
     Linux links the tier straight into the binary (nvcc, -lcudart), so the DLL
@@ -322,9 +487,10 @@ class Dsv4CudaDetectTest(unittest.TestCase):
         out = "\tlibcudart.so.12 => /opt/cuda/lib64/libcudart.so.12 (0x00007f)\n"
         self.assertTrue(self._detect("linux", ldd_stdout=out))
 
-    def test_linux_hip_link_is_not_dsv4_cuda(self):
+    def test_linux_hip_link_is_dsv4_cuda(self):
+        # The native V4 tier is a HIP build too (libamdhip64).
         out = "\tlibamdhip64.so.6 => /opt/rocm/lib/libamdhip64.so.6 (0x00007f)\n"
-        self.assertFalse(self._detect("linux", ldd_stdout=out))
+        self.assertTrue(self._detect("linux", ldd_stdout=out))
 
     def test_linux_cpu_build_rejected(self):
         out = "\tlibc.so.6 => /usr/lib/libc.so.6 (0x00007f)\n"
@@ -375,6 +541,21 @@ class Dsv4CudaDetectTest(unittest.TestCase):
             hint = coli.dsv4_cuda_build_hint()
             self.assertIn("only on Linux and Windows", hint)
             self.assertNotIn("CUDA=1", hint)
+
+
+
+class DefaultOmpTeamTest(unittest.TestCase):
+    """The launcher's OMP_NUM_THREADS is a default the engine may still lower (omp_tune.h's team
+    probe), and says so; a user's is left alone and unmarked."""
+
+    def test_the_default_is_marked_and_a_users_team_is_not(self):
+        import resource_plan
+        env = {}
+        resource_plan.default_omp_team(env, 24)
+        self.assertEqual(env, {"OMP_NUM_THREADS": "24", "COLI_OMP_TEAM_AUTO": "1"})
+        env = {"OMP_NUM_THREADS": "8"}
+        resource_plan.default_omp_team(env, 24)
+        self.assertEqual(env, {"OMP_NUM_THREADS": "8"})
 
 
 if __name__ == "__main__":

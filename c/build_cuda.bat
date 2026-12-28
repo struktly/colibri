@@ -27,6 +27,8 @@ for /f "usebackq skip=1 delims=" %%c in (`nvidia-smi -i 0 --query-gpu=compute_ca
 echo(%CC%| findstr /r "^[0-9][0-9]*\.[0-9][0-9]*$" >nul 2>&1
 if errorlevel 1 goto arch_default
 for /f "tokens=1,2 delims=." %%a in ("%CC%") do set "CUDA_ARCH=sm_%%a%%b"
+if /i "%CUDA_ARCH%"=="sm_120" set "CUDA_ARCH=sm_120a"
+if /i "%CUDA_ARCH%"=="sm_100" set "CUDA_ARCH=sm_100a"
 if not "%CUDA_ARCH%"=="" goto have_arch
 :arch_default
 echo WARNING: could not detect GPU compute capability; defaulting to sm_120.>&2
@@ -88,11 +90,14 @@ rem lands next to colibri.exe.
 pushd "%~dp0"
 
 echo Building coli_cuda.dll for %CUDA_ARCH% ...
-rem -Xcompiler=-W3 sets the MSVC host-compiler warning level.
-"%NVCC%" -O3 -std=c++17 -arch=%CUDA_ARCH% -Xcompiler=-W3 -shared ^
+rem -Xcompiler=-W3 sets the MSVC host-compiler warning level. The sources and
+rem -ftz=false are the Makefile's `cuda-dll`: without cuda_chain.cu the DLL has
+rem no chain export, and every engine that asks for it logs "the CUDA backend
+rem has no chain (an older DLL)" and takes the per-matrix path.
+"%NVCC%" -O3 -std=c++17 -ftz=false -arch=%CUDA_ARCH% -Xcompiler=-W3 -shared ^
     %CCBIN_FLAG% %UNSUPPORTED_FLAG% ^
     -DCOLI_CUDA_BUILDING_DLL %CUDA_LIB% -lcudart ^
-    backend_cuda.cu -o coli_cuda.dll
+    backend_cuda.cu cuda_chain.cu cu_xb.cu backend_cuda_ink.cu -o coli_cuda.dll
 set "RC=%ERRORLEVEL%"
 
 popd

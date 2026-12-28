@@ -8,13 +8,16 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests.cli_memory_fixture import cli_with_memory, memory_inputs
 from resource_plan import (
     GB,
     MANY_COMPUTE_UNITS,
     CgroupFormatError,
     analyze_model,
     build_plan,
+    chat_context,
     cpu_socket_count,
+    darwin_available_bytes,
     discover_gpus,
     environment_for_plan,
     format_plan,
@@ -25,6 +28,7 @@ from resource_plan import (
     physical_cpu_count,
     read_ssd_probe,
     ssd_probe_state,
+    team_cpu_count,
 )
 
 
@@ -73,6 +77,29 @@ def write_shard(path, tensors, f32_fill=None):
                     stream.seek(base + start)
                     stream.write(f32_fill * ((end - start) // 4))
         stream.truncate(base + offset)
+
+
+def write_gguf(path, tensors, arch, blocks, nextn=0):
+    """A GGUF v3 file as tools/gguf_reader.py reads it: (name, ggml type, dims in ggml
+    order) tensors of type 0 (F32) or 8 (Q8_0), the payload extended as write_shard's;
+    nextn: its nextn_predict_layers (an MTP head's blocks past the model's)."""
+    def text(value):
+        return struct.pack("<Q", len(value.encode())) + value.encode()
+    out = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), 3 if nextn else 2)
+    out += text("general.architecture") + struct.pack("<I", 8) + text(arch)
+    out += text(f"{arch}.block_count") + struct.pack("<II", 4, blocks)
+    if nextn:
+        out += text(f"{arch}.nextn_predict_layers") + struct.pack("<II", 4, nextn)
+    offset = 0
+    for name, kind, dims in tensors:
+        count = 1
+        for dim in dims:
+            count *= dim
+        out += text(name) + struct.pack(f"<I{len(dims)}QIQ", len(dims), *dims, kind, offset)
+        offset += -(-(count * 4 if kind == 0 else count // 32 * 34) // 32) * 32
+    with path.open("wb") as stream:
+        stream.write(out)
+        stream.truncate(-(-len(out) // 32) * 32 + offset)
 
 
 class ShardFixtureTest(unittest.TestCase):
@@ -126,7 +153,10 @@ class ResourcePlanTest(unittest.TestCase):
         # Regression: on native Windows CPython, /proc/meminfo does not exist,
         # so the Linux-only path returned 0 and the expert cache was sized to
         # 0 slots/layer. The value must be a sane positive number of bytes.
-        self.assertGreater(memory_available(), 0)
+        if sys.platform.startswith("linux"):
+            self.assertEqual(memory_available(**memory_inputs(self.model)), 8 << 30)
+        else:
+            self.assertGreater(memory_available(), 0)
 
     def test_apple_silicon_reports_unified_host_memory_without_fake_vram(self):
         # Host memory topology is a hardware fact, independent of whether the
@@ -189,15 +219,79 @@ class ResourcePlanTest(unittest.TestCase):
         cases = (("disk", 0.50, [], 2), ("compute", 1.0, [], 2),
                  ("compute", 1.0, gpu, 2), ("mixed", 0.80, gpu + gpu, 1))
         core = [_auto_tune(*case, False, engine_group="colibri-core") for case in cases]
-        self.assertEqual({key for tune in core for key in tune},
-                         {"DRAFT", "PIPE", "COLI_CUDA_PIPE", "COLI_NUMA",
-                          "_numa_hint", "PIN_GB"})
+        core_keys = {key for tune in core for key in tune}
+        self.assertEqual(core_keys, {"DRAFT", "PIPE", "COLI_CUDA_PIPE", "COLI_NUMA",
+                                     "_numa_hint", "PIN_GB"})
         groups = {family.engine_group for family in all_families()} - {"colibri-core"}
         self.assertIn("qwen36", groups)
+        # qwen36 has knobs of its own here (COLI_NUMA on a CPU run with several memory nodes,
+        # OMP_PROC_BIND with a card; the tests below); none of colibri.c's reach any sibling
         for group in sorted(groups):
             for case in cases:
                 with self.subTest(engine_group=group, case=case[:2]):
-                    self.assertEqual(_auto_tune(*case, False, engine_group=group), {})
+                    tune = _auto_tune(*case, False, engine_group=group)
+                    self.assertFalse(set(tune) & core_keys, tune)
+                    if group != "qwen36":
+                        self.assertEqual(tune, {})
+
+    def test_qwen36_cpu_plan_spreads_memory_over_several_nodes(self):
+        """qwen36 is the one sibling that reads COLI_NUMA: a CPU plan on a host
+        with more than one memory node sets it; one node, or a card in the
+        plan, does not; the other knobs stay colibri.c's."""
+        from resource_plan import _auto_tune
+
+        gpu = [{"index": 0, "name": "GPU", "total_bytes": 24 * GB, "free_bytes": 24 * GB}]
+        spread = _auto_tune("compute", 1.0, [], 1, False, engine_group="qwen36", memory_nodes=2)
+        self.assertEqual(set(spread), {"COLI_NUMA"})
+        self.assertEqual(spread["COLI_NUMA"]["value"], "1")
+        self.assertEqual(_auto_tune("compute", 1.0, [], 1, False, engine_group="qwen36", memory_nodes=1), {})
+        self.assertNotIn("COLI_NUMA", _auto_tune("compute", 1.0, gpu, 1, False, engine_group="qwen36", memory_nodes=2))
+        self.assertEqual(_auto_tune("compute", 1.0, [], 2, False, engine_group="qwen38", memory_nodes=2), {})
+
+    def test_qwen36_card_run_binds_its_cpu_team(self):
+        """A qwen36 card run's CPU team is bound (OMP_PROC_BIND=close): unbound, two B60s
+        decoded at 84 or 14 tok/s run to run; bound, 83 every time. A CPU run is left to the
+        engine's own binding (omp_tune.h); the other engines are not touched."""
+        from resource_plan import _auto_tune
+
+        gpu = [{"index": 0, "name": "GPU", "total_bytes": 24 * GB, "free_bytes": 24 * GB}]
+        card = _auto_tune("compute", 1.0, gpu, 1, False, engine_group="qwen36", memory_nodes=2)
+        self.assertEqual(card, {"OMP_PROC_BIND": card["OMP_PROC_BIND"]})
+        self.assertEqual(card["OMP_PROC_BIND"]["value"], "close")
+        self.assertNotIn("OMP_PROC_BIND", _auto_tune("compute", 1.0, [], 1, False, engine_group="qwen36", memory_nodes=2))
+        self.assertNotIn("OMP_PROC_BIND", _auto_tune("compute", 1.0, gpu, 1, False, engine_group="qwen38"))
+        self.assertNotIn("OMP_PROC_BIND", _auto_tune("compute", 1.0, gpu, 1, False, engine_group="colibri-core"))
+
+    def test_qwen36_cpu_team_is_one_memory_nodes_cores(self):
+        """qwen36 on a CPU with several memory nodes decodes fastest with one node's
+        worth of threads (60 cores in two nodes: 30 threads 47 tok/s, 60 threads 41);
+        one node, a card in the plan, or another engine keep the whole team."""
+        from resource_plan import qwen36_cpu_team
+
+        self.assertEqual(qwen36_cpu_team(60, 2, False, "qwen36"), 30)
+        self.assertEqual(qwen36_cpu_team(64, 4, False, "qwen36"), 16)
+        self.assertEqual(qwen36_cpu_team(1, 2, False, "qwen36"), 1)
+        self.assertIsNone(qwen36_cpu_team(60, 1, False, "qwen36"))
+        self.assertIsNone(qwen36_cpu_team(60, 2, True, "qwen36"))
+        self.assertIsNone(qwen36_cpu_team(60, 2, False, "qwen38"))
+        self.assertIsNone(qwen36_cpu_team(60, 2, False, "colibri-core"))
+
+    def test_unified_memory_streaming_reads_direct_and_queued(self):
+        """A GPU that shares the host's memory, the model streamed from the disk: colibri.c's
+        expert reads O_DIRECT, piped, prefetched and on io_uring (GLM-5.3 on a GB10); a
+        discrete card or a model in memory keeps the generic knobs."""
+        from resource_plan import _auto_tune
+
+        gpu = [{"index": 0, "name": "NVIDIA GB10", "total_bytes": 128 * GB,
+                "free_bytes": 120 * GB}]
+        want = {"DIRECT": "1", "PIPE": "1", "PILOT_REAL": "1", "URING": "1", "PIPE_WORKERS": "32"}
+        tune = _auto_tune("disk", 0.60, gpu, 1, False, engine_group="colibri-core", unified=True)
+        self.assertEqual({k: tune[k]["value"] for k in want}, want)
+        discrete = _auto_tune("disk", 0.60, gpu, 1, False, engine_group="colibri-core", unified=False)
+        self.assertFalse(set(want) & set(discrete))
+        resident = _auto_tune("compute", 1.0, gpu, 1, False, engine_group="colibri-core", unified=True)
+        self.assertFalse(set(want) & set(resident))
+        self.assertEqual(_auto_tune("disk", 0.60, gpu, 1, False, engine_group="glm53", unified=True), {})
 
     def test_v41_gateway_sizes_cap_from_ram_without_auto_tier(self):
         from openai_server import cap_for_arch
@@ -663,6 +757,60 @@ class ResourcePlanTest(unittest.TestCase):
             self.assertEqual(ram["sequence_state_bytes"], 2 * 32 * 4 * 8 * 2 * 4)
             self.assertEqual(ram["fixed_state_bytes"], 0)
 
+    def test_olmoe_plans_the_cache_olmoe_sizes_itself(self):
+        # #2785: the plan reserves what olmoe.c reserves (model_init_range): 0.5 GB of
+        # activations beside the resident dense, not colibri.c's 1.2 + 2.5 GB and 64
+        # experts. The KV of the planned context stays on top: the engine's own cache
+        # gives that back as the KV grows (kv_room_fit). OLMoE-1B-7B's geometry, as
+        # convert_olmoe_merged.py writes it (int8, one expert per layer, the BF16
+        # embedding for the dense) and as `coli import` links a Q8_0 GGUF (two experts
+        # per layer, every dense tensor).
+        hidden, inter, layers, experts, vocab = 2048, 1024, 16, 64, 50304
+        config = json.dumps({
+            "model_type": "olmoe", "num_hidden_layers": layers, "hidden_size": hidden,
+            "num_attention_heads": 16, "num_key_value_heads": 16, "num_experts": experts,
+            "num_experts_per_tok": 8, "intermediate_size": inter, "vocab_size": vocab})
+        merged, gguf = self.model / "merged", self.model / "gguf"
+        for folder in (merged, gguf):
+            folder.mkdir()
+            (folder / "config.json").write_text(config)
+        tensors = [("model.embed_tokens.weight", vocab * hidden * 2, "BF16", [vocab, hidden])]
+        for i in range(layers):
+            p = f"model.layers.{i}.mlp.experts.0."
+            tensors += [(p + "merged_weight", 3 * inter * hidden, "I8", [3 * inter * hidden]),
+                        (p + "qs", (2 * inter + hidden) * 4, "F32", [2 * inter + hidden])]
+        write_shard(merged / "model.safetensors", tensors)
+        q8, f32 = 8, 0
+        tensors = [("token_embd.weight", q8, [hidden, vocab]), ("output.weight", q8, [hidden, vocab]),
+                   ("output_norm.weight", f32, [hidden])]
+        for i in range(layers):
+            tensors += [(f"blk.{i}.{name}.weight", q8, [hidden, hidden])
+                        for name in ("attn_q", "attn_k", "attn_v", "attn_output")]
+            tensors += [(f"blk.{i}.{name}.weight", f32, [hidden])
+                        for name in ("attn_norm", "attn_q_norm", "attn_k_norm", "ffn_norm")]
+            tensors += [(f"blk.{i}.ffn_gate_inp.weight", f32, [hidden, experts]),
+                        (f"blk.{i}.ffn_gate_exps.weight", q8, [hidden, inter, 2]),
+                        (f"blk.{i}.ffn_up_exps.weight", q8, [hidden, inter, 2]),
+                        (f"blk.{i}.ffn_down_exps.weight", q8, [inter, hidden, 2])]
+        write_gguf(gguf / "olmoe.gguf", tensors, arch="olmoe", blocks=layers)
+        (gguf / "gguf.json").write_text(json.dumps({"gguf": "olmoe.gguf"}))
+        slot = {merged: hidden * inter * 3 + (inter * 2 + hidden) * 4,   # olmoe.c slot_bytes()
+                gguf: 3 * hidden * inter // 32 * 34}                      # Q8_0 blocks
+        # what _discover_metal_gpus reports for an M1 Pro: no placement budget
+        metal = [{"index": 0, "name": "Apple M1 Pro", "total_bytes": 0, "free_bytes": None,
+                  "unified_memory": True, "backend": "metal"}]
+        for model, ram_gb, available, planned in ((merged, 0, 8 * GB, 52), (merged, 0, 11 * GB, 64),
+                                                  (gguf, 8, 8 * GB, 55), (gguf, 0, 8 * GB, 46)):
+            with self.subTest(model=model.name, ram_gb=ram_gb, available=available):
+                plan = build_plan(model, ram_gb=ram_gb, context=4096, available_memory=available,
+                                  available_disk=1, gpus=metal, physical_cpus=8,
+                                  cpu_sockets=1, env={})
+                ram = plan["tiers"]["ram"]
+                room = ram["budget_bytes"] - ram["dense_bytes"] - GB // 2 - ram["sequence_state_bytes"]
+                self.assertEqual(ram["cache_slots_per_layer"],
+                                 min(experts, room // (slot[model] * layers)))
+                self.assertEqual(ram["cache_slots_per_layer"], planned)
+
     def test_glm_dsa_state_is_charged_only_when_every_indexer_weight_exists(self):
         config = json.loads((self.model / "config.json").read_text())
         config.update({"index_head_dim": 16,
@@ -693,6 +841,104 @@ class ResourcePlanTest(unittest.TestCase):
         self.assertTrue(any("share one physical memory" in warning
                             for warning in plan["warnings"]))
 
+    def test_unified_memory_automatic_budgets_leave_the_system_its_share(self):
+        # a model larger than the memory, on a GB10: the tier and the RAM budget together leave the system its share
+        gpus = [{"index": 0, "name": "NVIDIA GB10", "total_bytes": 130 * GB,
+                 "free_bytes": 128 * GB, "unified_memory": True}]
+        plan = build_plan(self.model, available_memory=121 * GB, available_disk=1,
+                          gpus=gpus, physical_cpus=8, cpu_sockets=1)
+        ram = plan["tiers"]["ram"]["budget_bytes"]
+        vram = plan["tiers"]["vram"]["budget_bytes"]
+        from resource_plan import UNIFIED_SYSTEM_GB, UNIFIED_SYSTEM_FRACTION
+        self.assertLessEqual(ram + vram, 121 * GB - max(UNIFIED_SYSTEM_GB * GB, int(121 * GB * UNIFIED_SYSTEM_FRACTION)))
+
+    def test_glm53_mtp_head_bytes(self):
+        # GLM-5.3's MTP head on the card (g53u_mtp_setup): the GGUF's blocks past block_count less nextn_predict_layers,
+        # and the verify's KDA copies; nothing without a head, with GLM53_MTP=0 or GLM53_MTP_CUDA=0, for another family
+        # or a checkpoint that is not a GGUF
+        from resource_plan import glm53_mtp_device_bytes
+        d = self.model / "g53"
+        d.mkdir()
+        tensors = [("blk.0.attn_q.weight", 8, [64, 4]), ("blk.1.ffn_up_exps.weight", 8, [64, 4, 2]),
+                   ("blk.1.nextn.eh_proj.weight", 8, [64, 8])]
+        write_gguf(d / "m.gguf", tensors, arch="glm5-next", blocks=2, nextn=1)
+        (d / "gguf.json").write_text(json.dumps({"gguf": "m.gguf"}))
+        head = (64 * 4 * 2 + 64 * 8) // 32 * 34
+        self.assertEqual(glm53_mtp_device_bytes(d, "glm53", {}), head + (150 << 20))
+        self.assertEqual(glm53_mtp_device_bytes(d, "glm53", {"GLM53_MTP": "0"}), 0)
+        self.assertEqual(glm53_mtp_device_bytes(d, "glm53", {"GLM53_MTP_CUDA": "0"}), 0)
+        self.assertEqual(glm53_mtp_device_bytes(d, "qwen38", {}), 0)
+        self.assertEqual(glm53_mtp_device_bytes(self.model, "glm53", {}), 0)
+        write_gguf(d / "m.gguf", tensors, arch="glm5-next", blocks=2)
+        self.assertEqual(glm53_mtp_device_bytes(d, "glm53", {}), 0)
+
+    def test_unified_memory_counts_a_dflash_drafter(self):
+        # a DFlash2 drafter's weights, context cache and rows come out of the shared pool, not the tier's room
+        from resource_plan import dflash_device_bytes
+        drafter = self.model / "drafter"
+        drafter.mkdir()
+        (drafter / "config.json").write_text(json.dumps({
+            "hidden_size": 256, "num_hidden_layers": 2, "num_key_value_heads": 2, "head_dim": 64,
+            "dflash_config": {"target_layer_ids": [1, 2, 3]}}))
+        (drafter / "model.safetensors").write_bytes(b"\0" * 1000)
+        env = {"COLI_DFLASH": str(drafter)}
+        expect = 1000 + 2 * 2 * 128 * 1024 * 4 + 8192 * (3 * 256 + 2 * 256 + 2 * 128 + 64) * 4
+        self.assertEqual(dflash_device_bytes(env, 1024), expect)
+        self.assertEqual(dflash_device_bytes({}, 1024), 0)
+        self.assertEqual(dflash_device_bytes({"COLI_DFLASH": str(self.model / "nothing")}, 1024), 0)
+        big = self.model / "big"
+        big.mkdir()
+        (big / "config.json").write_text(json.dumps({
+            "model_type": "glm_moe_dsa", "num_hidden_layers": 2, "n_routed_experts": 256, "kv_lora_rank": 4,
+            "qk_rope_head_dim": 2, "qk_nope_head_dim": 3, "v_head_dim": 5, "num_attention_heads": 2}))
+        mb = 1 << 20
+        write_shard(big / "model.safetensors", [("model.embed_tokens.weight", 100),
+                                                ("model.layers.0.self_attn.q_a_proj.weight", 200)] +
+                    [(f"model.layers.1.mlp.experts.{e}.{k}_proj.weight", 32 * mb) for e in range(256) for k in ("gate", "up")])
+        gpus = [{"index": 0, "name": "NVIDIA GB10", "total_bytes": 130 * GB, "free_bytes": 128 * GB, "unified_memory": True}]
+        bare = build_plan(big, context=1024, available_memory=20 * GB, available_disk=1, gpus=gpus,
+                          physical_cpus=8, cpu_sockets=1, env={})
+        drafted = build_plan(big, context=1024, available_memory=20 * GB, available_disk=1, gpus=gpus,
+                             physical_cpus=8, cpu_sockets=1, env=env)
+        self.assertEqual(bare["tiers"]["vram"]["budget_bytes"] - drafted["tiers"]["vram"]["budget_bytes"], expect)
+        # the prefix store's budget too: COLI_PREFIX_STORE_MB, 4 GiB unset, none with the store off
+        from resource_plan import prefix_store_bytes
+        self.assertEqual(prefix_store_bytes({}), 4096 << 20)
+        self.assertEqual(prefix_store_bytes({"COLI_PREFIX_STORE_MB": "512"}), 512 << 20)
+        self.assertEqual(prefix_store_bytes({"COLI_PREFIX_STORE": "0"}), 0)
+        off = build_plan(big, context=1024, available_memory=20 * GB, available_disk=1, gpus=gpus,
+                         physical_cpus=8, cpu_sockets=1, env={"COLI_PREFIX_STORE": "0"})
+        self.assertEqual(off["tiers"]["vram"]["budget_bytes"] - bare["tiers"]["vram"]["budget_bytes"], 4096 << 20)
+        own = [dict(gpus[0], unified_memory=False, free_bytes=8 * GB)]   # a card of its own: the engine reserves it there
+        self.assertEqual(build_plan(big, context=1024, available_memory=20 * GB, available_disk=1, gpus=own, physical_cpus=8,
+                                    cpu_sockets=1, env=env)["tiers"]["vram"]["budget_bytes"],
+                         build_plan(big, context=1024, available_memory=20 * GB, available_disk=1, gpus=own, physical_cpus=8,
+                                    cpu_sockets=1, env={})["tiers"]["vram"]["budget_bytes"])
+
+    def test_unified_memory_keeps_a_ram_cache_for_a_model_larger_than_the_pool(self):
+        # the tier would take all the pool: the RAM tier keeps its slots (a plan with none is one the engine refuses)
+        from resource_plan import UNIFIED_RAM_SLOTS
+        big = self.model / "big"
+        big.mkdir()
+        (big / "config.json").write_text(json.dumps({
+            "model_type": "glm_moe_dsa", "num_hidden_layers": 2, "n_routed_experts": 256, "kv_lora_rank": 4,
+            "qk_rope_head_dim": 2, "qk_nope_head_dim": 3, "v_head_dim": 5, "num_attention_heads": 2}))
+        mb = 1 << 20   # 256 experts of 64 MB: 16 GB of experts, more than the pool below (sparse files)
+        write_shard(big / "model.safetensors", [("model.embed_tokens.weight", 100),
+                                                ("model.layers.0.self_attn.q_a_proj.weight", 200)] +
+                    [(f"model.layers.1.mlp.experts.{e}.{k}_proj.weight", 32 * mb) for e in range(256) for k in ("gate", "up")])
+        gpus = [{"index": 0, "name": "NVIDIA GB10", "total_bytes": 130 * GB,
+                 "free_bytes": 128 * GB, "unified_memory": True}]
+        plan = build_plan(big, available_memory=20 * GB, available_disk=1,
+                          gpus=gpus, physical_cpus=8, cpu_sockets=1)
+        ram = plan["tiers"]["ram"]
+        self.assertGreater(plan["model"]["expert_bytes"], plan["tiers"]["vram"]["budget_bytes"])
+        self.assertGreaterEqual(ram["cache_slots_per_layer"], 32)
+        self.assertEqual(UNIFIED_RAM_SLOTS, 32)
+        self.assertFalse([w for w in plan["warnings"] if "cannot hold one expert slot" in w])
+        self.assertLessEqual(ram["budget_bytes"] + plan["tiers"]["vram"]["budget_bytes"], 20 * GB - 4 * GB)
+        self.assertEqual(plan["tiers"]["vram"]["card_extra_bytes"], 0)   # not every expert on the card: nothing beside
+
     def test_nvidia_compute_capability_is_read_when_the_driver_has_it(self):
         from resource_plan import _discover_nvidia_gpus
         ok = subprocess.CompletedProcess(args=[], returncode=0, stdout="0, Quadro P2000, 5120, 5000, 6.1\n", stderr="")
@@ -709,6 +955,95 @@ class ResourcePlanTest(unittest.TestCase):
         self.assertEqual(devices[0]["free_bytes"], 5000 * 1024 * 1024)
         self.assertNotIn("compute_cap", devices[0])
 
+    B60_LIST = json.dumps({"devices": [
+        {"index": i, "name": "Intel(R) Arc(TM) Pro B60 Graphics", "pci_address": addr,
+         "pci_device_id": "0xe211", "profile": "bmg-sg16", "arch": "bmg", "gen": "xe2",
+         "integrated": False, "total_bytes": 25669140480, "free_bytes": free,
+         "platform": "Level-Zero", "driver": "1.17"}
+        for i, (addr, free) in enumerate((("0000:42:00.0", 24341508096), ("0000:46:00.0", 1 << 30),
+                                          ("0000:96:00.0", None), ("0000:9a:00.0", 99 << 40)))]})
+
+    def intel(self, stdout=None, tool=Path("/opt/colibri/c/coli-sycl-list"), error=None):
+        from resource_plan import _discover_intel_gpus
+        ran = subprocess.CompletedProcess(args=[], returncode=0, stdout=stdout or "", stderr="")
+        with mock.patch.object(sys, "platform", "linux"), \
+             mock.patch("resource_plan._sycl_list_executable", return_value=tool), \
+             mock.patch("resource_plan.subprocess.run", return_value=ran, side_effect=error) as run:
+            return _discover_intel_gpus(), run
+
+    def test_intel_gpus_are_the_sycl_backends_list(self):
+        """`coli plan` on four Arc Pro B60 cards with a SYCL engine said "no supported GPU
+        detected": nothing listed an Intel card. The SYCL build's lister does, in the
+        engine's order, and its bytes are the budget."""
+        devices, run = self.intel(self.B60_LIST)
+        self.assertEqual(run.call_args[0][0], ["/opt/colibri/c/coli-sycl-list", "--json"])
+        self.assertEqual([d["index"] for d in devices], [0, 1, 2, 3])
+        self.assertEqual(devices[0], {"index": 0, "name": "Intel(R) Arc(TM) Pro B60 Graphics",
+                                      "total_bytes": 25669140480, "free_bytes": 24341508096,
+                                      "unified_memory": False, "backend": "sycl",
+                                      "pci_address": "0000:42:00.0", "pci_device_id": "0xe211",
+                                      "arch": "bmg"})
+        self.assertEqual(devices[1]["free_bytes"], 1 << 30)
+        # no free-memory query: found, and not a budget
+        self.assertIsNone(devices[2]["free_bytes"])
+        from resource_plan import plans_placement
+        self.assertEqual([plans_placement(d) for d in devices], [True, True, False, True])
+        # a free figure above the total is not believed past the total
+        self.assertEqual(devices[3]["free_bytes"], 25669140480)
+
+    def test_intel_integrated_part_is_unified(self):
+        listed = json.dumps({"devices": [{"index": 0, "name": "Intel(R) Arc(TM) Graphics", "integrated": True,
+                                          "total_bytes": 57 << 30, "free_bytes": 50 << 30}]})
+        devices, _ = self.intel(listed)
+        self.assertTrue(devices[0]["unified_memory"])
+        self.assertEqual(devices[0]["free_bytes"], 50 << 30)
+
+    def test_intel_discovery_invents_nothing(self):
+        from resource_plan import _discover_intel_gpus
+        self.assertEqual(self.intel(self.B60_LIST, tool=None)[0], [])      # not a SYCL build
+        self.assertEqual(self.intel('{"devices": []}')[0], [])             # no GPU the runtime sees
+        for bad in ("", "0 GPU devices", "[]", '{"devices": 4}', '{"devices": [7, "x", {}]}',
+                    '{"devices": [{"index": true, "name": "x", "total_bytes": 1}]}',
+                    '{"devices": [{"index": 0, "name": "", "total_bytes": 1}]}',
+                    '{"devices": [{"index": 0, "name": "x", "total_bytes": 0}]}',
+                    '{"devices": [{"index": 0, "name": "x", "total_bytes": "24 GB"}]}'):
+            with self.subTest(output=bad):
+                self.assertEqual(self.intel(bad)[0], [])
+        # a lister that cannot run says so (the plan prints it): the loader's own line for
+        # a failed exit, the exception otherwise; a lister that ran clears it
+        from resource_plan import sycl_list_failure
+        for error, said in ((OSError("no libsycl"), "no libsycl"),
+                            (subprocess.TimeoutExpired("coli-sycl-list", 30), "timed out"),
+                            (subprocess.CalledProcessError(127, "coli-sycl-list",
+                                                           stderr="./coli-sycl-list: error while loading shared "
+                                                                  "libraries: libsycl.so.9: cannot open shared object file\n"),
+                             "libsycl.so.9")):
+            with self.subTest(error=error):
+                self.assertEqual(self.intel(self.B60_LIST, error=error)[0], [])
+                self.assertIn(said, sycl_list_failure())
+                self.assertIn("coli-sycl-list", sycl_list_failure())
+        self.assertEqual(len(self.intel(self.B60_LIST)[0]), 4)
+        self.assertIsNone(sycl_list_failure())
+        with mock.patch.object(sys, "platform", "win32"), \
+             mock.patch("resource_plan._sycl_list_executable") as tool:
+            self.assertEqual(_discover_intel_gpus(), [])
+            tool.assert_not_called()
+
+    def test_intel_comes_after_nvidia_and_amd(self):
+        nvidia = [{"index": 0, "name": "RTX", "total_bytes": 1, "free_bytes": 1, "unified_memory": False}]
+        with mock.patch.object(sys, "platform", "linux"), \
+             mock.patch("resource_plan._discover_nvidia_gpus", return_value=nvidia), \
+             mock.patch("resource_plan._discover_amd_gpus") as amd, \
+             mock.patch("resource_plan._discover_intel_gpus") as intel:
+            self.assertEqual(discover_gpus(), nvidia)
+            amd.assert_not_called()
+            intel.assert_not_called()
+        with mock.patch.object(sys, "platform", "linux"), \
+             mock.patch("resource_plan._discover_nvidia_gpus", return_value=[]), \
+             mock.patch("resource_plan._discover_amd_gpus", return_value=[]), \
+             mock.patch("resource_plan._discover_intel_gpus", return_value=["b60"]):
+            self.assertEqual(discover_gpus(), ["b60"])
+
     def test_nvidia_unified_device_is_marked_from_name(self):
         output = "0, NVIDIA GB10, 130000, 120000\n"
         with mock.patch("resource_plan.subprocess.run",
@@ -717,6 +1052,50 @@ class ResourcePlanTest(unittest.TestCase):
             from resource_plan import _discover_nvidia_gpus
             devices = _discover_nvidia_gpus()
         self.assertTrue(devices[0]["unified_memory"])
+
+    def _discover_two(self, visible):
+        from resource_plan import _discover_nvidia_gpus
+        two = (
+            "0, NVIDIA GeForce RTX 3070, 8192, 7000, 8.6, GPU-aaaa-1111\n"
+            "1, NVIDIA GeForce RTX 4090, 24576, 22000, 8.9, GPU-bbbb-2222\n"
+        )
+        ok = subprocess.CompletedProcess(args=[], returncode=0, stdout=two, stderr="")
+        env = dict(os.environ)
+        if visible is None:
+            env.pop("CUDA_VISIBLE_DEVICES", None)
+        else:
+            env["CUDA_VISIBLE_DEVICES"] = visible
+        with mock.patch("resource_plan.subprocess.run", return_value=ok), \
+             mock.patch.dict(os.environ, env, clear=True):
+            return _discover_nvidia_gpus()
+
+    def test_cuda_visible_devices_renumbers_and_budgets_only_visible_card(self):
+        devices = self._discover_two("1")
+        self.assertEqual(len(devices), 1)
+        self.assertEqual(devices[0]["index"], 0)
+        self.assertEqual(devices[0]["physical_index"], 1)
+        self.assertIn("4090", devices[0]["name"])
+        plan = build_plan(self.model, ram_gb=16, available_memory=32 * GB,
+                          available_disk=100 * GB, gpus=devices,
+                          physical_cpus=8, cpu_sockets=1)
+        env = environment_for_plan(plan)
+        self.assertEqual(env.get("COLI_GPU"), "0")
+        self.assertNotIn("COLI_GPUS", env)
+        self.assertEqual(plan["tiers"]["vram"]["devices"][0]["index"], 0)
+
+    def test_cuda_visible_devices_reorders_uuids_and_empty_spec(self):
+        reordered = self._discover_two("1,0")
+        self.assertEqual([d["index"] for d in reordered], [0, 1])
+        self.assertEqual([d["physical_index"] for d in reordered], [1, 0])
+
+        by_uuid = self._discover_two("GPU-bbbb")
+        self.assertEqual(len(by_uuid), 1)
+        self.assertEqual(by_uuid[0]["physical_index"], 1)
+        self.assertEqual(by_uuid[0]["index"], 0)
+
+        for hidden in ("", "-1", "NoDevFiles"):
+            with self.subTest(hidden=hidden):
+                self.assertEqual(self._discover_two(hidden), [])
 
     # --- identity-only devices -------------------------------------------
     # A device can be discovered without its free memory being qualified as a
@@ -1018,6 +1397,8 @@ memInfo.free:                     23.50 GB (97%)
             with mock.patch("resource_plan.subprocess.run",
                             return_value=lscpu(blob)), \
                  mock.patch("resource_plan.performance_core_count", return_value=None), \
+                 mock.patch("resource_plan.cgroup_cpu_quota", return_value=None), \
+                 mock.patch("resource_plan.allowed_cpu_count", return_value=None), \
                  mock.patch.object(sys, "platform", "linux"):
                 plan = build_plan(self.model, available_memory=16 * GB,
                                   available_disk=1, gpus=[])
@@ -1027,12 +1408,42 @@ memInfo.free:                     23.50 GB (97%)
         # a hybrid CPU: the team is its performance cores, the physical count stays
         with mock.patch("resource_plan.subprocess.run", return_value=lscpu(layouts["2-col (-p=core,socket)"])), \
              mock.patch("resource_plan.performance_core_count", return_value=4), \
+             mock.patch("resource_plan.cgroup_cpu_quota", return_value=None), \
+             mock.patch("resource_plan.allowed_cpu_count", return_value=None), \
              mock.patch.object(sys, "platform", "linux"):
             plan = build_plan(self.model, available_memory=16 * GB, available_disk=1, gpus=[])
             env = environment_for_plan(plan)
         self.assertEqual((plan["cpu"]["physical_cores"], plan["cpu"]["team_threads"]), (12, 4))
         self.assertEqual(plan["cpu"]["thread_policy"], "performance-cores")
         self.assertEqual(env["OMP_NUM_THREADS"], "4")
+
+    def test_auto_tier_thread_count_stays_within_a_cpu_quota_and_the_affinity_mask(self):
+        # #2914: the launcher's default team sees a container's CPU quota and its
+        # cpuset (team_cpu_count). The plan's team is that default too: 48 cores
+        # under a cpu.max of 7.65 CPUs plan 7 threads, and the count of cores stays
+        # the hardware's.
+        def planned(quota, allowed, **named):
+            with mock.patch("resource_plan.physical_cpu_count", return_value=48), \
+                 mock.patch("resource_plan.performance_core_count", return_value=None), \
+                 mock.patch("resource_plan.cgroup_cpu_quota", return_value=quota), \
+                 mock.patch("resource_plan.allowed_cpu_count", return_value=allowed):
+                plan = build_plan(self.model, available_memory=16 * GB, available_disk=1,
+                                  gpus=[], cpu_sockets=1, **named)
+                return plan["cpu"], environment_for_plan(plan)["OMP_NUM_THREADS"], team_cpu_count()
+        cpu, threads, launcher_default = planned(7.65, None)
+        self.assertEqual((cpu["physical_cores"], cpu["team_threads"], cpu.get("limit_threads")), (48, 7, 7))
+        self.assertEqual((threads, launcher_default), ("7", 7))
+        cpu, threads, launcher_default = planned(None, 8)
+        self.assertEqual((cpu["team_threads"], cpu.get("limit_threads")), (8, 8))
+        self.assertEqual((threads, launcher_default), ("8", 8))
+        # no limit, or one looser than the cores: the block is the one it was, so the
+        # fingerprint of a tuning profile saved on such a machine does not move
+        unlimited = {"physical_cores": 48, "sockets": 1, "team_threads": 48,
+                     "thread_policy": "physical-cores"}
+        for quota, allowed in ((None, None), (64.0, None), (None, 96)):
+            self.assertEqual(planned(quota, allowed)[0], unlimited, (quota, allowed))
+        # a caller that names the cores is not probed, as for the performance cores
+        self.assertEqual(planned(7.65, 8, physical_cpus=48)[0], unlimited)
 
     def test_plan_does_not_set_omp_affinity_vars(self):
         # The real #325 regression: --auto-tier set OMP_PROC_BIND=spread +
@@ -1053,9 +1464,10 @@ memInfo.free:                     23.50 GB (97%)
         # (no integer truncation, no over-allocation, no experts lost between
         # tiers). Checked at 256/512/800 GB to bracket the reporter's box.
         for ram_gb in (256, 512, 800):
-            plan = build_plan(self.model, ram_gb=ram_gb, available_disk=1,
-                              gpus=[], physical_cpus=64)
+            plan = build_plan(self.model, ram_gb=ram_gb, available_memory=ram_gb * GB,
+                              available_disk=1, gpus=[], physical_cpus=64)
             ram = plan["tiers"]["ram"]
+            self.assertEqual(ram["available_bytes"], ram_gb * GB)
             # RAM budget never over-allocated: dense + runtime + cache <= budget.
             allocated = (ram["dense_bytes"] + ram["runtime_bytes"]
                          + ram["expert_cache_bytes"])
@@ -1135,6 +1547,20 @@ memInfo.free:                     23.50 GB (97%)
                 head.append((f"mtp.layers.0.mlp.experts.{e}.{projection}.weight", 512, "F8_E4M3", [16, 32]))
         write_shard(self.model / "model-mtp.safetensors", head)
         return config
+
+    def test_qwen38_macos_slack_is_half_with_direct_reads(self):
+        # macOS: Qwen3.8's expert reads skip the file cache (F_NOCACHE), half of colibri.c's 2.5 GB slack
+        import resource_plan
+        self.write_qwen38()
+        kwargs = dict(context=64, available_memory=16 * GB, available_disk=16 * GB, gpus=[])
+        kv = {"Q38_KV": "f16"}   # the same caches on both, or a Mac counts Metal's float32 ones (#3366)
+        with mock.patch.object(resource_plan.sys, "platform", "linux"):
+            linux = build_plan(self.model, env=dict(kv), **kwargs)["tiers"]["ram"]
+        with mock.patch.object(resource_plan.sys, "platform", "darwin"):
+            mac = build_plan(self.model, env=dict(kv), **kwargs)["tiers"]["ram"]
+            buffered = build_plan(self.model, env=dict(kv, Q38_DIRECT="0"), **kwargs)["tiers"]["ram"]
+        self.assertEqual(linux["runtime_bytes"] - mac["runtime_bytes"], int(1.25 * GB))
+        self.assertEqual(buffered["runtime_bytes"], linux["runtime_bytes"])
 
     def test_qwen38_mtp_head_is_priced_when_the_engine_attaches_it(self):
         # qwen38_core.h attaches the checkpoint's MTP head by default: its dense
@@ -1280,10 +1706,20 @@ memInfo.free:                     23.50 GB (97%)
         # qwen36_tier.c reads CUDA_EXPERT_GB as GiB for the card, trunk included.
         # This card shares the host's memory: it gets the plan's budget with the
         # trunk back in, in GiB. A card of its own sizes itself; the user's wins.
-        tier = plan["tiers"]["vram"]["budget_bytes"] + 2 * MiB
+        # Every expert fits: the room the engine needs beside them (its trunk, the arena's rounding, a prompt chunk's
+        # slots) goes with them, the dense bytes past the trunk and at least a GB, within the pool.
+        vram_tier = plan["tiers"]["vram"]
+        self.assertGreaterEqual(vram_tier["budget_bytes"], plan["model"]["expert_bytes"])
+        self.assertEqual(vram_tier["card_extra_bytes"], plan["tiers"]["ram"]["dense_bytes"] - 2 * MiB + GB)
+        tier = vram_tier["budget_bytes"] + 2 * MiB + vram_tier["card_extra_bytes"]
         self.assertEqual(environment["CUDA_EXPERT_GB"], f"{tier / (1 << 30):.3f}")
+        # the engines on the shared tier take the experts' number in GB, with the arena's rounding beside them (at least a GB,
+        # within the pool) and not the trunk (their chain sizes itself apart)
+        self.assertEqual(vram_tier["card_round_bytes"], GB)
+        other = dict(plan, model=dict(plan["model"], family_id="glm53"))
+        self.assertEqual(environment_for_plan(other)["CUDA_EXPERT_GB"], f"{(vram_tier['budget_bytes'] + GB) / GB:.3f}")
         # the units, at a size where GB and GiB differ: 20 GB and a 3 GiB trunk
-        vram = dict(plan["tiers"]["vram"], budget_bytes=20 * GB, trunk_bytes=3 << 30)
+        vram = dict(plan["tiers"]["vram"], budget_bytes=20 * GB, trunk_bytes=3 << 30, card_extra_bytes=0)
         big = dict(plan, tiers=dict(plan["tiers"], vram=vram))
         self.assertEqual(environment_for_plan(big)["CUDA_EXPERT_GB"], "21.626")
         own = build_plan(self.model, context=64, available_memory=16 * GB, available_disk=16 * GB,
@@ -1292,6 +1728,31 @@ memInfo.free:                     23.50 GB (97%)
         self.assertNotIn("CUDA_EXPERT_GB", environment_for_plan(own))
         self.assertEqual(environment_for_plan(own, {"CUDA_EXPERT_GB": "6"})["CUDA_EXPERT_GB"], "6")
         self.assertEqual(environment_for_plan(plan, {"CUDA_EXPERT_GB": "6"})["CUDA_EXPERT_GB"], "6")   # and where it shares memory
+        # DeepSeek V4 on a shared pool that holds every expert: its RAM cache at its least (the engine preloads the
+        # experts onto the device through it); on a card of its own, or with experts left off the card, its own size
+        mm = dict(plan, model=dict(plan["model"], family_id="mimo"))   # MiMo on CUDA: int8 dense, the chain's form
+        self.assertEqual(environment_for_plan(mm)["MIMO_DENSE_BITS"], "8")
+        self.assertEqual(environment_for_plan(mm, {"MIMO_DENSE_BITS": "0"})["MIMO_DENSE_BITS"], "0")
+        self.assertNotIn("MIMO_DENSE_BITS", environment_for_plan(mm, cuda_enabled=False))
+        ds = dict(plan, model=dict(plan["model"], family_id="deepseek_v4"))
+        self.assertEqual(environment_for_plan(ds)["COLI_V4_EXPERT_SLOTS"], "22")
+        self.assertEqual(environment_for_plan(ds)["COLI_CUDA_MOE_BATCH"], "1")
+        self.assertEqual(environment_for_plan(ds)["COLI_CUDA_ATTN_BATCH"], "1")
+        self.assertEqual(environment_for_plan(ds, {"COLI_V4_EXPERT_SLOTS": "40"})["COLI_V4_EXPERT_SLOTS"], "40")
+        ds_own = dict(own, model=dict(own["model"], family_id="deepseek_v4"))
+        self.assertNotIn("COLI_V4_EXPERT_SLOTS", environment_for_plan(ds_own))
+        short = dict(ds, tiers=dict(ds["tiers"], vram=dict(ds["tiers"]["vram"], budget_bytes=ds["model"]["expert_bytes"] - 1)))
+        self.assertNotIn("COLI_V4_EXPERT_SLOTS", environment_for_plan(short))
+        # a checkpoint's experts on the CUDA tier there (MXFP4 blocks, the chain's frame), not the engine's FP4 tier; a
+        # GGUF's (gguf.json beside them) and a pool that holds too few keep theirs, and the user's word wins
+        self.assertEqual(environment_for_plan(ds)["DSV4_CUDA"], "0")
+        self.assertEqual(environment_for_plan(ds, {"DSV4_CUDA": "1"})["DSV4_CUDA"], "1")
+        self.assertNotIn("DSV4_CUDA", environment_for_plan(short))
+        self.assertNotIn("DSV4_CUDA", environment_for_plan(ds_own))
+        with tempfile.TemporaryDirectory() as gdir:
+            (Path(gdir) / "gguf.json").write_text("{}", encoding="utf-8")
+            gg = dict(ds, model=dict(ds["model"], path=gdir))
+            self.assertNotIn("DSV4_CUDA", environment_for_plan(gg))
         self.assertEqual(environment["COLI_GPU"], "0")
         for variable in ("Q38_NATIVE_FP8", "Q38_NATIVE_BF16"):
             with self.subTest(variable=variable), self.assertRaisesRegex(
@@ -1399,9 +1860,11 @@ memInfo.free:                     23.50 GB (97%)
         kwargs = dict(context=32, available_memory=16 * GB, available_disk=16 * GB, gpus=[],
                       vulkan={"type": "discrete", "budget_bytes": 16 * GB})
         on = {"COLI_VULKAN": "1", "COLI_VK_DENSE_HOST": "0"}
-        host = build_plan(model, env=dict(on, COLI_VK_DENSE_HOST="1"), **kwargs)["tiers"]["ram"]
         for bits, credit in (("8", 4096), ("4", 2048), ("16", 0)):
             with self.subTest(bits=bits):
+                # the host copy at the same width (_q36_dense_tensors prices the int8 trunk's)
+                host = build_plan(model, env=dict(on, COLI_VK_DENSE_HOST="1", COLI_DENSE_BITS=bits),
+                                  **kwargs)["tiers"]["ram"]
                 ram = build_plan(model, env=dict(on, COLI_DENSE_BITS=bits), **kwargs)["tiers"]["ram"]
                 self.assertEqual(ram["dense_on_device_bytes"], credit)
                 self.assertEqual(ram["dense_bytes"], host["dense_bytes"] - credit)
@@ -1455,6 +1918,27 @@ memInfo.free:                     23.50 GB (97%)
                     self.assertEqual(ram["dense_on_device_bytes"], 0)
                     self.assertEqual(ram["dense_bytes"], cpu["dense_bytes"])
                     self.assertEqual(ram["expert_cache_bytes"], cpu["expert_cache_bytes"])
+
+    def test_vulkan_plan_sizes_the_device_coli_vk_dev_names(self):
+        """#2127: two discrete GPUs, the small one enumerated first. The engine opens
+        COLI_VK_DEV's device; the plan sized the ranking's first discrete one."""
+        self.write_qwen38()
+        MiB = 1 << 20
+        kwargs = dict(context=64, ram_gb=4, available_memory=16 * GB,
+                      available_disk=16 * GB, gpus=[])
+        small = {"name": "RTX 3050", "type": "discrete", "budget_bytes": GB + MiB}
+        large = {"name": "RTX 5060 Ti", "type": "discrete", "budget_bytes": 16 * GB}
+        with mock.patch("setup_hw.detect_vulkan", return_value={"devices": [small, large]}):
+            ranked = build_plan(self.model, env={"COLI_VULKAN": "1"}, **kwargs)
+            chosen = build_plan(self.model, env={"COLI_VULKAN": "1", "COLI_VK_DEV": "1"}, **kwargs)
+            ignored = build_plan(self.model, env={"COLI_VULKAN": "1", "COLI_VK_DEV": "2"}, **kwargs)
+        self.assertEqual(ranked["vulkan"]["name"], "RTX 3050")
+        self.assertEqual(ranked["tiers"]["ram"]["dense_on_device_bytes"], 0)
+        self.assertEqual(chosen["vulkan"]["name"], "RTX 5060 Ti")
+        self.assertGreater(chosen["tiers"]["ram"]["dense_on_device_bytes"], 0)
+        self.assertIn("Vulkan · RTX 5060 Ti", format_plan(chosen))
+        # out of range: the engine ignores it and ranks, and so does the plan
+        self.assertEqual(ignored["vulkan"]["name"], "RTX 3050")
 
     def test_vulkan_device_only_decision_follows_the_engine_rule(self):
         from resource_plan import vk_dense_device_only
@@ -1551,12 +2035,14 @@ memInfo.free:                     23.50 GB (97%)
             self.assertTrue(model["qwen38_int4_experts"])
             self.assertEqual((model["per_cap_bytes"], model["expert_bytes"],
                               model["expert_fixed_bytes"]), (112, 224, 0))
-            # the engine's tier declines int4 experts, so nothing is planned on the GPU
-            self.assertEqual(plan["tiers"]["vram"]["devices"], [])
-            self.assertNotIn("COLI_CUDA", environment_for_plan(plan))
-            with self.assertRaisesRegex(ValueError, "run on the CPU"):
-                build_plan(self.model, context=64, gpu_indices=[0], available_memory=16 * GB,
-                           available_disk=16 * GB, gpus=[gpu])
+            self.assertEqual(model["qwen38_sidecar"], "int4g64")
+            # the engine's CUDA tier takes a whole int4-g64 sidecar (its int4 mode): the card
+            # is planned as for the FP8 experts, and the environment names it
+            self.assertEqual([device["index"] for device in plan["tiers"]["vram"]["devices"]], [0])
+            self.assertEqual(environment_for_plan(plan)["COLI_CUDA"], "1")
+            selected = build_plan(self.model, context=64, gpu_indices=[0], available_memory=16 * GB,
+                                  available_disk=16 * GB, gpus=[gpu])
+            self.assertEqual([device["index"] for device in selected["tiers"]["vram"]["devices"]], [0])
             # what the engine would not use is not priced: FP8 forced, or a
             # conversion still running
             os.environ["Q38_EXPERT_INT4"] = "0"
@@ -1589,6 +2075,15 @@ memInfo.free:                     23.50 GB (97%)
             plan = build_plan(self.model, context=64, available_memory=16 * GB, available_disk=16 * GB, gpus=[])
             self.assertTrue(plan["model"]["qwen38_int4_experts"])
             self.assertEqual((plan["model"]["per_cap_bytes"], plan["model"]["expert_bytes"]), (60, 120))
+            # the CUDA tier stays off with a low-bit sidecar: no card is planned, and asking for one is refused
+            gpu = {"index": 0, "name": "unrelated", "total_bytes": 16 * GB,
+                   "free_bytes": 14 * GB, "unified_memory": True}
+            plan = build_plan(self.model, context=64, available_memory=16 * GB, available_disk=16 * GB, gpus=[gpu])
+            self.assertEqual(plan["tiers"]["vram"]["devices"], [])
+            self.assertNotIn("COLI_CUDA", environment_for_plan(plan))
+            with self.assertRaisesRegex(ValueError, "int2g32 experts .* run on the CPU"):
+                build_plan(self.model, context=64, gpu_indices=[0], available_memory=16 * GB,
+                           available_disk=16 * GB, gpus=[gpu])
             os.environ.pop("Q38_EXPERT_INT2")
             (self.model / "experts-int3g16").mkdir()
             (self.model / "experts-int3g16" / "index.json").write_text(
@@ -1615,12 +2110,31 @@ memInfo.free:                     23.50 GB (97%)
             plan = build_plan(self.model, context=64, available_memory=16 * GB, available_disk=16 * GB, gpus=[])
             self.assertEqual(plan["model"]["per_cap_bytes"], 384)
 
+    def test_qwen38_sidecar_only_checkpoint_prices_every_layer(self):
+        # A checkpoint whose shards carry no routed experts, the sidecar being their only copy:
+        # its layers come from the index. Priced by the shards' layers (none) the cap came out
+        # 0 with the MTP head off, and with the head on it was the head's record alone.
+        self.write_qwen38()
+        write_shard(self.model / "model.safetensors",
+                    [("model.embed_tokens.weight", 256, "BF16", [16, 8]),
+                     ("model.layers.0.mlp.gate.weight", 1024, "BF16", [2, 256])])
+        geometry = {"version": 1, "complete": True, "layers": 2, "experts": 2,
+                    "hidden_size": 8, "moe_intermediate_size": 4, "record_bytes": 53}
+        (self.model / "experts-vq2g32").mkdir()
+        (self.model / "experts-vq2g32" / "index.json").write_text(
+            json.dumps(dict(geometry, format="colibri.qwen38.experts-vq2g32")))
+        with mock.patch.dict(os.environ, {"Q38_EXPERT_LOWBIT": "vq2g32", "Q38_MTP": "0"}):
+            os.environ.pop("Q38_EXPERT_INT4", None)
+            plan = build_plan(self.model, context=64, available_memory=16 * GB, available_disk=16 * GB, gpus=[])
+        model = plan["model"]
+        self.assertTrue(model["qwen38_int4_experts"])
+        self.assertEqual((model["per_cap_bytes"], model["expert_bytes"]), (106, 212))
+        self.assertEqual(plan["tiers"]["ram"]["cache_slots_per_layer"], 2)
+        self.assertNotIn("RAM budget cannot hold one expert slot per sparse layer", plan["warnings"])
+
     def test_cli_emits_versioned_json(self):
-        cli = Path(__file__).parents[1] / "coli"
-        run = subprocess.run([
-            sys.executable, str(cli), "plan", "--model", str(self.model),
-            "--gpu", "none", "--json",
-        ], text=True, capture_output=True, check=True)
+        run = subprocess.run(cli_with_memory("plan", "--model", str(self.model), "--gpu", "none", "--json"),
+                             text=True, capture_output=True, check=True)
         plan = json.loads(run.stdout)
         self.assertEqual(plan["version"], 2)
         self.assertEqual(plan["model"]["expert_count"], 2)
@@ -1639,6 +2153,7 @@ memInfo.free:                     23.50 GB (97%)
         self.assertEqual(env["COLI_GPUS"], "1")
         # the plan's team: the physical cores, a hybrid CPU's performance cores
         self.assertEqual(env["OMP_NUM_THREADS"], str(plan["cpu"]["team_threads"]))
+        self.assertEqual(env["COLI_OMP_TEAM_AUTO"], "1")   # ours, so the engine's team probe may lower it
         self.assertLessEqual(plan["cpu"]["team_threads"], plan["cpu"]["physical_cores"])
         # The plan must NOT set OMP_PROC_BIND / OMP_PLACES on any platform:
         # the engine's own hot-thread tuning owns affinity (it prefers
@@ -1659,6 +2174,7 @@ memInfo.free:                     23.50 GB (97%)
         explicit_threads = environment_for_plan(plan, {"OMP_NUM_THREADS": "7",
                                                         "OMP_PROC_BIND": "close"})
         self.assertEqual(explicit_threads["OMP_NUM_THREADS"], "7")
+        self.assertNotIn("COLI_OMP_TEAM_AUTO", explicit_threads)   # the user's: left alone
         self.assertEqual(explicit_threads["OMP_PROC_BIND"], "close")
 
         if sys.platform.startswith("linux"):
@@ -1798,6 +2314,10 @@ memInfo.free:                     23.50 GB (97%)
         text = format_plan(plan)
         self.assertIn("next actions:", text)
         self.assertIn("coli tune --model <model>", text)
+        action = plan["next_actions"][0]
+        self.assertIn('iobench "<model-shard>" 19 64 8 1', action["command"])
+        self.assertIn(action["command"], text)
+        self.assertIn("existing model weight file of at least 38 MiB", text)
 
     def test_trusted_storage_probe_removes_probe_action(self):
         info = analyze_model(self.model)
@@ -2126,6 +2646,54 @@ class VulkanPartialChainQwenOlmoeTest(unittest.TestCase):
         write_shard(self.model / "model.safetensors", tensors, f32_fill=f32_fill)
         return analyze_model(self.model)
 
+    def test_qwen36_dense_weights_priced_as_the_engine_holds_them(self):
+        # qwen36.c's int8 trunk: load_tq's matrices as int8 rows and a float32 scale a row,
+        # the vectors and the small matrices (in_proj_a/b, conv taps, the shared expert's
+        # gate) in float32, the embedding read in place; the fixture is F16
+        import resource_plan
+        on_linux = mock.patch.object(resource_plan.sys, "platform", "linux")   # macOS keeps the old pricing (below)
+        on_linux.start()
+        self.addCleanup(on_linux.stop)
+        info = self.write_qwen36()
+        attention = (8192 + 512) + 2 * (2048 + 128) + (4096 + 256) + 2 * 16 * 4   # q, k, v, o, q/k norms
+        deltanet = (2 * 8 + 512 + 2 * 512 + 8) * 4 + (8192 + 512) + 2 * (4096 + 256)   # vectors, taps, a/b; qkv, z, out
+        mlp = (512 + 32) + 2 * (2048 + 128) + (2048 + 256) + 64 * 4   # router, shared gate/up/down, its gate
+        held = (20480 + 1280) + 64 * 4 + 8 * 2 * 64 * 4 + 2 * attention + 6 * deltanet + 8 * mlp
+        kwargs = dict(context=64, available_memory=16 * GB, available_disk=16 * GB, gpus=[])
+        cpu = build_plan(self.model, env={}, **kwargs)
+        self.assertEqual(cpu["model"]["dense_bytes"], held)
+        self.assertEqual(cpu["model"]["embed_bytes"], 0)
+        self.assertLess(held, info["dense_disk_bytes"])
+        # a Vulkan run keeps the float32 table; another trunk keeps the checkpoint's bytes
+        vk = build_plan(self.model, env={"COLI_VULKAN": "1", "COLI_VK_DENSE_HOST": "1"}, **kwargs)
+        self.assertEqual(vk["model"]["embed_bytes"], 320 * 64 * 4)
+        for env in ({"COLI_DENSE_I8": "0"}, {"COLI_DENSE_BITS": "16"}, {"COLI_KEEP_F32": "1"}):
+            with self.subTest(env=env):
+                self.assertEqual(build_plan(self.model, env=env, **kwargs)["model"]["dense_bytes"],
+                                 info["dense_bytes"])
+        # the Metal graph reads the checkpoint's dense weights in place: macOS keeps the checkpoint's bytes
+        with mock.patch.object(resource_plan.sys, "platform", "darwin"):
+            self.assertEqual(build_plan(self.model, env={}, **kwargs)["model"]["dense_bytes"], info["dense_bytes"])
+        # what the held bytes give back goes to the experts' cache
+        f32 = build_plan(self.model, env={"COLI_DENSE_I8": "0"}, **kwargs)
+        self.assertEqual(cpu["tiers"]["ram"]["expert_cache_bytes"] - f32["tiers"]["ram"]["expert_cache_bytes"],
+                         info["dense_bytes"] - held)
+
+    def test_qwen36_kv_priced_as_float16_unless_q36_kv_f32(self):
+        # kv16.h: K and V as float16 by default; the default context keeps its float32 steps where
+        # CUDA runs the model (#2900), and counts the halves elsewhere (#3436)
+        self.write_qwen36()
+        kwargs = dict(context=4096, available_memory=16 * GB, available_disk=16 * GB, gpus=[])
+        half = build_plan(self.model, env={}, **kwargs)["tiers"]["ram"]
+        full = build_plan(self.model, env={"Q36_KV": "f32"}, **kwargs)["tiers"]["ram"]
+        self.assertEqual(2 * half["sequence_state_bytes"], full["sequence_state_bytes"])
+        self.assertEqual(full["runtime_bytes"] - half["runtime_bytes"], half["sequence_state_bytes"])
+        for avail in (8 * GB, 32 * GB):
+            self.assertEqual(chat_context(self.model, env={"COLI_CUDA": "1"}, available=avail),
+                             chat_context(self.model, env={"Q36_KV": "f32"}, available=avail))
+            self.assertGreaterEqual(chat_context(self.model, env={}, available=avail)[0] or 0,
+                                    chat_context(self.model, env={"Q36_KV": "f32"}, available=avail)[0] or 0)
+
     def test_cuda_plan_leaves_qwen36_tier_to_size_each_card(self):
         # qwen36_tier.c reads CUDA_EXPERT_GB as GiB for each card: the plan's GB
         # for both cards would give each of them the total
@@ -2398,10 +2966,13 @@ class Qwen38PartialChainTest(unittest.TestCase):
         # the engine drops the list when its counts file is the expert history, in any spelling
         for same in ({"COLI_VOCAB_USAGE": "u", "COLI_USAGE": "./u"},
                      {"COLI_USAGE": "/model/.coli_vocab"},
-                     {"COLI_VOCAB_USAGE": "/model/./.coli_usage"}):
+                     {"COLI_VOCAB_USAGE": "/model/./.coli_usage.decode"},
+                     {"COLI_VOCAB_USAGE": "/model/./.coli_usage", "Q38_HIST_PROMPT": "1"}):
             with self.subTest(env=same):
                 self.assertEqual(_vk_released_tensor_bytes(head, "qwen38", same, "/model"), head["resident"])
         self.assertEqual(_vk_released_tensor_bytes(head, "qwen38", {"COLI_USAGE": "/model/.coli_vocab"}, "/other"), 0)
+        # the decode's history is .coli_usage.decode: the old .coli_usage is another file
+        self.assertEqual(_vk_released_tensor_bytes(head, "qwen38", {"COLI_VOCAB_USAGE": "/model/.coli_usage"}, "/model"), 0)
 
     def test_qwen38_device_only_credits_the_layers_on_the_device(self):
         from resource_plan import vk_chain_fit, _vk_released_tensor_bytes
@@ -2540,17 +3111,45 @@ class VulkanPartialChainGlm53Test(unittest.TestCase):
         want = {"32": ([773352, 728408, 576744, 728408, 576744, 728408], 65792),
                 "8": ([234472, 312408, 184296, 312408, 184296, 312408], 16896),
                 "4": ([153832, 250456, 126184, 250456, 126184, 250456], 9216)}
+        # those numbers are the engine's 256-row first mirror in float32: COLI_KV_PLAN=0 and COLI_VK_KV16=0 (the plan's
+        # case and the float16 latent's below)
         for bits, (layers, tail) in want.items():
             with self.subTest(bits=bits):
-                env = {"COLI_VULKAN": "1", "COLI_VK_CHAIN": "1", "GLM53_BITS": bits}
+                env = {"COLI_VULKAN": "1", "COLI_VK_CHAIN": "1", "GLM53_BITS": bits, "COLI_KV_PLAN": "0", "COLI_VK_KV16": "0"}
                 fit = vk_chain_fit(self.info, "glm53", env, device)
                 self.assertEqual(fit["layers"], layers)
                 self.assertEqual(fit["fixed"] - vk_fit_pools(0), 4847872)
                 self.assertEqual((fit["n"], fit["tail"]), (6, True))
-        small = vk_chain_fit(self.info, "glm53", {"COLI_VULKAN": "1", "COLI_VK_CHAIN": "1", "GLM53_BITS": "4",
-                                                  "COLI_VK_CHAIN_ROWS": "7", "GLM53_MAXT": "300"}, device)
-        self.assertEqual(small["fixed"] - vk_fit_pools(0), 155904)
-        self.assertEqual(small["layers"], want["4"][0])
+        from resource_plan import vk_buf_bytes
+        kvl, ID, pool = 64, 32, 2
+        # a chunk of 7 rows: the index keys and gates for a window of two pools past them (g53c_icap,
+        # COLI_VK_IDX_WINDOW, on) instead of the mirror's 256 positions; COLI_VK_IDX_WINDOW=0 the 256
+        window = 2 * (vk_buf_bytes(256 * ID * 4) - vk_buf_bytes((2 * pool + 7) * ID * 4))
+        for on in ("1", "0"):
+            with self.subTest(chunk=7, window=on):
+                small = vk_chain_fit(self.info, "glm53", {"COLI_VULKAN": "1", "COLI_VK_CHAIN": "1", "GLM53_BITS": "4",
+                                                          "COLI_VK_CHAIN_ROWS": "7", "GLM53_MAXT": "300", "COLI_KV_PLAN": "0",
+                                                          "COLI_VK_KV16": "0", "COLI_VK_IDX_WINDOW": on}, device)
+                self.assertEqual(small["fixed"] - vk_fit_pools(0), 155904)
+                self.assertEqual(small["layers"], [x - window if i % 2 and on == "1" else x for i, x in enumerate(want["4"][0])])
+        # planned (COLI_KV_PLAN, the default): an MLA layer's mirror at the serve slot's context (GLM53_MAXT, 8192),
+        # its latent rows at most 32768, the index keys and gates at most two pools past the 8192 rows a step takes,
+        # as glm53_chain.h's g53c_fit_plan counts it; every other byte the same
+
+        def mirror(ctx, lat=4):
+            return (vk_buf_bytes(min(ctx, 32768) * kvl * lat) + 2 * vk_buf_bytes(min(ctx, 2 * pool + 8192) * ID * 4) +
+                    vk_buf_bytes((ctx // pool + 1) * ID * 4))
+        for maxt in (None, "300", "40000"):
+            for kv16 in ("0", None):   # the latent in float32, then in float16 (COLI_VK_KV16, the default)
+                with self.subTest(planned=maxt, kv16=kv16):
+                    env = {"COLI_VULKAN": "1", "COLI_VK_CHAIN": "1", "GLM53_BITS": "32"}
+                    if maxt:
+                        env["GLM53_MAXT"] = maxt
+                    if kv16:
+                        env["COLI_VK_KV16"] = kv16
+                    more = mirror(int(maxt or 8192), 4 if kv16 else 2) - mirror(256)
+                    fit = vk_chain_fit(self.info, "glm53", env, device)
+                    self.assertEqual(fit["layers"], [x + more if i % 2 else x for i, x in enumerate(want["32"][0])])
 
     def test_device_only_credits_the_layers_on_the_device(self):
         from resource_plan import _glm53_dense_tensors, _vk_layer_index, _vk_released_tensor_bytes, vk_chain_fit
@@ -3045,7 +3644,8 @@ class PerformanceCoreCountTest(unittest.TestCase):
         import tempfile
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)   # an i5-13500: P-cores 0-11 (SMT pairs), E-cores 12-19
-            self._sysfs(root, "0-11", "12-19", {c: f"{c - c % 2}-{c - c % 2 + 1}" for c in range(12)})
+            self._sysfs(root, "0-11", "12-19", {**{c: f"{c - c % 2}-{c - c % 2 + 1}" for c in range(12)},
+                                                **{c: str(c) for c in range(12, 20)}})
             self.assertEqual(_linux_performance_cores(root), 6)
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)   # one kind of core: no cpu_atom PMU
@@ -3056,10 +3656,14 @@ class PerformanceCoreCountTest(unittest.TestCase):
     def test_team_falls_back_to_the_physical_cores(self):
         import resource_plan
         with mock.patch("resource_plan.performance_core_count", return_value=None), \
-             mock.patch("resource_plan.physical_cpu_count", return_value=8):
+             mock.patch("resource_plan.physical_cpu_count", return_value=8), \
+             mock.patch("resource_plan.cgroup_cpu_quota", return_value=None), \
+             mock.patch("resource_plan.allowed_cpu_count", return_value=None):
             self.assertEqual(resource_plan.team_cpu_count(), 8)
         with mock.patch("resource_plan.performance_core_count", return_value=6), \
-             mock.patch("resource_plan.physical_cpu_count", return_value=14):
+             mock.patch("resource_plan.physical_cpu_count", return_value=14), \
+             mock.patch("resource_plan.cgroup_cpu_quota", return_value=None), \
+             mock.patch("resource_plan.allowed_cpu_count", return_value=None):
             self.assertEqual(resource_plan.team_cpu_count(), 6)
 
 
@@ -3088,6 +3692,15 @@ class PhysicalCpuCountTest(unittest.TestCase):
                     rows.append(f"{cpu},{core},{sock}")
                     cpu += 1
         return "# CPU,Core,Socket\n" + "\n".join(rows)
+
+    def test_freebsd_reads_kern_smp_cores(self):
+        # FreeBSD has no lscpu: the cores come from the kern.smp.cores sysctl, which
+        # counts a core once with SMT on (40 here, not the 80 logical CPUs)
+        with mock.patch("resource_plan.subprocess.run", return_value=self._lscpu("40\n")) as run, \
+             mock.patch.object(sys, "platform", "freebsd15"), \
+             mock.patch("resource_plan.os.cpu_count", return_value=80):
+            self.assertEqual(physical_cpu_count(), 40)
+        self.assertEqual(run.call_args.args[0], ["sysctl", "-n", "kern.smp.cores"])
 
     def test_counts_physical_cores_not_smt_threads(self):
         blob = self._lscpu_topology(sockets=2, cores_per_socket=16, threads_per_core=2)
@@ -3155,6 +3768,32 @@ class PhysicalCpuCountTest(unittest.TestCase):
              mock.patch.object(sys, "platform", "darwin"):
             self.assertEqual(physical_cpu_count(), 6)
 
+    def test_apple_tiers_are_picked_by_name(self):
+        # #2938, an M5 Pro: Super and Performance, no efficiency tier; the last-tier rule gave 6
+        m5_pro = {"hw.nperflevels": 2, "hw.perflevel0.logicalcpu": 6, "hw.perflevel0.name": "Super",
+                  "hw.perflevel1.logicalcpu": 12, "hw.perflevel1.name": "Performance",
+                  "hw.physicalcpu": 18}
+        m1_max = {"hw.nperflevels": 2, "hw.perflevel0.logicalcpu": 8, "hw.perflevel0.name": "Performance",
+                  "hw.perflevel1.logicalcpu": 2, "hw.perflevel1.name": "Efficiency", "hw.physicalcpu": 10}
+        for values, want in ((m5_pro, 18), (m1_max, 8)):
+            with mock.patch("resource_plan.subprocess.run", side_effect=self._darwin(values)), \
+                 mock.patch.object(sys, "platform", "darwin"):
+                self.assertEqual(physical_cpu_count(), want)
+
+    def test_apple_team_rule_matches_omp_tune(self):
+        # the cases tests/test_omp_tune.c holds coli_apple_team to
+        from resource_plan import apple_team
+        cases = [([(8, "Performance"), (2, "Efficiency")], 8),
+                 ([(2, "Super"), (4, "Performance"), (6, "Efficiency")], 6),
+                 ([(6, "Super"), (12, "Performance")], 18),
+                 ([(6, None), (12, None)], 6),
+                 ([(2, "Super"), (4, None), (6, "Efficiency")], 6),
+                 ([(8, None)], 8),
+                 ([(4, "Efficiency")], 4)]
+        for tiers, want in cases:
+            with self.subTest(tiers=tiers):
+                self.assertEqual(apple_team(tiers), want)
+
     def test_apple_one_tier_is_every_core_and_older_macos_reads_perflevel0(self):
         one = {"hw.nperflevels": 1, "hw.perflevel0.logicalcpu": 8, "hw.physicalcpu": 8}
         old = {"hw.perflevel0.logicalcpu": 6, "hw.physicalcpu": 8}   # no hw.nperflevels
@@ -3178,7 +3817,11 @@ class WindowsCommitLimitTest(unittest.TestCase):
 
     def test_physical_is_used_when_commit_is_larger_or_unknown(self):
         self.assertEqual(windows_available_bytes(110 << 30, 200 << 30), 110 << 30)
-        self.assertEqual(windows_available_bytes(110 << 30, 0), 110 << 30)
+        self.assertEqual(windows_available_bytes(110 << 30, None), 110 << 30)
+
+    def test_zero_commit_headroom_is_not_an_unknown_measurement(self):
+        self.assertEqual(windows_available_bytes(110 << 30, 0), 0)
+        self.assertEqual(windows_available_bytes(0, 40 << 30), 0)
 
     def test_memorystatusex_layout_is_the_documented_one(self):
         # Order matters for ctypes: a skipped field shifts every later one.
@@ -3186,3 +3829,144 @@ class WindowsCommitLimitTest(unittest.TestCase):
             "dwLength", "dwMemoryLoad", "ullTotalPhys", "ullAvailPhys",
             "ullTotalPageFile", "ullAvailPageFile", "ullTotalVirtual",
             "ullAvailVirtual", "ullAvailExtendedVirtual"])
+
+
+def vm_stat_output(free, active, inactive, speculative, wired, purgeable, file_backed,
+                   compressor, anonymous=0, page=16384):
+    """vm_stat's output, in its order and its format (printf "%-30s %16llu.").
+    Pages free is free_count - speculative_count, File-backed pages is
+    external_page_count; no identity ties them to the queues (whether the
+    external count holds the speculative pages depends on the macOS version)."""
+    rows = (("Pages free", free), ("Pages active", active), ("Pages inactive", inactive),
+            ("Pages speculative", speculative), ("Pages throttled", 0),
+            ("Pages wired down", wired), ("Pages purgeable", purgeable),
+            ('"Translation faults"', 412345678), ("Pages copy-on-write", 15071823),
+            ("Pages zero filled", 165834917), ("Pages reactivated", 4196520),
+            ("Pages purged", 2289932), ("File-backed pages", file_backed),
+            ("Anonymous pages", anonymous), ("Pages stored in compressor", 3 * compressor),
+            ("Pages occupied by compressor", compressor), ("Decompressions", 2973697),
+            ("Compressions", 4876563), ("Pageins", 5524149), ("Pageouts", 98286),
+            ("Swapins", 0), ("Swapouts", 0))
+    return (f"Mach Virtual Memory Statistics: (page size of {page} bytes)\n" +
+            "".join(f"{name + ':':<30} {count:>16}.\n" for name, count in rows))
+
+
+# Synthetic fixtures: neither report posted vm_stat. From #2785: a 16 GB M1 Pro
+# (2^20 pages of 16 KiB), and a dev figure (5.5 GB, a 4.84 GB budget) inside the
+# 4.6-6.3 GB budget its `coli plan` saw. The rest is ours, chosen to show the
+# mechanism: right after a run, 7 GB of the model's file pages are still in the
+# active queue.
+MAC16_AFTER_RUN = vm_stat_output(free=40000, active=577576, inactive=276000, speculative=15000,
+                                 wired=110000, purgeable=5000, file_backed=626387,
+                                 compressor=30000, anonymous=242189)
+# The same synthetic Mac minutes later: 400000 of those pages have aged into the
+# inactive queue.
+MAC16_AGED = vm_stat_output(free=40000, active=177576, inactive=676000, speculative=15000,
+                            wired=110000, purgeable=5000, file_backed=626387, compressor=30000,
+                            anonymous=242189)
+# From #1614 run 1: 48 GB, browsers open, 8.3 GiB in the compressor, free +
+# inactive 32.5 GiB. The free/file-backed split is ours (the report has none):
+# here most of the inactive queue is anonymous. Were it file-backed, the new
+# figure would stay near 32 GiB.
+MAC48_DIRTY = vm_stat_output(free=300000, active=271728, inactive=1830000, speculative=20000,
+                             wired=180000, purgeable=10000, file_backed=450000,
+                             compressor=544000, anonymous=1671728)
+# Measured by a reviewer on a Mac mini M4, macOS 15.6. Pages free (36277 against
+# free_count - speculative_count 36233), File-backed pages (225055 against
+# external_page_count 224891: not external + speculative, 248700), Anonymous
+# pages and the active + inactive + speculative total (325300) are vm_stat's;
+# speculative 23809, inactive, active and purgeable 2 are derived from the
+# reported host_statistics64 figures; wired and the compressor are ours, unread.
+# The C rule on the raw counters gave 4278288384 bytes, 0.08% below this text.
+MAC_M4_15_6 = vm_stat_output(free=36277, active=36487, inactive=265004, speculative=23809,
+                             wired=150000, purgeable=2, file_backed=225055,
+                             compressor=200000, anonymous=353884)
+
+
+class DarwinAvailableMemoryTest(unittest.TestCase):
+    """#2785, #1614: on macOS what can be planned is Pages free + File-backed
+    pages + Pages purgeable. The inactive queue mixes file pages, which macOS
+    can drop, with anonymous pages, which it can only compress or swap."""
+
+    def available(self, vm_stat):
+        """memory_available() on a Mac: no /proc/meminfo, vm_stat's output."""
+        result = subprocess.CompletedProcess(args=["vm_stat"], returncode=0,
+                                             stdout=vm_stat, stderr="")
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.object(sys, "platform", "darwin"), \
+             mock.patch("resource_plan.subprocess.run", return_value=result) as run:
+            available = memory_available(meminfo_path=Path(tmp) / "meminfo")
+        self.assertEqual(run.call_args.args[0], ["vm_stat"])
+        return available
+
+    def test_free_file_backed_and_purgeable_pages(self):
+        self.assertEqual(darwin_available_bytes(MAC16_AFTER_RUN), (40000 + 626387 + 5000) * 16384)
+        self.assertEqual(darwin_available_bytes(MAC48_DIRTY), (300000 + 450000 + 10000) * 16384)
+        # an Intel Mac's 4 KiB pages; no vm_stat output is no measurement
+        self.assertEqual(darwin_available_bytes(vm_stat_output(1, 0, 0, 0, 0, 0, 0, 0, page=4096)),
+                         4096)
+        self.assertIsNone(darwin_available_bytes(""))
+
+    def test_a_model_cache_still_active_is_available(self):
+        # dev's free + inactive + speculative + purgeable reads 5.5 GB here, a
+        # budget in the range #2785's `coli plan` saw. Its 0 slots came mostly
+        # from the planner's runtime reserve; this fixture shows the active file
+        # pages the old sum leaves out (our assumption, not measured on that Mac)
+        self.assertEqual(self.available(MAC16_AFTER_RUN), 671387 * 16384)   # 11.0 GB
+
+    def test_pages_aging_into_inactive_do_not_move_it(self):
+        # the old sum goes from 5.5 to 12.1 GB as the pages age: our hypothesis
+        # for #2785's automatic OLMoE cache of 42, 60 and 64 slots within minutes
+        self.assertEqual(self.available(MAC16_AGED), self.available(MAC16_AFTER_RUN))
+
+    def test_anonymous_inactive_pages_are_not_available(self):
+        # #1614 run 1 accepted RAM_GB=32 at 32.5 GiB of free + inactive, then
+        # compressed and swapped 3 GiB. Below 32 GiB here only because this
+        # fixture's inactive queue is mostly anonymous; the report does not say
+        self.assertEqual(self.available(MAC48_DIRTY), 760000 * 16384)   # 11.6 GiB
+        self.assertLess(self.available(MAC48_DIRTY), 32 << 30)
+
+    def test_speculative_pages_counted_at_most_once(self):
+        # macOS 15.6: File-backed pages is external_page_count without the
+        # speculative pages, and Pages free leaves them out too. The figure is
+        # the reviewer's vm_stat rule to the byte, and Pages speculative is
+        # never read, so no macOS version can count it twice
+        self.assertEqual(self.available(MAC_M4_15_6), 4281696256)   # (36277 + 225055 + 2) pages
+        moved = MAC_M4_15_6.replace(f"{23809:>16}.", f"{123809:>16}.")
+        self.assertNotEqual(moved, MAC_M4_15_6)
+        self.assertEqual(darwin_available_bytes(moved), 4281696256)
+
+
+class LargestContextTest(unittest.TestCase):
+    """resource_plan.largest_context: the context a refused Qwen3.8 launch can start with (#3436)."""
+
+    @staticmethod
+    def plans(slots_at):
+        asked = []
+
+        def build(context):
+            asked.append(context)
+            return {"tiers": {"ram": {"cache_slots_per_layer": slots_at(context)}}}
+        return build, asked
+
+    def test_the_largest_multiple_of_1024_with_a_slot(self):
+        from resource_plan import largest_context
+        # one slot while the context leaves 10000 of 100000: 89088 the last multiple of 1024
+        build, asked = self.plans(lambda c: max(0, (100_000 - c) // 10_000))
+        self.assertEqual(largest_context(build, 128000), 89088)
+        self.assertLessEqual(len(asked), 9)   # 4096 first, then a bisection
+
+    def test_none_when_not_even_the_floor_starts(self):
+        from resource_plan import largest_context
+        build, asked = self.plans(lambda c: 0)
+        self.assertIsNone(largest_context(build, 128000))
+        self.assertEqual(asked, [4096])
+        build, asked = self.plans(lambda c: 5)
+        self.assertIsNone(largest_context(build, 4096))   # nothing below the floor to offer
+        self.assertEqual(asked, [])
+
+    def test_a_slot_count_is_an_integer(self):
+        from resource_plan import plan_has_cache_slot
+        for slots, has in ((1, True), (0, False), (True, False), (None, False), (2.0, False)):
+            with self.subTest(slots=slots):
+                self.assertEqual(plan_has_cache_slot({"tiers": {"ram": {"cache_slots_per_layer": slots}}}), has)

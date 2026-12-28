@@ -35,20 +35,27 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _UP = os.path.dirname(HERE)
-# the release archive keeps coli next to ui/, a source checkout keeps it in c/
-COLI_DIR = _UP if os.path.isfile(os.path.join(_UP, "coli")) else os.path.join(_UP, "c")
+# Support modules sit next to ui/ in an archive or libexec installation,
+# and in c/ in a source checkout. An installed launcher lives in bin/.
+COLI_DIR = _UP if os.path.isfile(os.path.join(_UP, "setup_flow.py")) else os.path.join(_UP, "c")
+COLI = os.path.join(COLI_DIR, "coli")
+if not os.path.isfile(COLI):
+    COLI = os.path.join(os.path.dirname(os.path.dirname(COLI_DIR)), "bin", "coli")
 sys.path.insert(0, COLI_DIR)
 import setup_catalog  # noqa: E402
 import setup_download  # noqa: E402
 import setup_flow  # noqa: E402
 import setup_hw  # noqa: E402
+import model_fit  # noqa: E402
 
 GB = 1_000_000_000
 LINUX = sys.platform.startswith("linux")
+DARWIN = sys.platform == "darwin"
 # The share of the measured RAM bandwidth a decode forward reaches, until this machine's own
 # turns on the CPU calibrate it (calibrate below). The one measured: Qwen3.6 int4-g64 on an
 # i5-13500 writes 13.8 tok/s reading 2.5 GB a token, 0.9 of the 41 GB/s measured there; a little
@@ -62,14 +69,41 @@ DENSE_I8_AT_LOAD = {"qwen36"}
 # the ratio is applied only to that GPU. Which engines use an integrated GPU at all is
 # setup_flow.VULKAN_IGPU_MEASURED, the rule `coli setup` follows.
 IGPU_NAME = "780M"
+# The engines with a Metal path on Apple Silicon (qwen38_metal.m); the others stay on the CPU there.
+METAL_FAMILIES = frozenset({"qwen38"})
 IGPU_RATIO = {"qwen36": {"model": "Qwen3.6", "gpu": 9.94, "cpu": 6.01},
               "qwen38": {"model": "Qwen3.8", "gpu": 3.81, "cpu": 3.49}}
+# Apple Silicon, measured on an M2 Max (32 GB, 127 GB/s) with Qwen4-35B-A3B, every expert in RAM, the MTP
+# head on, a short prompt: decode tok/s and the bytes a token reads. On the GPU (Metal) an i-quant's codebook
+# decode costs more than its smaller reads save (IQ3_XXS, 2.33 GB a token: 26.3 tok/s; UD-Q4_K_XL, 3.15 GB:
+# 29.8); the CPU computes slower than the RAM reads, i-quants or not. A model is placed between the two by
+# the share of its expert bytes in i-quants, and scaled by its bytes a token and this machine's bandwidth:
+# first order, until this server measures it.
+APPLE_MEASURED = {"gpu": {"k": (29.8, 3.154e9), "iq": (26.3, 2.333e9)},
+                  "cpu": {"k": (8.3, 3.154e9), "iq": (8.8, 2.333e9)}, "bw_gbs": 126.9,
+                  "model": "Qwen4-35B-A3B", "machine": "M2 Max"}
+# ggml's i-quants with codebooks: IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ1_M
+GGML_IQ_TYPES = frozenset({16, 17, 18, 19, 21, 22, 29})
+
+
+def apple_estimate(g, family, path, bench):
+    """decode tok/s on Apple Silicon, `path` gpu (Metal) or cpu, from APPLE_MEASURED; None without the figures"""
+    b, bw = per_token(g, family), (bench.get("ram_bw_gbs") or 0)
+    if not (b and bw and g.get("experts")):
+        return None
+    ref = APPLE_MEASURED[path]
+    s = min(1.0, (g.get("sizes") or {}).get("experts_iq", 0) / g["experts"])
+    # seconds a byte read takes on each kind, as measured; the model's bytes a token spread over the two
+    sec_k, sec_iq = 1 / (ref["k"][0] * ref["k"][1]), 1 / (ref["iq"][0] * ref["iq"][1])
+    return round(bw / APPLE_MEASURED["bw_gbs"] / (b * ((1 - s) * sec_k + s * sec_iq)), 1)
+
+
 # What the MTP head gives an engine on the CPU, measured: Qwen3.6 13.7-13.9 -> 14.7-14.9 tok/s
 # with one draft (#1940 on an i5-13500). A family measured here uses its own tokens per forward.
 MTP_GAIN = {"qwen36": 14.8 / 13.8}
 # How capable a family is, for the best model each way it can run (higher first).
-FAMILY_RANK = {"olmoe": 1, "qwen36": 3, "glm53": 4, "qwen38": 5, "deepseek_v4": 5, "mimo": 6,
-               "deepseek_v41": 6, "glm": 8, "inkling": 9, "kimi": 10}
+FAMILY_RANK = {"olmoe": 10, "qwen36": 30, "glm53": 40, "qwen38": 50, "deepseek_v4": 50, "mimo": 60,
+               "deepseek_v41": 60, "glm": 80, "inkling": 90, "kimi": 100}   # setup_catalog's ranks
 # A GGUF's general.architecture -> the engine family that reads it (tools/gguf_import.py ARCHES)
 GGUF_FAMILY = {"qwen35moe": "qwen36", "qwen35": "qwen36", "qwen3moe": "qwen36", "qwen3": "qwen36",
                "flint": "qwen36", "muse-spark": "qwen36", "lfm3": "qwen36", "qwen4exp": "qwen38",
@@ -106,7 +140,7 @@ def configure(backend, models_dirs=(), state=None):
     CFG.dirs = [os.path.realpath(os.path.expanduser(d)) for d in models_dirs if d]
     CFG.state = state or os.path.join(setup_flow.setup_home(), "ui")
     os.makedirs(CFG.state, exist_ok=True)
-    for name, into in (("machine.json", MACHINE), ("geometry-v2.json", GEO), ("measured.json", MEASURED)):
+    for name, into in (("machine.json", MACHINE), ("geometry-v3.json", GEO), ("measured.json", MEASURED)):
         into.clear()
         into.update(jload(spath(name), {}))
 
@@ -189,6 +223,31 @@ def _argval(argv, flag):
     return None
 
 
+def coli_command(argv):
+    """`serve` or `web` when argv is coli's (`coli web` serves too, with this UI as its child), else None"""
+    for i, a in enumerate(argv[:3]):
+        if os.path.basename(a) == "coli" and i + 1 < len(argv) and argv[i + 1] in ("serve", "web"):
+            return argv[i + 1]
+    return None
+
+
+def serve_argv(argv):
+    """the command that starts a gateway like this one again: a `coli web` becomes `coli serve`
+    with its options, without the UI's own (this UI stays and follows the new process)"""
+    cmd = coli_command(argv)
+    if cmd != "web":
+        return list(argv)
+    at = next(i for i, a in enumerate(argv[:3]) if os.path.basename(a) == "coli") + 1
+    rest = [a for a in _without(argv[at + 1:], ("--ui-port",)) if a != "--no-browser"]
+    return argv[:at] + ["serve"] + rest
+
+
+# This UI as `coli web`'s child: it exits when that process does (server.py, --exit-with-parent),
+# but a model switch stops it on purpose. While `switching`, the UI stays; after, it follows `pid`,
+# the gateway the switch started (or the previous one brought back).
+LIFE = {"switching": False, "pid": None}
+
+
 def _without(argv, flags):
     """argv without these options and their values"""
     out, skip = [], False
@@ -233,17 +292,85 @@ def _holds(pid, inodes):
     return False
 
 
+def _darwin_listening_pid(port):
+    """macOS: the pid listening on the TCP port, from lsof (no /proc there)"""
+    lsof = shutil.which("lsof") or "/usr/sbin/lsof"
+    try:
+        out = subprocess.run([lsof, "-nP", "-iTCP:%d" % port, "-sTCP:LISTEN", "-Fp"], capture_output=True,
+                             text=True, timeout=5, stdin=subprocess.DEVNULL).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    pids = [int(ln[1:]) for ln in out.splitlines() if ln.startswith("p") and ln[1:].isdigit()]
+    return pids[0] if pids else None
+
+
+def _darwin_proc(pid):
+    """macOS: (argv, env, cwd) of a process of this user: sysctl KERN_PROCARGS2 holds argc, the
+    executable's path, then argv and the environment, NUL-separated; lsof gives its folder"""
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    mib = (ctypes.c_int * 3)(1, 49, pid)   # CTL_KERN, KERN_PROCARGS2
+    size = ctypes.c_size_t(0)
+    if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) or not size.value:
+        raise OSError(ctypes.get_errno(), "sysctl KERN_PROCARGS2")
+    buf = ctypes.create_string_buffer(size.value)
+    if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, 0):
+        raise OSError(ctypes.get_errno(), "sysctl KERN_PROCARGS2")
+    raw = buf.raw[:size.value]
+    argc = struct.unpack_from("i", raw)[0]
+    at = raw.index(b"\0", 4)              # past the executable's path and its NUL padding
+    while at < len(raw) and raw[at] == 0:
+        at += 1
+    parts = raw[at:].split(b"\0")
+    argv = [a.decode(errors="replace") for a in parts[:argc]]
+    env = dict(x.split("=", 1) for x in (a.decode(errors="replace") for a in parts[argc:] if a) if "=" in x)
+    lsof = shutil.which("lsof") or "/usr/sbin/lsof"
+    out = subprocess.run([lsof, "-a", "-p", str(pid), "-d", "cwd", "-Fn"], capture_output=True, text=True,
+                         timeout=5, stdin=subprocess.DEVNULL).stdout
+    cwd = next((ln[1:] for ln in out.splitlines() if ln.startswith("n")), None)
+    if not cwd:
+        raise OSError("no cwd for pid %d" % pid)
+    return argv, env, cwd
+
+
+def pid_exists(pid):
+    """the process pid exists (a zombie included where /proc shows it)"""
+    if os.path.isdir("/proc/self"):
+        return os.path.exists("/proc/%d" % pid)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
 _gw = {"pid": None, "at": 0, "info": None}
 
 
 def gateway_proc():
     """{pid, argv, cwd, env, key} of the process listening on the gateway's port, when it is
-    on this machine and /proc shows it (Linux); None otherwise. Found, it is kept a few seconds."""
-    if not LINUX or CFG.host not in ("127.0.0.1", "localhost", "::1", "0.0.0.0"):
+    on this machine and /proc (Linux) or sysctl and lsof (macOS) show it; None otherwise. Found, it is kept
+    a few seconds."""
+    if not (LINUX or DARWIN) or CFG.host not in ("127.0.0.1", "localhost", "::1", "0.0.0.0"):
         return None
     now = time.time()
     if _gw["info"] and now - _gw["at"] < 3:
         return _gw["info"]
+    if DARWIN:
+        pid, info = _darwin_listening_pid(CFG.port), None
+        if pid:
+            try:
+                argv, env, cwd = _darwin_proc(pid)
+                info = {"pid": pid, "argv": argv, "cwd": cwd, "env": env, "coli": coli_command(argv) is not None}
+                info["key"] = _argval(argv, "--api-key") or env.get("COLI_API_KEY")
+            except (OSError, ValueError, subprocess.SubprocessError, struct.error):
+                info = None
+        _gw.update(pid=pid, at=now, info=info)
+        return info
     inodes = _listening_inodes(CFG.port)     # nobody listening: known at once, nothing cached
     pid = None
     if inodes:
@@ -259,7 +386,7 @@ def gateway_proc():
             with open("/proc/%d/environ" % pid, "rb") as f:
                 env = dict(x.split("=", 1) for x in f.read().decode(errors="replace").split("\0") if "=" in x)
             info = {"pid": pid, "argv": argv, "cwd": os.readlink("/proc/%d/cwd" % pid), "env": env,
-                    "coli": any(os.path.basename(a) == "coli" for a in argv[:3]) and "serve" in argv}
+                    "coli": coli_command(argv) is not None}
             info["key"] = _argval(argv, "--api-key") or env.get("COLI_API_KEY")
         except OSError:
             info = None
@@ -280,6 +407,8 @@ def tier_of(argv, env):
     gpu = _argval(argv, "--gpu")
     if gpu == "none":
         return "ram"
+    if any(x.get("vendor") == "Apple" for x in MACHINE["gpus"]):   # Metal: on unless COLI_METAL=0
+        return "ram" if env.get("COLI_METAL") == "0" else "gpu"
     if gpu or _argval(argv, "--vram") or env.get("COLI_CUDA") == "1":
         return "gpu"
     return "ram" if env.get("COLI_VULKAN") == "0" else "gpu"
@@ -322,8 +451,11 @@ def measure_ram_bw(seconds=1.5):
     numpy's sum runs outside the GIL; in plain Python the threads would take turns."""
     try:
         import numpy as np
-    except ImportError:
-        raise RuntimeError("serve numpy per misurare la banda della RAM") from None
+    except ImportError:   # the setup's own probe: a process a core, memchr over its buffer
+        v = model_fit.measure_ram_bandwidth(avail_bytes=(setup_hw.detect_memory() or {}).get("available"))
+        if not v:
+            raise RuntimeError("la banda della RAM non si misura qui") from None
+        return v
     n = os.cpu_count() or 4
     per = 64 << 20
     arrs = [np.ones(per // 8, dtype=np.float64) for _ in range(n)]
@@ -366,15 +498,20 @@ def biggest_file(dirs, depth=3):
 
 def measure_disk(seconds=2.0, block=1 << 20, threads=16):
     """Random 1 MiB direct reads (past the page cache) from the biggest model file, 16 in
-    flight: how fast experts come from the SSD. Linux only (O_DIRECT)."""
+    flight: how fast experts come from the SSD. Linux (O_DIRECT) and macOS (F_NOCACHE)."""
     import mmap
-    if not LINUX:
-        raise RuntimeError("le letture dirette dal disco si misurano solo su Linux")
+    if not (LINUX or DARWIN):
+        raise RuntimeError("le letture dirette dal disco si misurano solo su Linux e macOS")
     path = biggest_file([r for r in roots() if os.path.isdir(r)])
     if not path:
         raise RuntimeError("nessun modello sul disco da leggere: rimisura dopo il primo download")
     size = os.path.getsize(path)
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+    if DARWIN:
+        import fcntl
+        fd = os.open(path, os.O_RDONLY)
+        fcntl.fcntl(fd, getattr(fcntl, "F_NOCACHE", 48), 1)   # past the unified buffer cache
+    else:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
     tot = [0] * threads
     stop = time.time() + seconds
 
@@ -418,7 +555,7 @@ def refresh_machine(measure=False):
 
 
 # ------------------------------------------------------------------ geometry: bytes per token
-GEO = {}   # geometry-v2.json: v2 keeps the dense part's 16-bit and f32 bytes apart
+GEO = {}   # geometry-v3.json: v2 keeps the dense part's 16-bit and f32 bytes apart; v3 a GGUF's i-quant experts
 _glock = threading.Lock()
 K_KEYS = ("num_experts_per_tok", "moe_k", "num_experts_per_token", "experts_per_token", "moe_topk", "top_k")
 E_KEYS = ("n_routed_experts", "num_experts", "num_local_experts", "moe_num_experts", "n_experts", "num_routed_experts")
@@ -492,7 +629,7 @@ def st_remote(repo, revision, path, sz):
 def _geo_put(key, g):
     with _glock:
         GEO[key] = g
-        jsave(spath("geometry-v2.json"), GEO)
+        jsave(spath("geometry-v3.json"), GEO)
     return g
 
 
@@ -533,6 +670,21 @@ def gguf_parts(first):
     return ["%s-%05d-of-%s.gguf" % (m.group(1), i, m.group(3)) for i in range(1, int(m.group(3)) + 1)] if m else [first]
 
 
+def files_signature(path, parts=None):
+    """What the files of a model folder look like now (name, size, time): the cached geometry
+    holds only while they do. A folder is read while it is still downloading too."""
+    out = []
+    names = [os.path.join(path, f) for f in os.listdir(path)
+             if f == "config.json" or f.endswith(".safetensors") or f.startswith("experts-")]
+    for p in sorted(names) + list(parts or []):
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        out.append([os.path.basename(p), st.st_size, st.st_mtime_ns])
+    return out
+
+
 def local_geometry(path):
     """The same for a model folder on this disk: its shards, a linked GGUF, or the expert
     container next to the shards (Qwen3.8's experts-<format>, the one the gateway uses when it
@@ -545,10 +697,11 @@ def local_geometry(path):
         if gone:
             raise ValueError("manca il GGUF: %s" % gone[0])
     key = "local:" + path
+    sig = files_signature(path, parts)
     with _glock:
-        if key in GEO:
+        if key in GEO and GEO[key].get("files") == sig:
             return GEO[key]
-    g = {"source": "local"}
+    g = {"source": "local", "files": sig}
     g.update(geo_from_config(jload(os.path.join(path, "config.json"), {})))
     if parts:
         gg = gguf_geometry([(p, os.path.getsize(p), None) for p in parts])
@@ -617,6 +770,29 @@ def usable_ram():
     return max(0.0, (MACHINE.get("ram_total_gb") or 0) * GB * 0.9 - 2 * GB)
 
 
+def gpu_estimate(g, family, cards, bench):
+    """Decode on the dedicated cards, as `coli setup` estimates it (model_fit.estimate): the
+    card's bandwidth from its name, the RAM's measured here, CUDA for an NVIDIA card where the
+    engine has it, else Vulkan. None without the figures."""
+    k, e = g.get("k"), g.get("E")
+    if not (k and e and g.get("experts") is not None):
+        return None
+    resident, dense = held(g, family)
+    arch = g.get("arch") or ""
+    entry = type("Geometry", (), {"family": family, "modality": "text", "tpf": 0,
+                                  "cost": "inkling2" if arch.startswith("inkling2") or (family == "inkling" and e in (128, 384)) else "",
+                                  "resident_gb": resident / GB, "experts_gb": g["experts"] / GB, "dense_read_gb": dense / GB,
+                                  "active_gb": (dense + g["experts"] * k / e) / GB, "layers": g.get("layers") or 48})()
+    nvidia = all("nvidia" in ((c.get("vendor") or "") + (c.get("name") or "")).lower() for c in cards)
+    backend = "cuda" if nvidia and family in setup_flow.CUDA_ENGINES else "vulkan"
+    fit = {"ram": (MACHINE.get("ram_total_gb") or 0) * GB, "ram_gbs": bench.get("ram_bw_gbs"), "integrated": None,
+           "disk": None, "disk_gbs": bench.get("disk_gbs"),
+           "cards": [{"name": c.get("name"), "vram": (c.get("vram_gb") or 0) * GB,
+                      "gbs": model_fit.card_gbs(c.get("name"), (c.get("vram_gb") or 0) * GB)} for c in cards]}
+    est = model_fit.estimate(entry, fit, backend)
+    return est["tok_s"] if est.get("tier") in ("gpu", "hybrid", "ssd") else None
+
+
 def tiers_for(g, disk_bytes, ram_min_gb=0, have=False, family="", mtp=None, accel=True):
     """The three ways a model can run here, each with fits / why / speed estimate. `have`:
     already on this disk, so the download size does not matter. `accel`: its engine has a GPU
@@ -634,25 +810,51 @@ def tiers_for(g, disk_bytes, ram_min_gb=0, have=False, family="", mtp=None, acce
     oh = overhead_s(g)
     full = round(gain / (b / bw + oh), 1) if b and bw else None
     out = {}
+    # Apple Silicon: what was measured there (APPLE_MEASURED), not the RAM's bandwidth alone: the CPU
+    # computes slower than the RAM reads, and Metal (qwen38) decodes i-quants slower than K-quants
+    apple = any(x.get("vendor") == "Apple" and x.get("kind") != "discrete" for x in MACHINE.get("gpus") or [])
+    mac_cpu = apple_estimate(g, family, "cpu", bench) if apple and full else None
+    mac_gpu = apple_estimate(g, family, "gpu", bench) if apple and full and family in METAL_FAMILIES else None
+    mac_basis = {"k": APPLE_MEASURED["gpu"]["k"][0], "iq": APPLE_MEASURED["gpu"]["iq"][0],
+                 "cpu_k": APPLE_MEASURED["cpu"]["k"][0], "cpu_iq": APPLE_MEASURED["cpu"]["iq"][0],
+                 "iq_share": round(min(1.0, (g.get("sizes") or {}).get("experts_iq", 0) / g["experts"]) if g.get("experts") else 0, 2)}
+    if mac_cpu:
+        full_cpu = min(full, mac_cpu)
+    else:
+        full_cpu = full
     fits_ram = total <= ram
     out["ram"] = {"fits": fits_ram, "need_gb": round(total / GB, 1),
                   "why": ("tutto in RAM: %.0f GB su %.0f utili" % (total / GB, ram / GB) if fits_ram
                           else "servono %.0f GB, la RAM utile è %.0f GB" % (total / GB, ram / GB)),
-                  "est": full if fits_ram else None}
+                  "est": full_cpu if fits_ram else None}
+    if mac_cpu and fits_ram:
+        out["ram"]["apple"] = dict(mac_basis, path="cpu")
     gpus = MACHINE.get("gpus") or []
     if gpus:
         disc = [x for x in gpus if x["kind"] == "discrete"]
         name = gpus[0]["name"] + (" ×%d" % len(disc) if len(disc) > 1 else "")
         vram = sum(x.get("vram_gb") or 0 for x in disc) * GB
         cap = ram + vram
+        apple = not disc and any(x.get("vendor") == "Apple" for x in gpus)
         fits = total <= cap
-        t = {"fits": fits, "need_gb": round(total / GB, 1), "gpu": name, "est": None,
-             "est_note": "su GPU dedicata la velocità si misura al primo uso" if disc else None,
+        est_gpu = gpu_estimate(g, family, disc, bench) if (disc and fits and accel) else None
+        t = {"fits": fits, "need_gb": round(total / GB, 1), "gpu": name, "est": est_gpu,
+             "est_note": (None if est_gpu else "su GPU dedicata la velocità si misura al primo uso") if disc else None,
              "why": (("%s: GPU integrata, usa la stessa RAM (%.0f GB utili)" % (name, ram / GB) if not disc
                       else "%.0f GB di VRAM + %.0f GB di RAM" % (vram / GB, ram / GB)) if fits
-                     else "servono %.0f GB, VRAM + RAM fanno %.0f GB" % (total / GB, cap / GB))}
+                     else "servono %.0f GB, VRAM + RAM fanno %.0f GB" % (total / GB, cap / GB) if disc
+                     else "servono %.0f GB, la RAM utile è %.0f GB" % (total / GB, ram / GB))}
         if not accel:
             t.update(fits=False, est_note=None, why="il motore %s gira solo sulla CPU" % (family or "di questo modello"))
+        elif apple:   # Metal, memoria unificata: solo i motori che hanno un percorso Metal
+            if family not in METAL_FAMILIES:
+                t.update(fits=False, est_note=None,
+                         why="su Mac il motore %s gira solo sulla CPU (Metal: solo qwen38)" % (family or "di questo modello"))
+            elif fits:
+                t.update(why="%s: Metal, memoria unificata (%.0f GB utili)" % (name, ram / GB),
+                         est=mac_gpu, est_note=None if mac_gpu else "su Metal la velocità si misura al primo uso")
+                if mac_gpu:
+                    t["apple"] = dict(mac_basis, path="gpu")
         elif not disc and family in setup_flow.VULKAN_IGPU_MEASURED:
             ratio = IGPU_RATIO.get(family) if IGPU_NAME in (name or "") else None
             if ratio and fits and full:
@@ -677,6 +879,9 @@ def tiers_for(g, disk_bytes, ram_min_gb=0, have=False, family="", mtp=None, acce
                           if fits_ssd else "entra già tutto in RAM" if fits_ram
                           else "la parte densa (%.0f GB) non entra nella RAM utile" % (resident / GB)),
                   "est_lo": lo, "est_hi": full if fits_ssd else None}
+    if fits_ssd and (mac_gpu or mac_cpu):   # all cached: as in RAM, on Metal where the engine has it
+        hi = mac_gpu or min(full, mac_cpu)
+        out["ssd"].update(est_hi=hi, est_lo=min(lo, hi) if lo else None, apple=dict(mac_basis, path="gpu" if mac_gpu else "cpu"))
     out["mtp"] = gain if gain > 1 else None
     out["disk_ok"] = have or (MACHINE.get("disk_free_gb") or 0) * GB >= disk_bytes * 1.02 + 2 * GB
     if not out["disk_ok"]:
@@ -940,8 +1145,8 @@ def _gguf_parse(buf):
         name = rstr()
         for _ in range(rd("<I")):
             rd("<Q")
-        rd("<I")
-        tensors.append((name, rd("<Q")))
+        typ = rd("<I")
+        tensors.append((name, rd("<Q"), typ))
     align = meta.get("general.alignment", 32)
     return meta, tensors, (o[0] + align - 1) // align * align
 
@@ -968,9 +1173,11 @@ def gguf_geometry(parts):
         meta0 = meta0 or meta
         offs = sorted(t[1] for t in tensors)
         ends = {o: (offs[i + 1] if i + 1 < len(offs) else size - start) for i, o in enumerate(offs)}
-        for name, off in tensors:
+        for name, off, typ in tensors:
             c = classify(name, gguf=True)
             sz[c] = sz.get(c, 0) + ends[off] - off
+            if c == "experts" and typ in GGML_IQ_TYPES:   # what Metal decodes slower (APPLE_MEASURED)
+                sz["experts_iq"] = sz.get("experts_iq", 0) + ends[off] - off
     meta0 = meta0 or {}
     arch = meta0.get("general.architecture", "")
     g = {"source": "gguf", "arch": arch, "layers": meta0.get(arch + ".block_count"),
@@ -1027,7 +1234,7 @@ def gguf_files(repo):
 
 # ------------------------------------------------------------------ jobs: download, import, switch
 JOBS = {}
-_jlock = threading.Lock()
+_jlock = threading.RLock()   # download_job makes a job while it holds it
 
 
 class Cancelled(BaseException):
@@ -1035,12 +1242,23 @@ class Cancelled(BaseException):
 
 
 def new_job(kind, title, **kw):
-    jid = "%x" % int(time.time() * 1000)
+    jid = uuid.uuid4().hex
     job = {"id": jid, "kind": kind, "title": title, "state": "queued", "done": 0, "total": 0, "rate": 0, "eta": None,
            "msg": "", "started": time.time(), "cancel": False, **kw}
     with _jlock:
         JOBS[jid] = job
     return job
+
+
+def download_job(title, dest, **kw):
+    """(job, new): the download already running to `dest`, or a new one. Two starts of one
+    model (two tabs, or the Models page left and opened again) appended to one .part
+    (#3425)."""
+    with _jlock:
+        for j in JOBS.values():
+            if j.get("kind") == "download" and j.get("dest") == dest and j["state"] in ("queued", "downloading", "installing"):
+                return j, False
+        return new_job("download", title, dest=dest, **kw), True
 
 
 def job_view(j):
@@ -1067,11 +1285,15 @@ def run_download(job, repo, revision, files, dest, after=None):
                 raise Cancelled()
             now = time.time()
             job["done"], job["file"] = ev["done"], ev["file"]
+            # `done` includes bytes already on disk. `fresh` is this run only,
+            # so a resume does not report the whole model as one second of speed.
+            fresh = ev.get("fresh", ev["done"])
             if now - mark[0] >= 1.0:
-                rate = (ev["done"] - mark[1]) / (now - mark[0])
+                gained = max(0, fresh - mark[1])
+                rate = gained / (now - mark[0])
                 job["rate"] = rate if not job["rate"] else 0.7 * job["rate"] + 0.3 * rate
                 job["eta"] = (total - ev["done"]) / job["rate"] if job["rate"] > 0 else None
-                mark[0], mark[1] = now, ev["done"]
+                mark[0], mark[1] = now, fresh
         setup_download.download_repo(repo, revision, dest, files, token=setup_download.hf_token(), progress=progress)
         job["done"] = total
         if after:
@@ -1088,7 +1310,9 @@ def run_download(job, repo, revision, files, dest, after=None):
 def start_catalog_download(model_id):
     e = setup_catalog.by_id(model_id)
     dest = os.path.join(roots()[0], e.id)
-    job = new_job("download", e.name, repo=e.repo, dest=dest)
+    job, fresh = download_job(e.name, dest, repo=e.repo)
+    if not fresh:
+        return job
 
     def go():
         try:
@@ -1103,7 +1327,7 @@ def start_catalog_download(model_id):
                 if os.path.exists(os.path.join(dest, creates)):
                     continue
                 r = subprocess.run([sys.executable, os.path.join(COLI_DIR, "tools", tool + ".py"), dest],
-                                   capture_output=True, text=True)
+                                   capture_output=True, text=True, stdin=subprocess.DEVNULL)
                 if r.returncode:
                     raise RuntimeError("tools/%s.py: %s" % (tool, (r.stderr or r.stdout)[-300:]))
         run_download(job, e.repo, e.revision, files, dest, after)
@@ -1124,11 +1348,14 @@ def start_gguf_download(repo, stem):
     name = slug(re.sub(r"-gguf$", "", repo.split("/")[-1], flags=re.I) + "-" + v["quant"])
     root = roots()[0]
     dest, out = os.path.join(root, "gguf", name), os.path.join(root, name)
-    job = new_job("download", "%s %s" % (repo.split("/")[-1], v["quant"]), repo=repo, dest=out)
+    job, fresh = download_job("%s %s" % (repo.split("/")[-1], v["quant"]), out, repo=repo)
+    if not fresh:
+        return job
 
     def after(j):
-        r = subprocess.run([sys.executable, os.path.join(COLI_DIR, "coli"), "import", os.path.join(dest, v["files"][0]["path"]),
-                            "--out", out, "--mode", "link"], capture_output=True, text=True, cwd=COLI_DIR)
+        r = subprocess.run([sys.executable, COLI, "import", os.path.join(dest, v["files"][0]["path"]),
+                            "--out", out, "--mode", "link"], capture_output=True, text=True, cwd=COLI_DIR,
+                           stdin=subprocess.DEVNULL)
         if r.returncode:
             raise RuntimeError("coli import: %s" % (r.stderr or r.stdout)[-400:])
         j["msg"] = "importato in %s" % out
@@ -1138,6 +1365,17 @@ def start_gguf_download(repo, stem):
 
 def proc_children(pid):
     out = []
+    if not os.path.isdir("/proc/self"):   # macOS: ps
+        try:
+            rows = subprocess.run(["ps", "-axo", "pid=,ppid="], capture_output=True, text=True, timeout=5,
+                                  stdin=subprocess.DEVNULL).stdout.split("\n")
+        except (OSError, subprocess.SubprocessError):
+            return out
+        for row in rows:
+            f = row.split()
+            if len(f) == 2 and f[1] == str(pid):
+                out.append(int(f[0]))
+        return out
     for p in os.listdir("/proc"):
         if p.isdigit():
             try:
@@ -1150,17 +1388,21 @@ def proc_children(pid):
 
 
 def stop_gateway(p, job):
-    kids = proc_children(p["pid"])
+    kids = [k for k in proc_children(p["pid"]) if k != os.getpid()]   # under `coli web` this UI is one
     job.update(state="stopping", msg="fermo il server attuale")
     os.kill(p["pid"], signal.SIGTERM)
     for _ in range(60):
-        if not os.path.exists("/proc/%d" % p["pid"]):
+        try:
+            reaped, _ = os.waitpid(p["pid"], os.WNOHANG)
+        except ChildProcessError:
+            reaped = 0
+        if reaped == p["pid"] or not pid_exists(p["pid"]):
             break
         time.sleep(1)
     else:
         os.kill(p["pid"], signal.SIGKILL)
     for k in kids:                     # the engine, if the gateway left it behind
-        if os.path.exists("/proc/%d" % k):
+        if pid_exists(k):
             os.kill(k, signal.SIGTERM)
     _gw["at"] = 0
 
@@ -1202,27 +1444,35 @@ def switch_model(path, force=False, tier=None):
     folder and environment) with --model changed; `tier` ram or gpu also turns the GPU off or
     on. A model that does not start brings the previous one back."""
     path = os.path.realpath(path)
-    if not os.path.isdir(path) or not under_roots(path):
+    if not os.path.isdir(path):
         raise ValueError("cartella del modello non valida")
-    old = gateway_proc()
-    answering = False
-    try:
-        gw_json("/health", timeout=3)
-        answering = True
-    except urllib.error.HTTPError:
-        answering = True
-    except (OSError, ValueError):
-        pass
-    if answering and old and not old["coli"]:
-        raise RuntimeError("la porta %d è di un altro processo (%d): non lo tocco" % (CFG.port, old["pid"]))
-    if answering and not old:
-        raise RuntimeError("non trovo il processo di coli serve sulla porta %d su questa macchina: fermalo e "
-                           "riavvialo con coli serve --model %s" % (CFG.port, path))
-    if answering and not force and not gw_idle():
-        raise RuntimeError("il motore sta rispondendo a una richiesta: riprova quando ha finito")
     if not _switching.acquire(blocking=False):
         raise RuntimeError("sto già cambiando modello: aspetta che finisca")
-    job = new_job("switch", os.path.basename(path), dest=path)
+    try:
+        # The current gateway and its health must belong to this admitted
+        # operation, not a snapshot from before another switch completed.
+        if not under_roots(path):
+            raise ValueError("cartella del modello non valida")
+        old = gateway_proc()
+        answering = False
+        try:
+            gw_json("/health", timeout=3)
+            answering = True
+        except urllib.error.HTTPError:
+            answering = True
+        except (OSError, ValueError):
+            pass
+        if answering and old and not old["coli"]:
+            raise RuntimeError("la porta %d è di un altro processo (%d): non lo tocco" % (CFG.port, old["pid"]))
+        if answering and not old:
+            raise RuntimeError("non trovo il processo di coli serve sulla porta %d su questa macchina: fermalo e "
+                               "riavvialo con coli serve --model %s" % (CFG.port, path))
+        if answering and not force and not gw_idle():
+            raise RuntimeError("il motore sta rispondendo a una richiesta: riprova quando ha finito")
+        job = new_job("switch", os.path.basename(path), dest=path)
+    except BaseException:
+        _switching.release()
+        raise
 
     def go():
         try:
@@ -1234,34 +1484,41 @@ def switch_model(path, force=False, tier=None):
                 if not (os.path.exists(os.path.join(COLI_DIR, "Makefile")) and shutil.which("make")):
                     raise RuntimeError("manca il motore %s in %s" % (d.engine_artifact, COLI_DIR))
                 job.update(state="building", msg="compilo il motore %s (una volta sola)" % d.build_target)
-                r = subprocess.run(["make", "-j%d" % max(1, (os.cpu_count() or 2) // 2), d.build_target],
-                                   cwd=COLI_DIR, capture_output=True, text=True)
+                extra = ["METAL=1"] if DARWIN and d.build_target == "qwen38" and os.uname().machine == "arm64" else []
+                r = subprocess.run(["make", "-j%d" % max(1, (os.cpu_count() or 2) // 2), d.build_target] + extra,
+                                   cwd=COLI_DIR, capture_output=True, text=True, stdin=subprocess.DEVNULL)
                 if r.returncode or not os.path.exists(binary):
                     raise RuntimeError("make %s non riuscito: %s" % (d.build_target, (r.stderr or r.stdout)[-300:]))
             if old and old["coli"]:
-                argv, cwd, env = list(old["argv"]), old["cwd"], dict(old["env"])
+                argv, cwd, env = serve_argv(old["argv"]), old["cwd"], dict(old["env"])
                 at = argv.index("serve") + 1
                 argv = argv[:at] + ["--model", path] + _without(argv[at:], ("--model",))
             else:
-                argv = [sys.executable, os.path.join(COLI_DIR, "coli"), "serve", "--model", path,
+                argv = [sys.executable, COLI, "serve", "--model", path,
                         "--host", CFG.host, "--port", str(CFG.port)]
                 cwd, env = COLI_DIR, dict(os.environ)
             if tier == "ram":
                 argv = _without(argv, ("--gpu", "--vram")) + ["--gpu", "none"]
                 env["COLI_VULKAN"] = "0"
+                if DARWIN:
+                    env["COLI_METAL"] = "0"
             elif tier == "gpu":
                 argv = _without(argv, ("--gpu",)) if _argval(argv, "--gpu") == "none" else argv
-                for k in ("COLI_CUDA", "COLI_VULKAN"):
+                for k in ("COLI_CUDA", "COLI_VULKAN", "COLI_METAL"):
                     if env.get(k) == "0":
                         env.pop(k)
                 nvidia = any(x.get("vendor") == "NVIDIA" for x in MACHINE.get("gpus") or [])
                 if nvidia and env.get("COLI_CUDA") != "1" and not _argval(argv, "--gpu"):
                     argv += ["--gpu", "auto"]
             if old and old["coli"]:
+                if old["pid"] == os.getppid():
+                    LIFE["switching"] = True   # `coli web` started this UI: it stays while that stops
                 stop_gateway(old, job)
             log = spath("serve.log")
             job.update(state="starting", msg="avvio il nuovo modello")
             proc = launch(argv, cwd, env, log)
+            if LIFE["switching"]:
+                LIFE["pid"] = proc.pid
             try:
                 wait_up(proc, log, job)
             except RuntimeError as e:
@@ -1270,7 +1527,9 @@ def switch_model(path, force=False, tier=None):
                 if not (old and old["coli"]):
                     raise
                 job.update(state="starting", msg=str(e)[:400], note="non parte: riavvio il modello di prima")
-                back = launch(old["argv"], old["cwd"], old["env"], spath("serve-previous.log"))
+                back = launch(serve_argv(old["argv"]), old["cwd"], old["env"], spath("serve-previous.log"))
+                if LIFE["switching"]:
+                    LIFE["pid"] = back.pid
                 try:
                     wait_up(back, spath("serve-previous.log"), job)
                     job["note"] = "riavviato il modello di prima"
@@ -1283,8 +1542,14 @@ def switch_model(path, force=False, tier=None):
         except Exception as e:   # noqa: BLE001 - said on the page
             job.update(state="error", msg=str(e)[:400])
         finally:
+            LIFE["switching"] = False
             _switching.release()
-    threading.Thread(target=go, daemon=True).start()
+    try:
+        threading.Thread(target=go, daemon=True).start()
+    except BaseException as error:
+        job.update(state="error", msg=str(error)[:400])
+        _switching.release()
+        raise
     return job
 
 
@@ -1299,7 +1564,7 @@ def get(path, q):
         return 200, {"machine": MACHINE, "eta": CAL["eta"], "cal": CAL, "catalog": rows, "installed": inst,
                      "best": best_per_tier(rows + [r for r in inst if r.get("tiers")]),
                      "in_use": gateway_model_dir(), "in_use_tier": gateway_tier(), "roots": roots(),
-                     "can_switch": LINUX, "gguf_arches": sorted(gguf_arches())}
+                     "can_switch": LINUX or DARWIN, "gguf_arches": sorted(gguf_arches())}
     if path == "/models/search":
         return 200, {"q": q.get("q", ""), "results": hf_search(q.get("q", ""))}
     if path == "/models/files":

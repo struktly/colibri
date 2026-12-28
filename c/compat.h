@@ -147,6 +147,15 @@ static __thread DWORD compat_pread_lasterr __attribute__((unused));
  * handle may return before it is done, and is then waited for on an event that
  * belongs to this call -- the file handle itself is signalled by every thread's
  * completions. On a synchronous handle the event is set and never needed. */
+/* Cap each Windows ReadFile transfer to 16 MiB (4 KiB-aligned for O_DIRECT /
+ * FILE_FLAG_NO_BUFFERING). Single OVERLAPPED ReadFile transfers > 256 MiB
+ * (e.g. 883 MiB - 1.2 GiB embed/lm_head tensors) lock massive MDLs and wedge
+ * Realtek 2.5GbE RTL8125B RX DMA on shared chipset PCIe switches (AMD X670E
+ * Promontory21), whereas 16 MiB chunks sustain full ~5.1 GB/s NVMe throughput
+ * with zero NIC packet drops. */
+#ifndef COMPAT_WIN_READ_CHUNK
+#define COMPAT_WIN_READ_CHUNK (16u << 20)
+#endif
 static inline ssize_t compat_pread(int fd, void *buf, size_t n, off_t off){
     intptr_t osfh = _get_osfhandle(fd);
     if(osfh == -1 || osfh == -2){ errno = EBADF; return -1; }
@@ -156,7 +165,8 @@ static inline ssize_t compat_pread(int fd, void *buf, size_t n, off_t off){
     size_t total = 0;
     while(total < n){
         size_t chunk = n - total;
-        DWORD chunk32 = (chunk > 0x7FFFFFFF) ? 0x7FFFFFFF : (DWORD)chunk;
+        DWORD chunk32 = (chunk > COMPAT_WIN_READ_CHUNK) ? (DWORD)COMPAT_WIN_READ_CHUNK : (DWORD)chunk;
+        ResetEvent(done);
         OVERLAPPED ov = {0};
         ov.Offset     = (DWORD)( (off + (off_t)total)        & 0xFFFFFFFFULL);
         ov.OffsetHigh = (DWORD)(((off + (off_t)total) >> 32) & 0xFFFFFFFFULL);
@@ -537,7 +547,9 @@ static inline int coli_stdin_readable(void)
     DWORD avail = 0;
     if (ih == INVALID_HANDLE_VALUE) return 0;
     if (PeekNamedPipe(ih, NULL, 0, NULL, &avail, NULL)) return avail > 0;
-    return 0;   /* console/file: nessun poll non bloccante, meglio "niente" che bloccare */
+    /* A broken pipe (gateway closed stdin) fails PeekNamedPipe while POSIX select()
+     * reports readable so the caller observes EOF instead of stalling until end-of-turn. */
+    return GetLastError() == ERROR_BROKEN_PIPE ? 1 : 0;
 }
 #else
 static inline int coli_stdin_readable(void)
@@ -647,7 +659,7 @@ static inline void coli_print_launcher_help(const char *engine, const char *by_h
 
 /* --- RAM disponibile ADESSO, in GB, per tutte le piattaforme ---------------
  * "Disponibile" = recuperabile senza swap: MemAvailable su Linux; free +
- * inactive + purgeable su macOS; su Windows ullAvailPhys MA limitata da
+ * file-backed + purgeable su macOS; su Windows ullAvailPhys MA limitata da
  * ullAvailPageFile, il commit ancora concedibile: e' quello che decide se
  * il prossimo malloc riesce, e su una macchina con pagefile piccolo puo'
  * essere molto meno della RAM fisica libera.
@@ -660,6 +672,9 @@ static inline void coli_print_launcher_help(const char *engine, const char *by_h
  * 0 = non misurabile; e' il chiamante a decidere il fallback. */
 #ifdef __APPLE__
 #include <mach/mach.h>
+#include <sys/sysctl.h>
+#elif defined(__FreeBSD__)
+#include <sys/types.h>
 #include <sys/sysctl.h>
 #endif
 #include <unistd.h>
@@ -699,6 +714,21 @@ static inline int compat_cg_u64(const char *s, uint64_t *v){
     }
     if(!d || (*s && *s != '\n')) return 0;
     *v = x;
+    return 1;
+}
+/* parses an unsigned 64-bit integer, advancing *sp past digits and leading/trailing spaces */
+static inline int compat_cg_u64_field(const char **sp, uint64_t *v){
+    const char *s = *sp;
+    while(*s == ' ' || *s == '\t') s++;
+    uint64_t x = 0; int d = 0;
+    for(; *s >= '0' && *s <= '9'; s++, d++){
+        if(x > (UINT64_MAX - (uint64_t)(*s - '0')) / 10) return 0;
+        x = x * 10 + (uint64_t)(*s - '0');
+    }
+    if(!d) return 0;
+    while(*s == ' ' || *s == '\t') s++;
+    *v = x;
+    *sp = s;
     return 1;
 }
 /* 1 when dir has both controls; *lim and *room (UINT64_MAX: none yet) keep the
@@ -788,6 +818,124 @@ static inline int compat_cgroup_room(const char *root, const char *proc_cgroup, 
     return 1;
 }
 
+/* --- the cgroup's CPU quota: bounds OpenMP team sizing in a container (#2914) ---
+ * In cgroup v2, cpu.max holds "<quota> <period>" or "max <period>".
+ * In cgroup v1, cpu.cfs_quota_us and cpu.cfs_period_us hold quota and period.
+ * When a quota is set, effective allowed cores = quota / period.
+ * Ancestor cgroups are walked from the member directory up to root, keeping the
+ * tightest (smallest) finite quota in cores. */
+static inline int compat_cg_cpu_pair(const char *dir, int v1, double *quota){
+    if(!v1){
+        /* v2: cpu.max contains "<quota> <period>" or "max <period>" */
+        char p[1400], buf[128];
+        snprintf(p, sizeof p, "%s/cpu.max", dir);
+        if(compat_cg_read(p, buf, sizeof buf) <= 0) return 0;
+        const char *s = buf;
+        while(*s == ' ' || *s == '\t') s++;
+        if(!strncmp(s, "max", 3)) return 1; /* explicitly unlimited */
+        uint64_t q = 0, per = 0;
+        if(!compat_cg_u64_field(&s, &q)) return 0;
+        if(!compat_cg_u64_field(&s, &per) || per == 0) return 0;
+        double cores = (double)q / (double)per;
+        if(cores > 0.0 && (*quota <= 0.0 || cores < *quota)) *quota = cores;
+        return 1;
+    } else {
+        /* v1: cpu.cfs_quota_us and cpu.cfs_period_us */
+        char p[1400], buf[64];
+        snprintf(p, sizeof p, "%s/cpu.cfs_quota_us", dir);
+        if(compat_cg_read(p, buf, sizeof buf) <= 0) return 0;
+        const char *s = buf;
+        while(*s == ' ' || *s == '\t') s++;
+        if(*s == '-' || !strncmp(s, "-1", 2)) return 1; /* -1: unlimited */
+        uint64_t q = 0, per = 0;
+        if(!compat_cg_u64(s, &q) || q == 0) return 0;
+        snprintf(p, sizeof p, "%s/cpu.cfs_period_us", dir);
+        if(compat_cg_read(p, buf, sizeof buf) <= 0) return 0;
+        s = buf;
+        while(*s == ' ' || *s == '\t') s++;
+        if(!compat_cg_u64(s, &per) || per == 0) return 0;
+        double cores = (double)q / (double)per;
+        if(cores > 0.0 && (*quota <= 0.0 || cores < *quota)) *quota = cores;
+        return 1;
+    }
+}
+
+static inline int compat_cg_cpu_walk(const char *root, const char *member, int v1, double *quota){
+    char dir[1300]; int seen = 0;
+    if(snprintf(dir, sizeof dir, "%s%s", root, member) >= (int)sizeof dir) return 0;
+    size_t base = strlen(root);
+    for(int i = 0; i < 64; i++){
+        seen |= compat_cg_cpu_pair(dir, v1, quota);
+        char *s = strrchr(dir + base, '/');
+        if(!s) break;
+        *s = 0;
+    }
+    return seen;
+}
+
+static inline int compat_cgroup_cpu_quota(const char *root, const char *proc_cgroup, double *quota){
+    char buf[8192], v2[1024] = "", v1[1024] = "";
+    int has2 = 0, has1 = 0;
+    double q = 0.0;
+    if(quota) *quota = 0.0;
+    if(compat_cg_read(proc_cgroup, buf, sizeof buf) <= 0) return 0;
+    for(char *ln = buf; ln && *ln; ){
+        char *nl = strchr(ln, '\n'); if(nl) *nl = 0;
+        char *c1 = strchr(ln, ':'), *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+        if(c2 && c2[1] == '/' && strlen(c2 + 1) < sizeof v2){
+            *c1 = *c2 = 0;
+            if(!strcmp(ln, "0") && !c1[1]){ strcpy(v2, c2 + 1); has2 = 1; }
+            for(const char *t = c1 + 1; *t; ){
+                size_t k = strcspn(t, ",");
+                if(k == 3 && !strncmp(t, "cpu", 3)){ strcpy(v1, c2 + 1); has1 = 1; }
+                t += k + (t[k] == ',');
+            }
+        }
+        ln = nl ? nl + 1 : NULL;
+    }
+    if((has2 && compat_cg_outside(v2)) || (has1 && compat_cg_outside(v1))) return 0;
+    if(!strcmp(v2, "/")) v2[0] = 0;
+    if(!strcmp(v1, "/")) v1[0] = 0;
+    char r1[256];
+    int ok = 0;
+    if(has2) ok = compat_cg_cpu_walk(root, v2, 0, &q);
+    if(!ok && has1){
+        if(snprintf(r1, sizeof r1, "%s/cpu", root) < (int)sizeof r1)
+            ok = compat_cg_cpu_walk(r1, v1, 1, &q);
+        if(!ok && snprintf(r1, sizeof r1, "%s/cpu,cpuacct", root) < (int)sizeof r1)
+            ok = compat_cg_cpu_walk(r1, v1, 1, &q);
+        if(!ok)
+            ok = compat_cg_cpu_walk(root, v1, 1, &q);
+    }
+    if(q <= 0.0) return 0;
+    if(quota) *quota = q;
+    return 1;
+}
+
+/* Returns the maximum safe OpenMP thread count under container cgroup CPU quota,
+ * or 0 if unconstrained / not measurable. Uses the floor of fractional quota
+ * (e.g. 7.65 -> 7) to avoid CFS quota throttling (#2914). COLIBRI_CGROUP_ROOT and
+ * COLIBRI_PROC_CGROUP point it at a fixture tree (tests/test_omp_tune.c); nothing
+ * else sets them. */
+static inline int compat_cgroup_cpu_limit(double *quota_out){
+    const char *root = getenv("COLIBRI_CGROUP_ROOT");
+    const char *proc = getenv("COLIBRI_PROC_CGROUP");
+#ifdef __linux__
+    if(!root) root = "/sys/fs/cgroup";
+    if(!proc) proc = "/proc/self/cgroup";
+#endif
+    if(root && proc){
+        double q = 0.0;
+        if(compat_cgroup_cpu_quota(root, proc, &q) && q > 0.0){
+            if(quota_out) *quota_out = q;
+            int t = (int)q;
+            return t >= 1 ? t : 1;
+        }
+    }
+    if(quota_out) *quota_out = 0.0;
+    return 0;
+}
+
 /* the machine's numbers (GB, 0 = not measured) bounded by a cgroup's limit and room (bytes) */
 static inline void compat_cg_bound(double *total, double *avail, uint64_t lim, uint64_t room){
     double l = lim / 1e9, r = room / 1e9;
@@ -800,9 +948,9 @@ static inline void compat_cg_bound(double *total, double *avail, uint64_t lim, u
  *
  * "Available" alone was consolidated here by #1375 because there were two
  * copies of it and one was wrong. "Total" is now in the same position: every
- * caller that wants it hand-rolls its own #ifdef ladder (telemetry.h uses
- * sysctl hw.memsize on macOS, olmoe.c uses sysconf(_SC_PHYS_PAGES), glm53.c
- * read /proc/meminfo unconditionally), and those definitions do not agree.
+ * caller that wants it hand-rolls its own #ifdef ladder (olmoe.c uses
+ * sysconf(_SC_PHYS_PAGES), glm53.c read /proc/meminfo unconditionally),
+ * and those definitions do not agree.
  * A budget computed from a total and an available that came from two
  * different definitions is not a budget, it is a coincidence.
  *
@@ -814,6 +962,20 @@ static inline void compat_cg_bound(double *total, double *avail, uint64_t lim, u
  * which takes a few more small reads.
  *
  * 0 means "not measurable" for either field; the caller decides the fallback. */
+#ifdef __FreeBSD__
+/* One numeric sysctl, by name. FreeBSD's page counters are 32-bit (vm.stats.vm.*)
+ * and hw.physmem is a 64-bit unsigned long: take either size, so a counter the
+ * kernel widens later still reads. 1 on success. */
+static inline int compat_sysctl_u64(const char *name, uint64_t *v){
+    unsigned char buf[8] = {0};
+    size_t len = sizeof buf;
+    if(sysctlbyname(name, buf, &len, NULL, 0) != 0) return 0;
+    if(len == 4){ uint32_t x; memcpy(&x, buf, 4); *v = x; return 1; }
+    if(len == 8){ uint64_t x; memcpy(&x, buf, 8); *v = x; return 1; }
+    return 0;
+}
+#endif
+
 static inline void compat_meminfo_gb(double *total_gb, double *avail_gb){
     double total = 0, avail = 0;
 #ifdef __APPLE__
@@ -821,9 +983,23 @@ static inline void compat_meminfo_gb(double *total_gb, double *avail_gb){
     if(sysctlbyname("hw.memsize", &memsize, &len, NULL, 0) == 0) total = (double)memsize / 1e9;
     mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
     vm_statistics64_data_t vm;
+    /* What macOS can take back without compressing or swapping: free pages,
+     * file-backed pages (clean ones can be dropped from either queue) and
+     * purgeable pages; physical memory less Activity Monitor's "Memory Used".
+     * Not inactive_count: that queue also holds anonymous pages, which can only
+     * be compressed or swapped, and it leaves out file pages still active
+     * (#1614, #2785). It can, not it will: the compressor is not modeled.
+     * The terms are vm_stat's: "Pages free" is free_count - speculative_count,
+     * "File-backed pages" external_page_count. Speculative (read-ahead) pages
+     * come out of free_count; whether external_page_count holds them depends on
+     * the macOS version (on 15.6 it does not), so they count once or not at all,
+     * never twice. The counts are in kernel pages, so vm_kernel_page_size (vm_stat's),
+     * not the process's (4 KiB under Rosetta on a 16 KiB kernel).
+     * resource_plan.darwin_available_bytes reads the same three vm_stat lines. */
     if(host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&vm, &cnt) == KERN_SUCCESS)
-        avail = ((double)vm.free_count + (double)vm.inactive_count + (double)vm.purgeable_count)
-                * (double)sysconf(_SC_PAGESIZE) / 1e9;
+        avail = ((double)vm.free_count - (double)vm.speculative_count
+                 + (double)vm.external_page_count + (double)vm.purgeable_count)
+                * (double)vm_kernel_page_size / 1e9;
 #elif defined(_WIN32)
     MEMORYSTATUSEX msx = {0};
     msx.dwLength = sizeof(msx);
@@ -833,6 +1009,20 @@ static inline void compat_meminfo_gb(double *total_gb, double *avail_gb){
         double commit = (double)msx.ullAvailPageFile / 1e9;
         avail = commit > 0 && commit < phys ? commit : phys;
     }
+#elif defined(__FreeBSD__)
+    /* FreeBSD has no /proc/meminfo (linprocfs is optional and rarely mounted), so
+     * this branch used to fall through to the Linux one and measure 0. The total is
+     * hw.physmem. Available, the counterpart of Linux's MemAvailable and of the
+     * macOS branch above, is free + inactive pages: inactive pages hold clean or
+     * cached data the kernel can reuse without writing anything. Left out, as
+     * MemAvailable leaves them out: the laundry queue (dirty pages that must be
+     * written back first) and ZFS's ARC (wired). */
+    uint64_t physmem = 0, free_pages = 0, inactive_pages = 0, page_size = 0;
+    if(compat_sysctl_u64("hw.physmem", &physmem)) total = (double)physmem / 1e9;
+    if(compat_sysctl_u64("vm.stats.vm.v_free_count", &free_pages)
+       && compat_sysctl_u64("vm.stats.vm.v_inactive_count", &inactive_pages)
+       && compat_sysctl_u64("vm.stats.vm.v_page_size", &page_size))
+        avail = ((double)free_pages + (double)inactive_pages) * (double)page_size / 1e9;
 #else
     FILE *f = fopen("/proc/meminfo", "r");
     if(f){
@@ -863,6 +1053,79 @@ static inline double compat_mem_available_gb(void){
     double avail = 0;
     compat_meminfo_gb(NULL, &avail);
     return avail;
+}
+
+/* --- the monotonic clock and the peak resident set, one definition for the engines ---
+ * Each engine had its own copy, and the copies of rss_gb had come to disagree: GiB in most,
+ * GB in DeepSeek V4.1 and MiMo, and GLM-5.3 divided macOS's bytes as if they were KB (a
+ * resident set a thousand times too large). ru_maxrss is in bytes on macOS and in KB on
+ * Linux and in the Windows shim above; the answer is GiB, as `resident` is everywhere else. */
+#include <time.h>
+#ifndef _WIN32
+#include <sys/resource.h>
+#endif
+static inline double compat_now_s(void){
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+static inline double compat_rss_gb(void){
+    struct rusage r; getrusage(RUSAGE_SELF, &r);
+#ifdef __APPLE__
+    return r.ru_maxrss / (1024.0 * 1024.0 * 1024.0);
+#else
+    return r.ru_maxrss / (1024.0 * 1024.0);
+#endif
+}
+
+/* Overflow-checked float buffer allocator shared by the engines (PR #25):
+ * rejects negative counts and byte-count wrap on hostile model headers. */
+static inline float *coli_falloc(int64_t n){
+    if(n < 0 || (uint64_t)n > SIZE_MAX / sizeof(float)){
+        fprintf(stderr, "falloc: n=%lld is out of range\n", (long long)n);
+        exit(1);
+    }
+    float *p = (float *)malloc((size_t)n * sizeof(float));
+    if(!p && n){
+        fprintf(stderr, "OOM allocating %lld floats\n", (long long)n);
+        exit(1);
+    }
+    return p;
+}
+
+/* COLI_LOGIT_DUMP=1: print each step's top-5 id:logit to stderr for backend
+ * exactness and prefix-reuse triage. Shared across all engines. */
+static inline void coli_logit_dump(const float *lo, int V){
+    static int dump = -1;
+    if(dump < 0) dump = getenv("COLI_LOGIT_DUMP") ? 1 : 0;
+    if(!dump) return;
+    int id[5] = {-1, -1, -1, -1, -1};
+    float v[5] = {-3e38f, -3e38f, -3e38f, -3e38f, -3e38f};
+    for(int t = 0; t < V; t++){
+        const float x = lo[t];
+        for(int k = 0; k < 5; k++) if(x > v[k]){
+            for(int j = 4; j > k; j--){ v[j] = v[j - 1]; id[j] = id[j - 1]; }
+            v[k] = x; id[k] = t; break;
+        }
+    }
+    fprintf(stderr, "[LOGITS]");
+    for(int k = 0; k < 5; k++) fprintf(stderr, " %d:%.6f", id[k], v[k]);
+    fprintf(stderr, "\n");
+}
+
+/* Per-request deterministic RNG (splitmix64 -> xorshift64*, #1698).
+ * Any 64-bit seed (including 0) maps to a non-zero state; returns uniform [0, 1). */
+static inline uint64_t coli_rng_seed(uint64_t seed) {
+    uint64_t z = seed + 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z ^= z >> 31;
+    return z ? z : 0x9E3779B97F4A7C15ULL;
+}
+static inline double coli_rng_u01(uint64_t *state) {
+    uint64_t x = *state;
+    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+    *state = x;
+    return (double)(x >> 11) * (1.0 / 9007199254740992.0);
 }
 
 
