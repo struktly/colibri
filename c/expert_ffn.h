@@ -35,9 +35,12 @@
  *
  * Header-only, all static, pure compute: no Model, no I/O, no allocation
  * beyond what the caller hands in. AVX2/FMA, AVX-VNNI or AVX512-VNNI where built,
- * with a scalar fallback that defines the numerics every SIMD path must
- * reproduce (f32 paths: same per-lane accumulation order; i8 paths: exact
- * integer sums, so identical by construction). */
+ * an SSE2 i8 kernel where AVX2+FMA are not, an AArch64 dotprod i8 kernel,
+ * with a scalar fallback that defines
+ * the numerics every SIMD path must reproduce (f32 paths: same per-lane
+ * accumulation order; i8 paths: exact integer sums and the same fmaf per lane
+ * and block, so identical by construction; the SSE2 one makes that fmaf in
+ * double, see its comment). */
 #ifndef COLI_EXPERT_FFN_H
 #define COLI_EXPERT_FFN_H
 
@@ -45,6 +48,7 @@
 #include <stddef.h>
 #include <string.h>
 #include <math.h>
+#include "fma_compat.h"
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
 #include <immintrin.h>
@@ -65,10 +69,33 @@ static inline size_t xf_row_bytes(int I) { return (size_t)I / 2; }
 static inline int    xf_groups(int I)    { return I / XF_BLOCK; }
 static inline int    xf_layout_ok(int I) { return I > 0 && (I % XF_BLOCK) == 0; }
 
+/* Blocks b..n-1 of a row through the scalar loop, in the layout of
+ * xf_repack_row_pairs_signed below: the blocks its SIMD paths do not take, or
+ * all of them without SIMD; tests/test_expert_ffn.c checks it on every host.
+ * src and dst may be identical (in-place), otherwise they may not overlap. */
+static inline void xf_repack_blocks_scalar(uint8_t *dst, const uint8_t *src, int b, int n) {
+    for (; b < n; b++) {
+        const uint8_t *s = src + (size_t)b * XF_BLOCK_BYTES;
+        uint8_t *d = dst + (size_t)b * XF_BLOCK_BYTES;
+        /* In-place output byte k can overwrite a pair needed by a later k.
+         * Preserve this one block; no expert-sized temporary is necessary. */
+        uint8_t saved[XF_BLOCK_BYTES];
+        if (d == s) { memcpy(saved, s, sizeof saved); s = saved; }
+        for (int k = 0; k < 32; k++) {
+            /* element k of the block: byte k/2, nibble k&1; element k+32: byte 16 + k/2 */
+            unsigned lo = (unsigned)(s[k >> 1]      >> ((k & 1) * 4)) & 0xF;
+            unsigned hi = (unsigned)(s[16 + (k >> 1)] >> ((k & 1) * 4)) & 0xF;
+            /* signed 4-bit -> v+8 is the nibble xor 8 */
+            d[k] = (uint8_t)((lo ^ 8u) | ((hi ^ 8u) << 4));
+        }
+    }
+}
+
 /* Repack one row from the "signed pairs" container layout (byte j = element
  * 2j in the low nibble, 2j+1 in the high nibble, two's-complement 4-bit — the
- * qwen36 converter's pack_int4) into planar unsigned. src and dst may not
- * overlap. I % 64 == 0. */
+ * qwen36 converter's pack_int4) into planar unsigned. src and dst may be
+ * identical (in-place), otherwise they may not overlap. I % 64 == 0.
+ * SIMD paths load each complete 32-byte block before storing it. */
 static inline void xf_repack_row_pairs_signed(uint8_t *dst, const uint8_t *src, int I) {
     int b = 0;
 #if defined(__AVX2__)
@@ -106,17 +133,7 @@ static inline void xf_repack_row_pairs_signed(uint8_t *dst, const uint8_t *src, 
         vst1q_u8(d + 16, veorq_u8(vzip2q_u8(even, odd), e8));
     }
 #endif
-    for (; b < I / XF_BLOCK; b++) {
-        const uint8_t *s = src + (size_t)b * XF_BLOCK_BYTES;
-        uint8_t *d = dst + (size_t)b * XF_BLOCK_BYTES;
-        for (int k = 0; k < 32; k++) {
-            /* element k of the block: byte k/2, nibble k&1; element k+32: byte 16 + k/2 */
-            unsigned lo = (unsigned)(s[k >> 1]      >> ((k & 1) * 4)) & 0xF;
-            unsigned hi = (unsigned)(s[16 + (k >> 1)] >> ((k & 1) * 4)) & 0xF;
-            /* signed 4-bit -> v+8 is the nibble xor 8 */
-            d[k] = (uint8_t)((lo ^ 8u) | ((hi ^ 8u) << 4));
-        }
-    }
+    xf_repack_blocks_scalar(dst, src, b, I / XF_BLOCK);
 }
 static inline void xf_repack_pairs_signed(uint8_t *dst, const uint8_t *src, int O, int I) {
     for (int o = 0; o < O; o++)
@@ -152,7 +169,12 @@ static inline float xf_act_i8(const float *x, int I, int8_t *xq, float *xsum) {
 /* f32: per block, 8 lanes l=0..7 accumulate elements l, l+8, ..., l+56 in
  * order with fma; the 8 lane sums are scaled by the block scale into 8 lane
  * accumulators; the row ends with the fixed 8->1 tree of xf_hsum8. The SIMD
- * paths reproduce exactly this. */
+ * paths reproduce exactly this. The fma is coli_fmaf (fma_compat.h): fmaf where
+ * the CPU fuses, the build the AVX2 path needs; without FMA (QWEN_EXPERT_ACT=f32,
+ * Qwen3.8's int4 experts) fmaf is glibc's software emulation, one call an
+ * element, where coli_fmaf rounds the exact double sum (#2606): Qwen3.6 with
+ * QWEN_EXPERT_ACT=f32 built for Sandy Bridge, glibc's fmaf in software, 0.59 ->
+ * 2.9 tok/s. There xf_dot_f32_dbl_rows below makes those operations in vectors. */
 static inline float xf_hsum8_scalar(const float *l) {
     float a0 = l[0] + l[4], a1 = l[1] + l[5], a2 = l[2] + l[6], a3 = l[3] + l[7];
     float b0 = a0 + a2, b1 = a1 + a3;
@@ -166,9 +188,9 @@ static inline float xf_dot_f32_ref(const uint8_t *w, const float *sc, const floa
         float lane[8] = {0, 0, 0, 0, 0, 0, 0, 0};
         for (int i = 0; i < XF_BLOCK; i++) {
             int v = (i < 32 ? (blk[i] & 0xF) : (blk[i - 32] >> 4)) - 8;
-            lane[i & 7] = fmaf((float)v, xb[i], lane[i & 7]);
+            lane[i & 7] = coli_fmaf((float)v, xb[i], lane[i & 7]);
         }
-        for (int l = 0; l < 8; l++) acc[l] = fmaf(lane[l], sc[g], acc[l]);
+        for (int l = 0; l < 8; l++) acc[l] = coli_fmaf(lane[l], sc[g], acc[l]);
     }
     return xf_hsum8_scalar(acc);
 }
@@ -187,8 +209,8 @@ static inline float xf_dot_i8_ref(const uint8_t *w, const float *sc, const int8_
             lane[k >> 2] += (int32_t)(blk[k] & 0xF) * xb[k];
             lane[k >> 2] += (int32_t)(blk[k] >> 4)  * xb[k + 32];
         }
-        for (int l = 0; l < 8; l++) acc[l] = fmaf((float)lane[l], sc[g], acc[l]);
-        corr = fmaf(sc[g], xsum[g], corr);
+        for (int l = 0; l < 8; l++) acc[l] = coli_fmaf_exact((float)lane[l], sc[g], acc[l]);   /* fmaf's bits, inline without FMA */
+        corr = coli_fmaf_exact(sc[g], xsum[g], corr);
     }
     return (xf_hsum8_scalar(acc) - 8.f * corr) * sx;
 }
@@ -269,11 +291,403 @@ static inline float xf_dot_i8_avx2(const uint8_t *w, const float *sc, const int8
 }
 #endif /* AVX2 */
 
+#if !defined(XF_HAVE_AVX2) && defined(__ARM_NEON) && defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+#define XF_HAVE_NEON_DOT 1
+/* i8 row dot with SDOT (Apple silicon, Armv8.2+ dotprod). A nibble (<= 15) is
+ * a valid int8, so vdotq_s32 of nibbles and activations gives the reference's
+ * integer lane sums exactly: lanes 0-3 from bytes 0..15 (elements 4l..4l+3
+ * and 32+4l..32+4l+3), lanes 4-7 from bytes 16..31. The f32 part is the
+ * reference's per-lane fma, its correction and its 8->1 tree, in the same
+ * order, so the result is the same bits as xf_dot_i8_ref. */
+static inline float xf_dot_i8_neon(const uint8_t *w, const float *sc, const int8_t *xq, const float *xsum, float sx, int I) {
+    const uint8x16_t m4 = vdupq_n_u8(0x0F);
+    const int32x4_t z = vdupq_n_s32(0);
+    float32x4_t acc0 = vdupq_n_f32(0.f), acc1 = vdupq_n_f32(0.f);
+    int ng = I / XF_BLOCK, g = 0;
+    for (; g < ng; g++) {
+        const uint8_t *blk = w + (size_t)g * XF_BLOCK_BYTES;
+        const int8_t *xb = xq + g * XF_BLOCK;
+        uint8x16_t b0 = vld1q_u8(blk), b1 = vld1q_u8(blk + 16);
+        int8x16_t lo0 = vreinterpretq_s8_u8(vandq_u8(b0, m4)), hi0 = vreinterpretq_s8_u8(vshrq_n_u8(b0, 4));
+        int8x16_t lo1 = vreinterpretq_s8_u8(vandq_u8(b1, m4)), hi1 = vreinterpretq_s8_u8(vshrq_n_u8(b1, 4));
+        int32x4_t d0 = vdotq_s32(vdotq_s32(z, lo0, vld1q_s8(xb)),      hi0, vld1q_s8(xb + 32));
+        int32x4_t d1 = vdotq_s32(vdotq_s32(z, lo1, vld1q_s8(xb + 16)), hi1, vld1q_s8(xb + 48));
+        float32x4_t s = vdupq_n_f32(sc[g]);
+        acc0 = vfmaq_f32(acc0, vcvtq_f32_s32(d0), s);
+        acc1 = vfmaq_f32(acc1, vcvtq_f32_s32(d1), s);
+    }
+    /* corr = sum_g sc[g]*xsum[g] in the scalar reference's order (sequential fma) */
+    float c = 0.f;
+    for (g = 0; g < ng; g++) c = fmaf(sc[g], xsum[g], c);
+    float32x4_t a = vaddq_f32(acc0, acc1);                         /* l+l+4 */
+    float32x2_t b = vadd_f32(vget_low_f32(a), vget_high_f32(a));   /* (0+4)+(2+6), (1+5)+(3+7) */
+    float h = vget_lane_f32(b, 0) + vget_lane_f32(b, 1);
+    return (h - 8.f * c) * sx;
+}
+#endif /* NEON dotprod */
+
+/* ---- SSE2 i8 kernel (PMADDWD, exact fmaf emulation) -----------------------
+ * Builds without AVX2+FMA on x86-64 (no -mavx2 -mfma: Ivy Bridge, Sandy Bridge, a
+ * plain -march=x86-64): the numbers of xf_dot_i8_ref, bit for bit, at SSE2.
+ *
+ * The integer part. A block's nibbles are widened to int16 (0..15) and meet the
+ * activations through PMADDWD, int16 x int16 pairs summed into int32. The int8
+ * activations are widened by unpacking them into the HIGH byte of each int16
+ * (x << 8, no sign-extension instruction); every product is then 256 times the
+ * true one, so the 4-element lane sums come out x256 and one arithmetic shift
+ * by 8 is exact. Worst case |x| = 128: 15 * 32768 per product, 8 per lane,
+ * 3.9e6 < 2^31. A lane l = 0..7 sums elements 4l..4l+3 and 32+4l..32+4l+3 of the
+ * block, as in xf_dot_i8_ref.
+ *
+ * The float part. The reference ends every lane of every block with
+ * fmaf(lane, sc, acc): a correctly rounded float result of lane*sc + acc, which
+ * without hardware FMA is a libm call that spends most of the row's time in
+ * fenv. Here it is made exactly, two lanes to an SSE register, in double:
+ *   - lane*sc is exact in a double (|lane| < 2^14, sc has 24 bits: 38 bits);
+ *   - s = p + acc and the exact error e of that sum (Knuth's TwoSum);
+ *   - the exact sum p + acc is rounded TO ODD at double precision, which is
+ *     s itself if e == 0, else the neighbour of the exact value that has an odd
+ *     last bit: s | 1 when e has the sign of s (the exact value is farther from
+ *     zero than s), (s - 1) | 1 when it is nearer (integers on the bit patterns);
+ *   - rounding to odd at 53 bits and then to nearest-even at 24 is the
+ *     correctly rounded float result (Boldo and Melquiond, Theorem 3: at least
+ *     two extra precision bits and two extra bits below the smallest float
+ *     subnormal). Both a float*float product (at most 48 significant bits) and
+ *     the TwoSum residual fit exactly in double, without double overflow or
+ *     underflow. This includes the correction product sc*xsum, not just lanes.
+ *     The result is the one fmaf returns, subnormal results and ties included.
+ * Between blocks the accumulators stay doubles holding exact float values. The
+ * order of every operation is the reference's: eight lane accumulators, the
+ * correction sum_g fmaf(sc, xsum, .) in block order, xf_hsum8_scalar's tree,
+ * (hsum - 8 corr) * sx. Only a non-finite sc or xsum can differ (the NaN payload
+ * and sign, not that the result is a NaN); real scales and sums are finite.
+ * No hardware FMA, no -ffast-math, no libm call. Needs round-to-nearest with
+ * gradual underflow; dispatch falls back for other MXCSR modes. Do not select
+ * this emulation when the compiler can contract its TwoSum operations into FMA.
+ * See Boldo and Melquiond, doi:10.1109/TC.2007.70819. */
+#if !defined(XF_HAVE_AVX2) && !defined(__FMA__) && !defined(__FAST_MATH__) && defined(__SSE2__) && (defined(__x86_64__) || defined(__SSE2_MATH__))
+#define XF_HAVE_SSE2_INT16 1
+
+/* fmaf(a, b, c) in both lanes: p = a*b EXACT in double (the caller's guarantee),
+ * c a float held in a double; the result is the float fmaf returns, held in a double */
+static inline __m128d xf_fmaf2_sse2(__m128d p, __m128d c) {
+    const __m128d sign = _mm_set1_pd(-0.0);
+    __m128d s  = _mm_add_pd(p, c);
+    __m128d bb = _mm_sub_pd(s, p);
+    __m128d e  = _mm_add_pd(_mm_sub_pd(p, _mm_sub_pd(s, bb)), _mm_sub_pd(c, bb));
+    __m128i m  = _mm_castpd_si128(_mm_cmplt_pd(_mm_setzero_pd(), _mm_andnot_pd(sign, e)));    /* |e| > 0 (false for NaN) */
+    __m128i nearer = _mm_srai_epi32(_mm_castpd_si128(_mm_xor_pd(e, s)), 31);                  /* sign(e) != sign(s), high dwords */
+    nearer = _mm_shuffle_epi32(nearer, _MM_SHUFFLE(3, 3, 1, 1));
+    __m128i si = _mm_add_epi64(_mm_castpd_si128(s), _mm_and_si128(nearer, m));                /* s - 1 when nearer and inexact */
+    si = _mm_or_si128(si, _mm_and_si128(m, _mm_set_epi32(0, 1, 0, 1)));                       /* | 1 when inexact */
+    return _mm_cvtps_pd(_mm_cvtpd_ps(_mm_castsi128_pd(si)));
+}
+
+/* x[0..7] of an activation block as int16, each in the high byte: x * 256 */
+static inline __m128i xf_x8_hi_sse2(const int8_t *p) {
+    return _mm_unpacklo_epi8(_mm_setzero_si128(), _mm_loadl_epi64((const __m128i *)p));
+}
+/* eight int32 lane sums of a block from the pair sums (times 256) of its four 8-byte groups */
+static inline void xf_lanes_sse2(__m128i q0, __m128i q1, __m128i q2, __m128i q3, __m128i *l03, __m128i *l47) {
+    __m128 a = _mm_castsi128_ps(q0), b = _mm_castsi128_ps(q1), c = _mm_castsi128_ps(q2), d = _mm_castsi128_ps(q3);
+    *l03 = _mm_srai_epi32(_mm_add_epi32(_mm_castps_si128(_mm_shuffle_ps(a, b, _MM_SHUFFLE(2, 0, 2, 0))),
+                                        _mm_castps_si128(_mm_shuffle_ps(a, b, _MM_SHUFFLE(3, 1, 3, 1)))), 8);
+    *l47 = _mm_srai_epi32(_mm_add_epi32(_mm_castps_si128(_mm_shuffle_ps(c, d, _MM_SHUFFLE(2, 0, 2, 0))),
+                                        _mm_castps_si128(_mm_shuffle_ps(c, d, _MM_SHUFFLE(3, 1, 3, 1)))), 8);
+}
+
+static inline float xf_dot_i8_sse2_int16(const uint8_t *w, const float *sc, const int8_t *xq, const float *xsum, float sx, int I) {
+    const int ng = I / XF_BLOCK;
+    const __m128i m4 = _mm_set1_epi8(0x0F), zero = _mm_setzero_si128();
+    __m128d a01 = _mm_setzero_pd(), a23 = a01, a45 = a01, a67 = a01, cr = a01;   /* lanes 0..7 and the correction */
+
+    for (int g = 0; g < ng; g++) {
+        const uint8_t *blk = w + (size_t)g * XF_BLOCK_BYTES;
+        const int8_t *xb = xq + (size_t)g * XF_BLOCK;
+        const __m128i b0 = _mm_loadu_si128((const __m128i *)blk), b1 = _mm_loadu_si128((const __m128i *)(blk + 16));
+        const __m128i lo0 = _mm_and_si128(b0, m4), lo1 = _mm_and_si128(b1, m4);                       /* elements 0..15, 16..31 */
+        const __m128i hi0 = _mm_and_si128(_mm_srli_epi16(b0, 4), m4), hi1 = _mm_and_si128(_mm_srli_epi16(b1, 4), m4);   /* 32..47, 48..63 */
+        __m128i q0 = _mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi8(lo0, zero), xf_x8_hi_sse2(xb)),
+                                   _mm_madd_epi16(_mm_unpacklo_epi8(hi0, zero), xf_x8_hi_sse2(xb + 32)));
+        __m128i q1 = _mm_add_epi32(_mm_madd_epi16(_mm_unpackhi_epi8(lo0, zero), xf_x8_hi_sse2(xb + 8)),
+                                   _mm_madd_epi16(_mm_unpackhi_epi8(hi0, zero), xf_x8_hi_sse2(xb + 40)));
+        __m128i q2 = _mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi8(lo1, zero), xf_x8_hi_sse2(xb + 16)),
+                                   _mm_madd_epi16(_mm_unpacklo_epi8(hi1, zero), xf_x8_hi_sse2(xb + 48)));
+        __m128i q3 = _mm_add_epi32(_mm_madd_epi16(_mm_unpackhi_epi8(lo1, zero), xf_x8_hi_sse2(xb + 24)),
+                                   _mm_madd_epi16(_mm_unpackhi_epi8(hi1, zero), xf_x8_hi_sse2(xb + 56)));
+        __m128i l03, l47;
+        xf_lanes_sse2(q0, q1, q2, q3, &l03, &l47);
+
+        const __m128d s = _mm_set1_pd((double)sc[g]);
+        a01 = xf_fmaf2_sse2(_mm_mul_pd(_mm_cvtepi32_pd(l03), s), a01);
+        a23 = xf_fmaf2_sse2(_mm_mul_pd(_mm_cvtepi32_pd(_mm_shuffle_epi32(l03, _MM_SHUFFLE(1, 0, 3, 2))), s), a23);
+        a45 = xf_fmaf2_sse2(_mm_mul_pd(_mm_cvtepi32_pd(l47), s), a45);
+        a67 = xf_fmaf2_sse2(_mm_mul_pd(_mm_cvtepi32_pd(_mm_shuffle_epi32(l47, _MM_SHUFFLE(1, 0, 3, 2))), s), a67);
+        cr  = xf_fmaf2_sse2(_mm_mul_pd(s, _mm_set1_pd((double)xsum[g])), cr);
+    }
+    float acc[8];
+    _mm_storeu_ps(acc,     _mm_movelh_ps(_mm_cvtpd_ps(a01), _mm_cvtpd_ps(a23)));
+    _mm_storeu_ps(acc + 4, _mm_movelh_ps(_mm_cvtpd_ps(a45), _mm_cvtpd_ps(a67)));
+    return (xf_hsum8_scalar(acc) - 8.f * _mm_cvtss_f32(_mm_cvtpd_ps(cr))) * sx;
+}
+#endif /* SSE2 i8 */
+
+/* ---- AVX i8 kernel (no AVX2, no FMA: Sandy Bridge, Ivy Bridge) --------------
+ * The SSE2 kernel's numbers, which are xf_dot_i8_ref's, where the build has AVX
+ * and SSSE3 but not AVX2+FMA. Three things differ from the SSE2 kernel, none in
+ * the result:
+ *   - a block's 8 lane sums come from PMADDUBSW + PMADDWD on its two 16-byte
+ *     halves (a pair sum is at most 2 * 15 * 128 = 3840, inside int16), exact as
+ *     any integer path is;
+ *   - the emulated fmaf holds four lanes in a 256-bit double register, and takes
+ *     the short way where it is safe: the double sum s rounded to float IS the
+ *     correctly rounded fmaf unless s lies exactly on the midpoint of two floats
+ *     (rounding to double is monotone, so the exact sum and s are on the same
+ *     side of every midpoint that s is not). A float midpoint held in a double
+ *     has its low 28 mantissa bits zero, among the normal floats and among the
+ *     subnormal ones (there more than 28), so a lane with those bits zero is
+ *     suspect and its block is redone by xf_fmaf4_avx, the SSE2 kernel's TwoSum
+ *     and rounding to odd in four lanes. On real rows about one lane in 2^28 is
+ *     suspect, plus every lane whose sum is exactly a float (an all-zero
+ *     activation block; an infinite or NaN sum) where both ways give the bits;
+ *   - two weight rows run interleaved against one activation row (gate and up
+ *     of a row, two down rows): a row's chain of emulated fmafs is some 25
+ *     cycles a block, and a second row fills the gaps. Each row's operations
+ *     and their order are the single row's; the rows' correction chains share
+ *     a register, one lane each.
+ * The same conditions as the SSE2 kernel: round to nearest with gradual
+ * underflow (the dispatch checks MXCSR and falls back), no FMA contraction.
+ * tests/test_xf_sse2_int16.c built for Sandy Bridge (tests/test_xf_avx_i8)
+ * checks both fmaf forms against libm and the kernel against xf_dot_i8_ref. */
+#if defined(XF_HAVE_SSE2_INT16) && defined(__AVX__) && defined(__SSSE3__)
+#define XF_HAVE_AVX_I8 1
+/* fmaf(a, b, c) in four lanes, p = a*b EXACT in double, c a float held in a double:
+ * the float fmaf returns, held in a double (xf_fmaf2_sse2 in four lanes) */
+static inline __m256d xf_fmaf4_avx(__m256d p, __m256d c) {
+    __m256d s  = _mm256_add_pd(p, c);
+    __m256d bb = _mm256_sub_pd(s, p);
+    __m256d e  = _mm256_add_pd(_mm256_sub_pd(p, _mm256_sub_pd(s, bb)), _mm256_sub_pd(c, bb));   /* s + e == p + c */
+    __m256d ne = _mm256_cmp_pd(e, _mm256_setzero_pd(), _CMP_NEQ_OQ);                            /* inexact; false when s is not finite (e is NaN) */
+    __m256d sg = _mm256_xor_pd(e, s);                                                           /* sign bit set: the exact value is nearer zero than s */
+    /* rounding to odd on the bit patterns, 128 bits at a time (AVX has no 256-bit integers):
+     * u = (u - (inexact & nearer)) | inexact */
+    __m128i s0 = _mm_castpd_si128(_mm256_castpd256_pd128(s)),  s1 = _mm_castpd_si128(_mm256_extractf128_pd(s, 1));
+    __m128i n0 = _mm_srli_epi64(_mm_castpd_si128(_mm256_castpd256_pd128(ne)), 63), n1 = _mm_srli_epi64(_mm_castpd_si128(_mm256_extractf128_pd(ne, 1)), 63);
+    __m128i g0 = _mm_srli_epi64(_mm_castpd_si128(_mm256_castpd256_pd128(sg)), 63), g1 = _mm_srli_epi64(_mm_castpd_si128(_mm256_extractf128_pd(sg, 1)), 63);
+    s0 = _mm_or_si128(_mm_sub_epi64(s0, _mm_and_si128(g0, n0)), n0);
+    s1 = _mm_or_si128(_mm_sub_epi64(s1, _mm_and_si128(g1, n1)), n1);
+    __m256d r = _mm256_insertf128_pd(_mm256_castpd128_pd256(_mm_castsi128_pd(s0)), _mm_castsi128_pd(s1), 1);
+    return _mm256_cvtps_pd(_mm256_cvtpd_ps(r));
+}
+/* The short way: the double sum rounded to float, right for every lane that is not suspect.
+ * *hit collects the suspect lanes (ones in the low dword of the lane's 64 bits; lanes 2 and 3
+ * only with `upper`: the correction register leaves them zero, which always looks suspect).
+ * The caller redoes a block with a hit through xf_fmaf4_avx. */
+static inline __attribute__((always_inline)) __m256d xf_fmaf4_fast_avx(__m256d p, __m256d c, __m128i *hit, const int upper) {
+    __m256d s = _mm256_add_pd(p, c);
+    __m256d t = _mm256_and_pd(s, _mm256_castsi256_pd(_mm256_set1_epi64x(0x0FFFFFFF)));
+    const __m128i z = _mm_setzero_si128();
+    *hit = _mm_or_si128(*hit, _mm_cmpeq_epi32(_mm_castpd_si128(_mm256_castpd256_pd128(t)), z));
+    if (upper) *hit = _mm_or_si128(*hit, _mm_cmpeq_epi32(_mm_castpd_si128(_mm256_extractf128_pd(t, 1)), z));
+    return _mm256_cvtps_pd(_mm256_cvtpd_ps(s));
+}
+/* 16 nibbles (0..15, a byte each) x 16 int8 -> 4 int32 sums of 4 products, added to acc */
+static inline __m128i xf_dp16_ssse3(__m128i acc, __m128i u, __m128i x) {
+    return _mm_add_epi32(acc, _mm_madd_epi16(_mm_maddubs_epi16(u, x), _mm_set1_epi16(1)));
+}
+/* n = 1 or 2 weight rows against one activation row: y[r] = xf_dot_i8_ref(w[r], sc[r], xq, xsum, sx, I) */
+static inline __attribute__((always_inline)) void xf_dot_i8_avx_n(float *y, const uint8_t *const *w, const float *const *sc,
+                                                                  const int8_t *xq, const float *xsum, float sx, int I, const int n) {
+    const __m128i m4 = _mm_set1_epi8(0x0F), z = _mm_setzero_si128();
+    __m256d alo[2], ahi[2], corr = _mm256_setzero_pd();              /* lanes 0..3 and 4..7 of each row; the rows' corrections */
+    for (int r = 0; r < n; r++) { alo[r] = _mm256_setzero_pd(); ahi[r] = _mm256_setzero_pd(); }
+    const int ng = I / XF_BLOCK;
+    for (int g = 0; g < ng; g++) {
+        const int8_t *xb = xq + (size_t)g * XF_BLOCK;
+        const __m128i x0 = _mm_loadu_si128((const __m128i *)xb),        x1 = _mm_loadu_si128((const __m128i *)(xb + 16));
+        const __m128i x2 = _mm_loadu_si128((const __m128i *)(xb + 32)), x3 = _mm_loadu_si128((const __m128i *)(xb + 48));
+        float scg[4] = {0.f, 0.f, 0.f, 0.f};
+        __m256d plo[2], phi[2], nlo[2], nhi[2];
+        __m128i hit = z, hitc = z;
+        for (int r = 0; r < n; r++) {
+            const uint8_t *blk = w[r] + (size_t)g * XF_BLOCK_BYTES;
+            const __m128i b0 = _mm_loadu_si128((const __m128i *)blk), b1 = _mm_loadu_si128((const __m128i *)(blk + 16));
+            const __m128i d0 = xf_dp16_ssse3(xf_dp16_ssse3(z, _mm_and_si128(b0, m4), x0), _mm_and_si128(_mm_srli_epi16(b0, 4), m4), x2);   /* lanes 0..3 */
+            const __m128i d1 = xf_dp16_ssse3(xf_dp16_ssse3(z, _mm_and_si128(b1, m4), x1), _mm_and_si128(_mm_srli_epi16(b1, 4), m4), x3);   /* lanes 4..7 */
+            const __m256d s = _mm256_set1_pd((double)sc[r][g]);
+            plo[r] = _mm256_mul_pd(_mm256_cvtepi32_pd(d0), s); phi[r] = _mm256_mul_pd(_mm256_cvtepi32_pd(d1), s);   /* exact: 14 + 24 bits */
+            nlo[r] = xf_fmaf4_fast_avx(plo[r], alo[r], &hit, 1);
+            nhi[r] = xf_fmaf4_fast_avx(phi[r], ahi[r], &hit, 1);
+            scg[r] = sc[r][g];
+        }
+        /* corr[r] = fmaf(sc[r][g], xsum[g], corr[r]), row r in lane r */
+        const __m256d pc = _mm256_mul_pd(_mm256_cvtps_pd(_mm_loadu_ps(scg)), _mm256_set1_pd((double)xsum[g]));
+        __m256d nc = xf_fmaf4_fast_avx(pc, corr, &hitc, 0);
+        if (__builtin_expect(_mm_movemask_ps(_mm_castsi128_ps(hit)) & 5, 0))        /* bits 0 and 2: the low dwords of the two lanes of a half */
+            for (int r = 0; r < n; r++) { nlo[r] = xf_fmaf4_avx(plo[r], alo[r]); nhi[r] = xf_fmaf4_avx(phi[r], ahi[r]); }
+        /* the correction on its own: a block sum of few bits (0, 1, 2, 3, 4, 6...) makes its product
+         * exactly a float far more often than a lane's is */
+        if (_mm_movemask_ps(_mm_castsi128_ps(hitc)) & (n > 1 ? 5 : 1)) nc = xf_fmaf4_avx(pc, corr);
+        for (int r = 0; r < n; r++) { alo[r] = nlo[r]; ahi[r] = nhi[r]; }
+        corr = nc;
+    }
+    float c[4]; _mm_storeu_ps(c, _mm256_cvtpd_ps(corr));
+    for (int r = 0; r < n; r++) {
+        float l[8];
+        _mm_storeu_ps(l, _mm256_cvtpd_ps(alo[r])); _mm_storeu_ps(l + 4, _mm256_cvtpd_ps(ahi[r]));
+        y[r] = (xf_hsum8_scalar(l) - 8.f * c[r]) * sx;
+    }
+}
+static inline float xf_dot_i8_avx(const uint8_t *w, const float *sc, const int8_t *xq, const float *xsum, float sx, int I) {
+    float y; xf_dot_i8_avx_n(&y, &w, &sc, xq, xsum, sx, I, 1); return y;
+}
+/* two weight rows against one activation row: *y0 and *y1 are xf_dot_i8's bits for each */
+static inline void xf_dot_i8_pair_avx(float *y0, float *y1, const uint8_t *w0, const float *sc0, const uint8_t *w1, const float *sc1,
+                                      const int8_t *xq, const float *xsum, float sx, int I) {
+    const uint8_t *w[2] = {w0, w1}; const float *sc[2] = {sc0, sc1}; float y[2];
+    xf_dot_i8_avx_n(y, w, sc, xq, xsum, sx, I, 2);
+    *y0 = y[0]; *y1 = y[1];
+}
+#endif /* AVX i8 */
+
+/* f32, x86 without FMA (Sandy Bridge, Ivy Bridge, the x86-64 baseline and v2). There coli_fmaf is
+ * (float)((double)a * b + c) (fma_compat.h): the product is exact in double, the sum rounds once in
+ * double and once to float. The reference makes that one element at a time, a code widened to float
+ * and the operation in scalar registers; this kernel makes the very same operations lane by lane,
+ * the 8 lanes of a block in two AVX double vectors (four SSE2 ones without AVX), the 64 codes of a
+ * block widened once for every activation row it serves, so its bits are xf_dot_f32_ref's
+ * (tests/test_xf_f32_nofma). Qwen3.8's int4-g64 experts on a Xeon E5-2690 v1 took 427 ms a forward
+ * in the reference against 173 for the FP8 experts they replace, though they read 44% fewer bytes
+ * (#2715). */
+#if !defined(XF_HAVE_AVX2) && !defined(__FMA__) && !defined(__FAST_MATH__) && defined(__SSE2__) && \
+    (defined(__x86_64__) || defined(__SSE2_MATH__)) && !defined(FP_FAST_FMAF) && !defined(__FP_FAST_FMAF)
+#define XF_HAVE_F32_DBL 1
+#define XF_F32_ROWS_DBL 4   /* rows a call: xf_dot_f32_rows' chunk */
+/* the 64 codes of a block as int32 v - 8, element order: e[j] holds elements 4j..4j+3 */
+static inline void xf_blk_i32_sse2(const uint8_t *blk, __m128i e[16]) {
+    const __m128i m4 = _mm_set1_epi8(0x0F), e8 = _mm_set1_epi16(8), z = _mm_setzero_si128();
+    const __m128i b0 = _mm_loadu_si128((const __m128i *)blk), b1 = _mm_loadu_si128((const __m128i *)(blk + 16));
+    const __m128i n[4] = { _mm_and_si128(b0, m4), _mm_and_si128(b1, m4),                        /* elements 0..15, 16..31 */
+                           _mm_and_si128(_mm_srli_epi16(b0, 4), m4), _mm_and_si128(_mm_srli_epi16(b1, 4), m4) };   /* 32..63 */
+    for (int q = 0; q < 4; q++) {
+        const __m128i lo = _mm_sub_epi16(_mm_unpacklo_epi8(n[q], z), e8), hi = _mm_sub_epi16(_mm_unpackhi_epi8(n[q], z), e8);
+        e[4 * q + 0] = _mm_srai_epi32(_mm_unpacklo_epi16(lo, lo), 16);
+        e[4 * q + 1] = _mm_srai_epi32(_mm_unpackhi_epi16(lo, lo), 16);
+        e[4 * q + 2] = _mm_srai_epi32(_mm_unpacklo_epi16(hi, hi), 16);
+        e[4 * q + 3] = _mm_srai_epi32(_mm_unpackhi_epi16(hi, hi), 16);
+    }
+}
+#ifdef __AVX__
+/* coli_fmaf in four lanes: p exact (a product of two floats), c a float held in a double */
+#define XF_DFMA4(p, c) _mm256_cvtps_pd(_mm256_cvtpd_ps(_mm256_add_pd((p), (c))))
+/* one block's step k for one row: lanes 0..3 and 4..7 (wd its 16 code vectors, xb its 64 activations) */
+#define XF_DSTEP4(l0, l1, wd, xb, k) \
+    (l0 = XF_DFMA4(_mm256_mul_pd((wd)[2 * (k)],     _mm256_cvtps_pd(_mm_loadu_ps((xb) + 8 * (k)))),     l0), \
+     l1 = XF_DFMA4(_mm256_mul_pd((wd)[2 * (k) + 1], _mm256_cvtps_pd(_mm_loadu_ps((xb) + 8 * (k) + 4))), l1))
+static inline void xf_blk_dbl_avx(const uint8_t *blk, __m256d wd[16]) {
+    __m128i e[16]; xf_blk_i32_sse2(blk, e);
+    for (int j = 0; j < 16; j++) wd[j] = _mm256_cvtepi32_pd(e[j]);
+}
+static inline void xf_dot_f32_dbl_rows(float *y, int ystride, const uint8_t *w, const float *sc,
+                                       const float *const *x, int I, int S) {
+    __m256d acc[XF_F32_ROWS_DBL][2];
+    for (int s = 0; s < S; s++) acc[s][0] = acc[s][1] = _mm256_setzero_pd();
+    const int ng = I / XF_BLOCK;
+    int g = 0;
+    /* Four blocks at a time: a block's lanes start from zero, so the four are independent chains
+     * (each rounds to float at every step, the latency the single chain waited on) until each joins
+     * the row's accumulators, in block order. */
+    for (; g + 4 <= ng; g += 4) {
+        __m256d wd[4][16];
+        for (int b = 0; b < 4; b++) xf_blk_dbl_avx(w + (size_t)(g + b) * XF_BLOCK_BYTES, wd[b]);
+        for (int s = 0; s < S; s++) {
+            const float *xb = x[s] + g * XF_BLOCK;
+            __m256d a0 = _mm256_setzero_pd(), a1 = a0, b0 = a0, b1 = a0, c0 = a0, c1 = a0, d0 = a0, d1 = a0;
+            for (int k = 0; k < 8; k++) {
+                XF_DSTEP4(a0, a1, wd[0], xb, k);
+                XF_DSTEP4(b0, b1, wd[1], xb + XF_BLOCK, k);
+                XF_DSTEP4(c0, c1, wd[2], xb + 2 * XF_BLOCK, k);
+                XF_DSTEP4(d0, d1, wd[3], xb + 3 * XF_BLOCK, k);
+            }
+            __m256d sd = _mm256_set1_pd((double)sc[g]);
+            acc[s][0] = XF_DFMA4(_mm256_mul_pd(a0, sd), acc[s][0]); acc[s][1] = XF_DFMA4(_mm256_mul_pd(a1, sd), acc[s][1]);
+            sd = _mm256_set1_pd((double)sc[g + 1]);
+            acc[s][0] = XF_DFMA4(_mm256_mul_pd(b0, sd), acc[s][0]); acc[s][1] = XF_DFMA4(_mm256_mul_pd(b1, sd), acc[s][1]);
+            sd = _mm256_set1_pd((double)sc[g + 2]);
+            acc[s][0] = XF_DFMA4(_mm256_mul_pd(c0, sd), acc[s][0]); acc[s][1] = XF_DFMA4(_mm256_mul_pd(c1, sd), acc[s][1]);
+            sd = _mm256_set1_pd((double)sc[g + 3]);
+            acc[s][0] = XF_DFMA4(_mm256_mul_pd(d0, sd), acc[s][0]); acc[s][1] = XF_DFMA4(_mm256_mul_pd(d1, sd), acc[s][1]);
+        }
+    }
+    for (; g < ng; g++) {
+        __m256d wd[16]; xf_blk_dbl_avx(w + (size_t)g * XF_BLOCK_BYTES, wd);
+        const __m256d scd = _mm256_set1_pd((double)sc[g]);
+        for (int s = 0; s < S; s++) {
+            const float *xb = x[s] + g * XF_BLOCK;
+            __m256d l0 = _mm256_setzero_pd(), l1 = _mm256_setzero_pd();   /* lanes 0..3, 4..7 */
+            for (int k = 0; k < 8; k++) XF_DSTEP4(l0, l1, wd, xb, k);
+            acc[s][0] = XF_DFMA4(_mm256_mul_pd(l0, scd), acc[s][0]);
+            acc[s][1] = XF_DFMA4(_mm256_mul_pd(l1, scd), acc[s][1]);
+        }
+    }
+    for (int s = 0; s < S; s++) {
+        float a[8];
+        _mm_storeu_ps(a, _mm256_cvtpd_ps(acc[s][0])); _mm_storeu_ps(a + 4, _mm256_cvtpd_ps(acc[s][1]));
+        y[(size_t)s * ystride] = xf_hsum8_scalar(a);
+    }
+}
+#else
+#define XF_DFMA2(p, c) _mm_cvtps_pd(_mm_cvtpd_ps(_mm_add_pd((p), (c))))
+static inline void xf_dot_f32_dbl_rows(float *y, int ystride, const uint8_t *w, const float *sc,
+                                       const float *const *x, int I, int S) {
+    __m128d acc[XF_F32_ROWS_DBL][4];
+    for (int s = 0; s < S; s++) acc[s][0] = acc[s][1] = acc[s][2] = acc[s][3] = _mm_setzero_pd();
+    const int ng = I / XF_BLOCK;
+    /* two blocks at a time, as the AVX form's four: independent chains until each joins acc in block order */
+    for (int g = 0; g < ng; g += 2) {
+        const int nb = ng - g < 2 ? ng - g : 2;
+        __m128d wd[2][32];   /* elements 2j, 2j+1 */
+        for (int b = 0; b < nb; b++) {
+            __m128i e[16]; xf_blk_i32_sse2(w + (size_t)(g + b) * XF_BLOCK_BYTES, e);
+            for (int j = 0; j < 16; j++) { wd[b][2 * j] = _mm_cvtepi32_pd(e[j]); wd[b][2 * j + 1] = _mm_cvtepi32_pd(_mm_shuffle_epi32(e[j], _MM_SHUFFLE(1, 0, 3, 2))); }
+        }
+        for (int s = 0; s < S; s++) {
+            __m128d l[2][4];   /* a block's lanes 0-1, 2-3, 4-5, 6-7 */
+            for (int b = 0; b < 2; b++) for (int q = 0; q < 4; q++) l[b][q] = _mm_setzero_pd();
+            for (int k = 0; k < 8; k++)
+                for (int b = 0; b < nb; b++) {
+                    const float *xb = x[s] + (g + b) * XF_BLOCK;
+                    const __m128 x0 = _mm_loadu_ps(xb + 8 * k), x1 = _mm_loadu_ps(xb + 8 * k + 4);
+                    l[b][0] = XF_DFMA2(_mm_mul_pd(wd[b][4 * k],     _mm_cvtps_pd(x0)),                    l[b][0]);
+                    l[b][1] = XF_DFMA2(_mm_mul_pd(wd[b][4 * k + 1], _mm_cvtps_pd(_mm_movehl_ps(x0, x0))), l[b][1]);
+                    l[b][2] = XF_DFMA2(_mm_mul_pd(wd[b][4 * k + 2], _mm_cvtps_pd(x1)),                    l[b][2]);
+                    l[b][3] = XF_DFMA2(_mm_mul_pd(wd[b][4 * k + 3], _mm_cvtps_pd(_mm_movehl_ps(x1, x1))), l[b][3]);
+                }
+            for (int b = 0; b < nb; b++) {
+                const __m128d scd = _mm_set1_pd((double)sc[g + b]);
+                for (int q = 0; q < 4; q++) acc[s][q] = XF_DFMA2(_mm_mul_pd(l[b][q], scd), acc[s][q]);
+            }
+        }
+    }
+    for (int s = 0; s < S; s++) {
+        float a[8];
+        _mm_storeu_ps(a,     _mm_movelh_ps(_mm_cvtpd_ps(acc[s][0]), _mm_cvtpd_ps(acc[s][1])));
+        _mm_storeu_ps(a + 4, _mm_movelh_ps(_mm_cvtpd_ps(acc[s][2]), _mm_cvtpd_ps(acc[s][3])));
+        y[(size_t)s * ystride] = xf_hsum8_scalar(a);
+    }
+}
+#endif
+#endif /* f32 without FMA */
+
 /* ---- dispatch -------------------------------------------------------------- */
 
 static inline float xf_dot_f32(const uint8_t *w, const float *sc, const float *x, int I) {
 #ifdef XF_HAVE_AVX2
     return xf_dot_f32_avx2(w, sc, x, I);
+#elif defined(XF_HAVE_F32_DBL)
+    float y; const float *xs[1] = { x };
+    xf_dot_f32_dbl_rows(&y, 1, w, sc, xs, I, 1);
+    return y;
 #else
     return xf_dot_f32_ref(w, sc, x, I);
 #endif
@@ -319,6 +733,8 @@ static inline void xf_dot_f32_rows(float *y, int ystride, const uint8_t *w, cons
         case 3: xf_dot_f32_rows_body(y + (size_t)s0 * ystride, ystride, w, sc, x + s0, I, 3); break;
         default: xf_dot_f32_rows_body(y + (size_t)s0 * ystride, ystride, w, sc, x + s0, I, 4); break;
         }
+#elif defined(XF_HAVE_F32_DBL)
+        xf_dot_f32_dbl_rows(y + (size_t)s0 * ystride, ystride, w, sc, x + s0, I, n);
 #else
         for (int s = 0; s < n; s++) y[(size_t)(s0 + s) * ystride] = xf_dot_f32_ref(w, sc, x[s0 + s], I);
 #endif
@@ -327,6 +743,18 @@ static inline void xf_dot_f32_rows(float *y, int ystride, const uint8_t *w, cons
 static inline float xf_dot_i8(const uint8_t *w, const float *sc, const int8_t *xq, const float *xsum, float sx, int I) {
 #ifdef XF_HAVE_AVX2
     return xf_dot_i8_avx2(w, sc, xq, xsum, sx, I);
+#elif defined(XF_HAVE_NEON_DOT)
+    return xf_dot_i8_neon(w, sc, xq, xsum, sx, I);
+#elif defined(XF_HAVE_SSE2_INT16)
+    /* RC (rounding control), FTZ (flush to zero), DAZ (denormals are zero).
+     * Preserve the reference's behavior outside the emulation's assumptions. */
+    if (_mm_getcsr() & (_MM_ROUND_MASK | _MM_FLUSH_ZERO_MASK | 0x0040))
+        return xf_dot_i8_ref(w, sc, xq, xsum, sx, I);
+#ifdef XF_HAVE_AVX_I8
+    return xf_dot_i8_avx(w, sc, xq, xsum, sx, I);
+#else
+    return xf_dot_i8_sse2_int16(w, sc, xq, xsum, sx, I);
+#endif
 #else
     return xf_dot_i8_ref(w, sc, xq, xsum, sx, I);
 #endif
@@ -374,7 +802,7 @@ static inline void xf_dot_i8_rows(float *y, int ystride, const uint8_t *w, const
     }
 #else
     for (int r = 0; r < n; r++)
-        y[(size_t)r * ystride] = xf_dot_i8_ref(w, sc, xq + (size_t)r * I, xsum + (size_t)r * (I / XF_BLOCK), sx[r], I);
+        y[(size_t)r * ystride] = xf_dot_i8(w, sc, xq + (size_t)r * I, xsum + (size_t)r * (I / XF_BLOCK), sx[r], I);
 #endif
 }
 
@@ -623,6 +1051,15 @@ typedef struct {
  * share the activation, so their rows are interleaved in the same pass. */
 static inline void xf_gate_up_rows(float *g, float *u, const XfExpert *e, const XfAct *a, int H, int r0, int r1, int mode) {
     size_t rb = xf_row_bytes(H); int ng = xf_groups(H);
+#ifdef XF_HAVE_AVX_I8
+    /* gate and up of a row in one pass, under the conditions xf_dot_i8 asks of MXCSR */
+    if (mode && !(_mm_getcsr() & (_MM_ROUND_MASK | _MM_FLUSH_ZERO_MASK | 0x0040))) {
+        for (int r = r0; r < r1; r++)
+            xf_dot_i8_pair_avx(&g[r], &u[r], e->g4 + (size_t)r * rb, e->gs + (size_t)r * ng, e->u4 + (size_t)r * rb, e->us + (size_t)r * ng,
+                               a->xq, a->xsum, a->sx, H);
+        return;
+    }
+#endif
     for (int r = r0; r < r1; r++) {
         const uint8_t *wg = e->g4 + (size_t)r * rb, *wu = e->u4 + (size_t)r * rb;
         const float *sg = e->gs + (size_t)r * ng, *su = e->us + (size_t)r * ng;
@@ -637,6 +1074,13 @@ static inline void xf_swiglu(float *h, const float *g, const float *u, int F) {
 /* down rows [r0,r1) of one expert for one hidden row */
 static inline void xf_down_rows(float *y, const XfExpert *e, const XfAct *h, int F, int r0, int r1, int mode) {
     size_t rb = xf_row_bytes(F); int ng = xf_groups(F);
+#ifdef XF_HAVE_AVX_I8
+    /* two down rows a pass (an odd last row falls to the loop below) */
+    if (mode && !(_mm_getcsr() & (_MM_ROUND_MASK | _MM_FLUSH_ZERO_MASK | 0x0040)))
+        for (; r0 + 2 <= r1; r0 += 2)
+            xf_dot_i8_pair_avx(&y[r0], &y[r0 + 1], e->d4 + (size_t)r0 * rb, e->ds + (size_t)r0 * ng,
+                               e->d4 + (size_t)(r0 + 1) * rb, e->ds + (size_t)(r0 + 1) * ng, h->xq, h->xsum, h->sx, F);
+#endif
     for (int r = r0; r < r1; r++) {
         const uint8_t *wd = e->d4 + (size_t)r * rb; const float *sd = e->ds + (size_t)r * ng;
         y[r] = mode ? xf_dot_i8(wd, sd, h->xq, h->xsum, h->sx, F) : xf_dot_f32(wd, sd, h->x, F);
@@ -657,15 +1101,27 @@ static inline void xf_down_rows(float *y, const XfExpert *e, const XfAct *h, int
  *
  * Work is split into (expert, row chunk) items twice: gate+up over F rows, then
  * down over H rows. A prompt of S rows routed to the same expert reads that
- * expert's weights from DRAM once per chunk, the other rows hit cache. */
+ * expert's weights from DRAM once per chunk, the other rows hit cache.
+ *
+ * xf_pairs_compute is the same work on a list of n pairs, pair i the row row[i] of
+ * x through experts[i], the rows' activations made once before it (xf_rows_act): the
+ * threads of a team take an expert each (expert_jobs.h), and xf_moe_sum adds the
+ * outputs at the end. */
+static inline size_t xf_rows_bytes(int S, int H) {   /* S rows' activations */
+    size_t b = (size_t)S * ((size_t)H + 64) + (size_t)S * (size_t)(H / XF_BLOCK) * sizeof(float) /* xq, xsum */
+             + (size_t)S * (H / 32 + H / 16) * 4 + 256;                                          /* XF_MODE_R16 */
+    return (b + 63) & ~(size_t)63;
+}
+static inline size_t xf_pairs_scratch_bytes(size_t n, int F) {   /* the outputs in the caller's ctb */
+    return n * 2 * (size_t)F * sizeof(float)                       /* g,u per pair */
+         + n * (size_t)F * sizeof(float)                           /* h per pair */
+         + n * ((size_t)F + 64) + n * (size_t)(F / XF_BLOCK) * sizeof(float) /* hq, hsum (i8 mode) */
+         + n * sizeof(int) * 4 + 4096
+         + n * (size_t)(F / 32 + F / 16) * 4 + n * sizeof(int) * 3 + 1024;   /* XF_MODE_R16 */
+}
 static inline size_t xf_moe_scratch_bytes(int S, int K, int H, int F) {
     size_t n = (size_t)S * K;
-    return n * (2 * (size_t)F + (size_t)H) * sizeof(float)      /* g,u per (s,k); contrib per (s,k) */
-         + n * (size_t)F * sizeof(float)                           /* h per (s,k) */
-         + n * ((size_t)F + 64) + n * (size_t)(F / XF_BLOCK) * sizeof(float) /* hq, hsum (i8 mode) */
-         + (size_t)S * ((size_t)H + 64) + (size_t)S * (size_t)(H / XF_BLOCK) * sizeof(float) /* xq, xsum */
-         + n * sizeof(int) * 4 + 4096
-         + (n * (size_t)(F / 32 + F / 16) + (size_t)S * (H / 32 + H / 16)) * 4 + n * sizeof(int) * 3 + 1024;   /* XF_MODE_R16 */
+    return xf_rows_bytes(S, H) + xf_pairs_scratch_bytes(n, F) + n * (size_t)H * sizeof(float);   /* contrib per (s,k) */
 }
 
 /* How many rows from s0 one run can take when the caller's cache holds `cap`
@@ -700,24 +1156,28 @@ static inline int xf_rows_fit(const int *idx, int s0, int S, int K, int cap, int
  * where XF16_ON. */
 #define XF_MODE_R16 2
 #define XF_MODE_A32 3
+#ifdef XF_Q36_AMX
+#include "expert_ffn_amx.h"
+#endif
 #ifdef XF16_ON
-/* xf_moe_compute's work in that mode: the same (expert, row chunk) items, rows by 16, each
+/* xf_pairs_compute's work in that mode: the same (expert, row chunk) items, rows by 16, each
  * expert's routed rows handed to the kernel as pointers (no gather) */
-static inline float *xf_moe_compute_r16(float *ctb_out, const float *x, int S, int K, int H, int F,
-                                        const int *idx, const XfExpert *const *experts, void *scratch, int planar) {
-    const size_t n = (size_t)S * K;
-    char *p = (char *)scratch;
+static inline float *xf_pairs_compute_r16(float *ctb_out, const void *act, int S, const int *row, size_t n, int K, int H, int F,
+                                          const int *idx, const XfExpert *const *experts, void *scratch, int planar,
+                                          float *add_out, const float *add_val) {
+    char *p = (char *)act;
 #define XF_TAKE(T, count) ((T *)p); p += (((size_t)(count) * sizeof(T)) + 63) & ~(size_t)63
+    const int8_t *xq   = XF_TAKE(int8_t, (size_t)S * H);   /* as xf_rows_act left them */
+    const float *xdx   = XF_TAKE(float, (size_t)S * (H / 32));
+    const int32_t *xxs = XF_TAKE(int32_t, (size_t)S * (H / 16));
+    p = (char *)scratch;
     float *g     = XF_TAKE(float, n * F);
     float *u     = XF_TAKE(float, n * F);
     float *h     = XF_TAKE(float, n * F);
-    float *ctb   = XF_TAKE(float, n * H);
+    float *ctb   = XF_TAKE(float, ctb_out ? 0 : n * H);
     int8_t *hq   = XF_TAKE(int8_t, n * F);
     float *hdx   = XF_TAKE(float, n * (F / 32));
     int32_t *hxs = XF_TAKE(int32_t, n * (F / 16));
-    int8_t *xq   = XF_TAKE(int8_t, (size_t)S * H);
-    float *xdx   = XF_TAKE(float, (size_t)S * (H / 32));
-    int32_t *xxs = XF_TAKE(int32_t, (size_t)S * (H / 16));
     int *uniq    = XF_TAKE(int, n);          /* distinct expert ids, in first-seen order */
     int *head    = XF_TAKE(int, n);
     int *next    = XF_TAKE(int, n);
@@ -726,16 +1186,14 @@ static inline float *xf_moe_compute_r16(float *ctb_out, const float *x, int S, i
 #undef XF_TAKE
     if (ctb_out) ctb = ctb_out;
 
-    #pragma omp parallel for schedule(static) if (S >= 8)
-    for (int s = 0; s < S; s++) xf_act32(x + (size_t)s * H, H, xq + (size_t)s * H, xdx + (size_t)s * (H / 32), xxs + (size_t)s * (H / 16));
-
-    int nu = 0;
-    for (int s = 0; s < S; s++) for (int k = 0; k < K; k++) {
-        int i = s * K + k; next[i] = -1;
+    int nu = 0, *tail = start;               /* the last pair of each chain, until the offsets take its place */
+    for (int i = 0; i < (int)n; i++) {
+        next[i] = -1;
         if (idx[i] < 0 || !experts[i]) continue;
         int j = 0; for (; j < nu; j++) if (uniq[j] == idx[i]) break;
         if (j == nu) { uniq[nu] = idx[i]; head[nu] = i; nu++; }
-        else { int t = head[j]; while (next[t] >= 0) t = next[t]; next[t] = i; }
+        else next[tail[j]] = i;
+        tail[j] = i;
     }
     if (nu == 0) return NULL;
     start[0] = 0;
@@ -743,17 +1201,34 @@ static inline float *xf_moe_compute_r16(float *ctb_out, const float *x, int S, i
 
     int T = 1;
 #ifdef _OPENMP
-    T = omp_get_max_threads();
+    if (!omp_in_parallel()) T = omp_get_max_threads();   /* else the call is one thread's (expert_jobs.h) */
 #endif
-    /* chunking as xf_moe_compute's, rows in multiples of 16 */
-    int cF = (4 * T + nu - 1) / nu; if (cF < 1) cF = 1; if (cF > F / 16) cF = F / 16 > 0 ? F / 16 : 1;
-    int cH = (4 * T + nu - 1) / nu; if (cH < 1) cH = 1; if (cH > H / 16) cH = H / 16 > 0 ? H / 16 : 1;
+    /* chunking as xf_pairs_compute's, rows in multiples of 16 */
+#ifdef COLI_SYCL
+    /* a decode token has a few big items: eight a thread, so the last one of a thread is a small share */
+    const int per_thr = S == 1 ? 8 : 4;
+#else
+    const int per_thr = 4;
+    (void)add_out; (void)add_val;
+#endif
+    int cF = (per_thr * T + nu - 1) / nu; if (cF < 1) cF = 1; if (cF > F / 16) cF = F / 16 > 0 ? F / 16 : 1;
+    int cH = (per_thr * T + nu - 1) / nu; if (cH < 1) cH = 1; if (cH > H / 16) cH = H / 16 > 0 ? H / 16 : 1;
     int rowsF = (F + cF - 1) / cF; rowsF = (rowsF + 15) & ~15; cF = (F + rowsF - 1) / rowsF;
     int rowsH = (H + cH - 1) / cH; rowsH = (rowsH + 15) & ~15; cH = (H + rowsH - 1) / rowsH;
     const size_t gbH = xf16_group_bytes(H), gbF = xf16_group_bytes(F);
+#ifdef XF_AMX_A32
+    const int amx_min = planar && S > 1 && xf_layout_ok(H) && xf_layout_ok(F) ? xf_amx_min_rows() : 0;
+#endif
 #define XF16_PAIRS 64
-    /* phase 1: gate+up for every (expert, chunk), all rows routed to that expert */
+#ifdef COLI_SYCL
+    /* one region for the phases (a fork a layer, not four): phase 1 gate+up for every (expert, chunk),
+     * all rows routed to that expert; the hidden rows; phase 2 down; the rank-order sum if asked */
+    #pragma omp parallel
+    {
+    #pragma omp for schedule(dynamic, 1)
+#else
     #pragma omp parallel for schedule(dynamic, 1)
+#endif
     for (int it = 0; it < nu * cF; it++) {
         int e = it / cF, c = it % cF;
         int r0 = c * rowsF, r1 = r0 + rowsF; if (r1 > F) r1 = F;
@@ -762,10 +1237,18 @@ static inline float *xf_moe_compute_r16(float *ctb_out, const float *x, int S, i
             const int m = start[e + 1] - j0 < XF16_PAIRS ? start[e + 1] - j0 : XF16_PAIRS;
             float *yg[XF16_PAIRS], *yu[XF16_PAIRS]; const int8_t *xp[XF16_PAIRS]; const float *dp[XF16_PAIRS]; const int32_t *sp[XF16_PAIRS];
             for (int j = 0; j < m; j++) {
-                const int i = ord[j0 + j], s = i / K;
+                const int i = ord[j0 + j], s = row ? row[i] : i / K;
                 yg[j] = g + (size_t)i * F; yu[j] = u + (size_t)i * F;
                 xp[j] = xq + (size_t)s * H; dp[j] = xdx + (size_t)s * (H / 32); sp[j] = xxs + (size_t)s * (H / 16);
             }
+#ifdef XF_AMX_A32
+            if (amx_min && m >= amx_min) {
+                xf_amx_a32_rows(yg, ex->g4, ex->gs, xp, dp, H, m, r0, r1);
+                xf_amx_a32_rows(yu, ex->u4, ex->us, xp, dp, H, m, r0, r1);
+                if (c == 0) __atomic_fetch_add(&xf_amx_used, 1, __ATOMIC_RELAXED);
+                continue;
+            }
+#endif
             if (planar)
                 for (int o = r0; o < r1; o++) {
                     const uint8_t *wg = ex->g4 + (size_t)o * xf_row_bytes(H), *wu = ex->u4 + (size_t)o * xf_row_bytes(H);
@@ -780,14 +1263,22 @@ static inline float *xf_moe_compute_r16(float *ctb_out, const float *x, int S, i
         }
     }
     /* hidden rows, quantized once per pair */
+#ifdef COLI_SYCL
+    #pragma omp for schedule(static)
+#else
     #pragma omp parallel for schedule(static)
+#endif
     for (int i = 0; i < (int)n; i++) {
         if (idx[i] < 0 || !experts[i]) continue;
         xf_swiglu(h + (size_t)i * F, g + (size_t)i * F, u + (size_t)i * F, F);
         xf_act32(h + (size_t)i * F, F, hq + (size_t)i * F, hdx + (size_t)i * (F / 32), hxs + (size_t)i * (F / 16));
     }
     /* phase 2: down for every (expert, chunk) */
+#ifdef COLI_SYCL
+    #pragma omp for schedule(dynamic, 1)
+#else
     #pragma omp parallel for schedule(dynamic, 1)
+#endif
     for (int it = 0; it < nu * cH; it++) {
         int e = it / cH, c = it % cH;
         int r0 = c * rowsH, r1 = r0 + rowsH; if (r1 > H) r1 = H;
@@ -799,6 +1290,12 @@ static inline float *xf_moe_compute_r16(float *ctb_out, const float *x, int S, i
                 const int i = ord[j0 + j];
                 yd[j] = ctb + (size_t)i * H; xp[j] = hq + (size_t)i * F; dp[j] = hdx + (size_t)i * (F / 32); sp[j] = hxs + (size_t)i * (F / 16);
             }
+#ifdef XF_AMX_A32
+            if (amx_min && m >= amx_min) {
+                xf_amx_a32_rows(yd, ex->d4, ex->ds, xp, dp, F, m, r0, r1);
+                continue;
+            }
+#endif
             if (planar)
                 for (int o = r0; o < r1; o++) {
                     const uint8_t *wd = ex->d4 + (size_t)o * xf_row_bytes(F); const float *sd = ex->ds + (size_t)o * (F / XF_BLOCK);
@@ -808,58 +1305,96 @@ static inline float *xf_moe_compute_r16(float *ctb_out, const float *x, int S, i
                 for (int o = r0; o < r1; o += 16) xf16_rows(yd, o, ex->d4 + (size_t)(o / 16) * gbF, xp, dp, sp, F, m);
         }
     }
+#ifdef COLI_SYCL
+    if (add_out) {   /* out[s] += sum_k val[s][k] * ctb[s][k], k in rank order, each output alone */
+        const int nb = (H + 255) / 256;
+        #pragma omp for schedule(static)
+        for (int it = 0; it < S * nb; it++) {
+            const int s = it / nb, d0 = (it % nb) * 256, d1 = d0 + 256 < H ? d0 + 256 : H;
+            float *os = add_out + (size_t)s * H;
+            for (int k = 0; k < K; k++) {
+                const int i = s * K + k; if (idx[i] < 0 || !experts[i]) continue;
+                const float w = add_val[i]; const float *c = ctb + (size_t)i * H;
+                for (int d = d0; d < d1; d++) os[d] += w * c[d];
+            }
+        }
+    }
+    }
+#endif
 #undef XF16_PAIRS
     return ctb;
 }
 #endif
 
-/* The per-(s,k) expert outputs alone: ctb[(s*K+k)*H ..] = expert_k(x[s]) for every
- * pair with an expert, nothing summed. ctb may be the caller's (an engine that adds
- * other outputs in the same rank order, vk_tier.h) or NULL: then it is carved from
- * scratch. Returns it, or NULL when no pair has an expert (nothing written). */
-static inline float *xf_moe_compute(float *ctb_out, const float *x, int S, int K, int H, int F,
-                                    const int *idx, const XfExpert *const *experts,
-                                    int mode, void *scratch) {
-#ifdef XF16_ON
-    if (mode == XF_MODE_R16 || mode == XF_MODE_A32) return xf_moe_compute_r16(ctb_out, x, S, K, H, F, idx, experts, scratch, mode == XF_MODE_A32);
-#endif
-    const size_t n = (size_t)S * K;
-    char *p = (char *)scratch;
+/* The activations of the S rows of x as xf_pairs_compute takes them in this mode, in act
+ * (xf_rows_bytes): once per row, however many calls share them. */
+static inline void xf_rows_act(void *act, const float *x, int S, int H, int mode) {
+    char *p = (char *)act;
 #define XF_TAKE(T, count) ((T *)p); p += (((size_t)(count) * sizeof(T)) + 63) & ~(size_t)63
+    int8_t *xq = XF_TAKE(int8_t, (size_t)S * H);
+#ifdef XF16_ON
+    if (mode == XF_MODE_R16 || mode == XF_MODE_A32) {
+        float *xdx   = XF_TAKE(float, (size_t)S * (H / 32));
+        int32_t *xxs = XF_TAKE(int32_t, (size_t)S * (H / 16));
+        #pragma omp parallel for schedule(static) if (S >= 8)
+        for (int s = 0; s < S; s++) xf_act32(x + (size_t)s * H, H, xq + (size_t)s * H, xdx + (size_t)s * (H / 32), xxs + (size_t)s * (H / 16));
+        return;
+    }
+#endif
+    float *xsum = XF_TAKE(float, (size_t)S * (H / XF_BLOCK));
+    float *xsx  = XF_TAKE(float, S);
+#undef XF_TAKE
+    if (!mode) return;   /* the float kernel reads x */
+    #pragma omp parallel for schedule(static) if (S >= 8)
+    for (int s = 0; s < S; s++) xsx[s] = xf_act_i8(x + (size_t)s * H, H, xq + (size_t)s * H, xsum + (size_t)s * (H / XF_BLOCK));
+}
+
+/* The outputs of n pairs alone: ctb[i*H ..] = experts[i] on the row row[i] of x (of S
+ * rows, their activations in act; row NULL: pair i is rank i % K of row i / K) for every
+ * pair with an expert, idx[i] its id, nothing summed. ctb may be the caller's or NULL:
+ * then it is carved from scratch (xf_moe_scratch_bytes). Returns ctb, or NULL when no
+ * pair has an expert (nothing written). */
+static inline float *xf_pairs_compute(float *ctb_out, const float *x, const void *act, int S, const int *row, size_t n, int K, int H, int F,
+                                      const int *idx, const XfExpert *const *experts,
+                                      int mode, void *scratch) {
+#ifdef XF16_ON
+    if (mode == XF_MODE_R16 || mode == XF_MODE_A32) return xf_pairs_compute_r16(ctb_out, act, S, row, n, K, H, F, idx, experts, scratch, mode == XF_MODE_A32, NULL, NULL);
+#endif
+    char *p = (char *)act;
+#define XF_TAKE(T, count) ((T *)p); p += (((size_t)(count) * sizeof(T)) + 63) & ~(size_t)63
+    const int8_t *xq  = XF_TAKE(int8_t, (size_t)S * H);   /* as xf_rows_act left them */
+    const float *xsum = XF_TAKE(float, (size_t)S * (H / XF_BLOCK));
+    const float *xsx  = XF_TAKE(float, S);
+    p = (char *)scratch;
     float *g    = XF_TAKE(float, n * F);
     float *u    = XF_TAKE(float, n * F);
     float *h    = XF_TAKE(float, n * F);
-    float *ctb  = XF_TAKE(float, n * H);
+    float *ctb  = XF_TAKE(float, ctb_out ? 0 : n * H);
     int8_t *hq  = XF_TAKE(int8_t, n * F);
     float *hsum = XF_TAKE(float, n * (F / XF_BLOCK));
     float *hsx  = XF_TAKE(float, n);
-    int8_t *xq  = XF_TAKE(int8_t, (size_t)S * H);
-    float *xsum = XF_TAKE(float, (size_t)S * (H / XF_BLOCK));
-    float *xsx  = XF_TAKE(float, S);
     int *uniq   = XF_TAKE(int, n);          /* distinct expert ids, in first-seen order */
     int *head   = XF_TAKE(int, n);          /* first (s,k) pair index of each distinct expert */
     int *next   = XF_TAKE(int, n);          /* chain of pairs sharing an expert */
-    int *cnt    = XF_TAKE(int, n);
+    int *tail   = XF_TAKE(int, n);          /* the last pair of each chain */
 #undef XF_TAKE
     if (ctb_out) ctb = ctb_out;
 
-    /* activations once per token */
-    if (mode) for (int s = 0; s < S; s++) xsx[s] = xf_act_i8(x + (size_t)s * H, H, xq + (size_t)s * H, xsum + (size_t)s * (H / XF_BLOCK));
-
     /* group the (s,k) pairs by expert */
     int nu = 0;
-    for (int s = 0; s < S; s++) for (int k = 0; k < K; k++) {
-        int i = s * K + k; next[i] = -1;
+    for (int i = 0; i < (int)n; i++) {
+        next[i] = -1;
         if (idx[i] < 0 || !experts[i]) continue;
         int j = 0; for (; j < nu; j++) if (uniq[j] == idx[i]) break;
-        if (j == nu) { uniq[nu] = idx[i]; head[nu] = i; cnt[nu] = 1; nu++; }
-        else { int t = head[j]; while (next[t] >= 0) t = next[t]; next[t] = i; cnt[j]++; }
+        if (j == nu) { uniq[nu] = idx[i]; head[nu] = i; nu++; }
+        else next[tail[j]] = i;
+        tail[j] = i;
     }
     if (nu == 0) return NULL;
 
     int T = 1;
 #ifdef _OPENMP
-    T = omp_get_max_threads();
+    if (!omp_in_parallel()) T = omp_get_max_threads();   /* else the call is one thread's (expert_jobs.h) */
 #endif
     /* chunking: enough items to feed every thread, rows in multiples of 8 */
     int cF = (4 * T + nu - 1) / nu; if (cF < 1) cF = 1; if (cF > F / 8) cF = F / 8 > 0 ? F / 8 : 1;
@@ -873,7 +1408,7 @@ static inline float *xf_moe_compute(float *ctb_out, const float *x, int S, int K
         int e = it / cF, c = it % cF;
         int r0 = c * rowsF, r1 = r0 + rowsF; if (r1 > F) r1 = F;
         for (int i = head[e]; i >= 0; i = next[i]) {
-            int s = i / K;
+            int s = row ? row[i] : i / K;
             XfAct a = { x + (size_t)s * H, xq + (size_t)s * H, xsum + (size_t)s * (H / XF_BLOCK), mode ? xsx[s] : 0.f };
             xf_gate_up_rows(g + (size_t)i * F, u + (size_t)i * F, experts[i], &a, H, r0, r1, mode);
         }
@@ -898,21 +1433,47 @@ static inline float *xf_moe_compute(float *ctb_out, const float *x, int S, int K
     return ctb;
 }
 
-static inline void xf_moe_add(float *out, const float *x, int S, int K, int H, int F,
-                              const int *idx, const float *val, const XfExpert *const *experts,
-                              int mode, void *scratch) {
-    float *ctb = xf_moe_compute(NULL, x, S, K, H, F, idx, experts, mode, scratch);
-    if (!ctb) return;
-    /* rank-order sum per token: out[s] += sum_k val[s][k] * ctb[s][k] */
+/* One layer's (s,k) outputs: xf_pairs_compute with every rank of every row a pair, so
+ * ctb[(s*K+k)*H ..] = expert_k(x[s]) (an engine that adds other outputs in the same
+ * rank order gives its own, vk_tier.h). */
+static inline float *xf_moe_compute(float *ctb_out, const float *x, int S, int K, int H, int F,
+                                    const int *idx, const XfExpert *const *experts,
+                                    int mode, void *scratch) {
+    xf_rows_act(scratch, x, S, H, mode);
+    return xf_pairs_compute(ctb_out, x, scratch, S, NULL, (size_t)S * K, K, H, F, idx, experts, mode, (char *)scratch + xf_rows_bytes(S, H));
+}
+
+/* Rank-order sum per token: out[s] += sum_k val[s][k] * the output of (s,k), which is
+ * ctb[at[s*K+k]*H ..], or ctb[(s*K+k)*H ..] with at NULL; pairs without an id, or
+ * without an expert when experts is given, add nothing. */
+static inline void xf_moe_sum(float *out, int S, int K, int H, const int *idx, const float *val,
+                              const XfExpert *const *experts, const float *ctb, const int *at) {
     #pragma omp parallel for schedule(static)
     for (int s = 0; s < S; s++) {
         float *os = out + (size_t)s * H;
         for (int k = 0; k < K; k++) {
-            int i = s * K + k; if (idx[i] < 0 || !experts[i]) continue;
-            float w = val[i]; const float *c = ctb + (size_t)i * H;
+            int i = s * K + k; if (idx[i] < 0 || (experts && !experts[i])) continue;
+            float w = val[i]; const float *c = ctb + (size_t)(at ? at[i] : i) * H;
             for (int d = 0; d < H; d++) os[d] += w * c[d];
         }
     }
+}
+
+static inline void xf_moe_add(float *out, const float *x, int S, int K, int H, int F,
+                              const int *idx, const float *val, const XfExpert *const *experts,
+                              int mode, void *scratch) {
+#if defined(COLI_SYCL) && defined(XF16_ON)
+    /* Only the full row-major case can sum all ranks inside the compute region.
+     * Expert jobs with an explicit row map still return their pairs unsummed. */
+    if (mode == XF_MODE_R16 || mode == XF_MODE_A32) {
+        xf_rows_act(scratch, x, S, H, mode);
+        xf_pairs_compute_r16(NULL, scratch, S, NULL, (size_t)S * K, K, H, F, idx, experts,
+                             (char *)scratch + xf_rows_bytes(S, H), mode == XF_MODE_A32, out, val);
+        return;
+    }
+#endif
+    float *ctb = xf_moe_compute(NULL, x, S, K, H, F, idx, experts, mode, scratch);
+    if (ctb) xf_moe_sum(out, S, K, H, idx, val, experts, ctb, NULL);
 }
 
 static inline void xf_moe_run(float *out, const float *x, int S, int K, int H, int F,

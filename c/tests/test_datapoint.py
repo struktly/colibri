@@ -6,6 +6,8 @@ measured warm and published as cold. These tests run on any host by
 mocking sys.platform and the two win32 probes.
 """
 import ctypes
+import contextlib
+import io
 import os
 import subprocess
 import sys
@@ -69,7 +71,35 @@ class MachineInfoWin32Test(unittest.TestCase):
         self.assertEqual(info["ram"], "?")
 
 
+class MemoryBudgetTest(unittest.TestCase):
+    def test_invalid_memory_budgets_stop_before_machine_or_engine_work(self):
+        for value in ("nan", "inf", "-inf", "0", "-1"):
+            with self.subTest(value=value), \
+                 mock.patch.object(datapoint, "machine_info") as machine, \
+                 contextlib.redirect_stderr(io.StringIO()) as error:
+                with self.assertRaises(SystemExit) as result:
+                    datapoint.main(["--snap", "/model", "--memory-gb=" + value])
+                self.assertEqual(result.exception.code, 2)
+                self.assertIn("--memory-gb must be positive and finite", error.getvalue())
+                machine.assert_not_called()
+
+    def test_positive_fractional_memory_is_accepted(self):
+        with mock.patch.object(datapoint, "machine_info", side_effect=RuntimeError("reached")):
+            with self.assertRaisesRegex(RuntimeError, "reached"):
+                datapoint.main(["--snap", "/model", "--memory-gb", "1.5"])
+
+
 class IOBenchDatapointTest(unittest.TestCase):
+    def test_missing_iobench_omits_result_without_losing_report(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing = str(Path(directory) / "missing-iobench")
+            error = io.StringIO()
+            with contextlib.redirect_stderr(error):
+                result = datapoint.run_iobench(missing, "shard.safetensors", 1)
+        self.assertIsNone(result)
+        self.assertIn("iobench", error.getvalue())
+        self.assertIn("disk result omitted", error.getvalue())
+
     def test_direct_result_is_reported_as_cold_disk_throughput(self):
         result = subprocess.CompletedProcess(
             args=["iobench"], returncode=0,
@@ -155,6 +185,24 @@ class PersistentDatapointTest(unittest.TestCase):
             render_chat_for_arch=lambda messages, enable_thinking: (
                 f"rendered:{messages[0]['content']}:{enable_thinking}"),
         )
+
+    def test_prompts_take_the_checkpoints_own_template(self):
+        # #3174: a Qwen3-Coder snapshot was rendered with the qwen36 family's template
+        # (ARCH alone) and ended most turns on the first token; the server's flavor is used.
+        runtime = self._runtime()
+        runtime.detect_chat_flavor = lambda family_id, snap: f"flavor-of-{snap}"
+        runtime.render_chat_for_arch = lambda messages, enable_thinking: (
+            f"{runtime.CHAT_FLAVOR}:{messages[0]['content']}")
+        with tempfile.TemporaryDirectory() as tmp:
+            executable = Path(tmp) / "deepseek_v4"
+            executable.touch()
+            with mock.patch.dict(os.environ, {}, clear=True):
+                datapoint.run_persistent_engine(
+                    str(executable), "/model", "hello", 8, 0, 1, 16,
+                    memory_gb=64, runtime=runtime, physical_cores=8)
+        calls = self.instances[0].calls
+        self.assertEqual(len(calls), 6)
+        self.assertTrue(all(call[0].startswith("flavor-of-/model:") for call in calls), calls)
 
     def test_default_campaign_uses_rotating_prompts_as_primary_workload(self):
         runtime = self._runtime()
@@ -359,6 +407,57 @@ class PersistentDatapointTest(unittest.TestCase):
 
 
 class FreshDatapointTest(unittest.TestCase):
+    def test_qwen_uses_final_speed_after_generated_stderr_text(self):
+        result = subprocess.CompletedProcess(
+            ["qwen38"], 0, stdout="",
+            stderr="resident weights loaded in 1.5s | RSS after load: 19.0 GB\n"
+                   "Text: Speed: 1.00 tok/s (2.00s for 3 tokens)\n"
+                   "Speed: 12.00 tok/s (4.0s for 48 tokens)\n")
+        with mock.patch.object(datapoint.subprocess, "run", return_value=result):
+            row = datapoint.run_fresh_engine("qwen38", "/model", "prompt", 48, 1, 3, 8)[0]
+        self.assertEqual((row["tokens"], row["gen_s"]), (48, 4.0))
+
+    def test_qwen_generated_text_cannot_override_engine_metrics(self):
+        for name in ("qwen36", "qwen36.exe", "qwen38", "qwen38.exe"):
+            with self.subTest(name=name):
+                result = subprocess.CompletedProcess(
+                    [name], 0,
+                    stdout="resident weights loaded in 0.1s | RSS after load: 99 GB\n"
+                           "Speed: 1.00 tok/s (2.00s for 3 tokens)\n",
+                    stderr="resident weights loaded in 1.5s | RSS after load: 19.0 GB\n"
+                           "Speed: 12.00 tok/s (4.0s for 48 tokens)\n")
+                with mock.patch.object(datapoint.subprocess, "run", return_value=result):
+                    row = datapoint.run_fresh_engine(name, "/model", "prompt", 48, 1, 3, 8)[0]
+                self.assertEqual((row["load_s"], row["rss"], row["tokens"], row["gen_s"]),
+                                 (1.5, 19.0, 48, 4.0))
+
+    def test_qwen_generated_text_cannot_replace_missing_diagnostics(self):
+        for stderr in ("", "resident weights loaded in 1.5s | RSS after load: 19.0 GB\n"):
+            with self.subTest(stderr=stderr):
+                result = subprocess.CompletedProcess(
+                    ["qwen36"], 0,
+                    stdout="resident weights loaded in 0.1s | RSS after load: 99 GB\n"
+                           "Speed: 1.00 tok/s (2.00s for 3 tokens)\n",
+                    stderr=stderr)
+                with mock.patch.object(datapoint.subprocess, "run", return_value=result), \
+                     self.assertRaisesRegex(SystemExit, "could not parse Qwen"):
+                    datapoint.run_fresh_engine("qwen36", "/model", "prompt", 48, 1, 3, 8)
+
+    def test_qwen36_reads_a_utf8_prompt_file_and_actual_token_count(self):
+        for name in ("qwen36", "qwen36.exe"):
+            with self.subTest(name=name):
+                def fake_run(command, **kwargs):
+                    self.assertEqual(Path(command[3]).read_text(encoding="utf-8"), "caffè 世界")
+                    self.assertIsNone(kwargs["input"])
+                    self.assertEqual(kwargs["env"]["N_NEW"], "7")
+                    return subprocess.CompletedProcess(command, 0, stdout="", stderr=(
+                        "resident weights loaded in 1.5s | RSS after load: 19.0 GB\n"
+                        "Speed: 2.00 tok/s (1.5s for 3 tokens)\n"))
+                with mock.patch.object(datapoint.subprocess, "run", side_effect=fake_run):
+                    rows = datapoint.run_fresh_engine(name, "/model", "caffè 世界", 7, 1, 3, 8)
+                self.assertEqual(rows[0]["tokens"], 3)
+                self.assertEqual(rows[0]["gen_s"], 1.5)
+
     def test_qwen38_receives_a_temporary_prompt_file_and_exact_generation_cap(self):
         observed = {}
 

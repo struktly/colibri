@@ -21,7 +21,7 @@ is safe on any machine. See also [SETTINGS.md](SETTINGS.md) and
 | `URING=1` | Linux-only batched expert I/O (implies `PIPE=1`) |
 | `PIPE=0` | disable the async expert-load pool (default ON — overlaps `pread` with matmul, −18% disk service) |
 | `DIRECT=1` | O_DIRECT expert reads (measured **+65%** alone on a Strix Halo, [#200](https://github.com/JustVugg/colibri/issues/200)) |
-| `COLI_NUMA=1` | interleave resident weights across NUMA nodes on multi-socket hosts ([#82](https://github.com/JustVugg/colibri/issues/82)) |
+| `COLI_NUMA=1` | interleave resident weights across NUMA nodes on multi-socket hosts ([#82](https://github.com/JustVugg/colibri/issues/82)); for `qwen36` on a CPU run, spread the whole process's memory over every memory node (a plan sets it where there is more than one, and then sizes the thread team to one node's worth of cores: 60 cores in two nodes, 30 threads 47 tok/s against 41 with 60; the sweep offers the whole count). A `qwen36` plan with a card sets `OMP_PROC_BIND=close` for the CPU team instead: unbound, two Arc Pro B60 decoded at 84 or 14 tok/s from one run to the next; bound, 83 every time |
 | `CACHE_ROUTE=1` | cache-aware max-rank routing (opt-in, [#199](https://github.com/JustVugg/colibri/issues/199)) |
 | `AUTOPIN=0` | disable the learning cache's auto-pin |
 | `CAP_RAISE=0` | don't auto-grow the expert cache |
@@ -53,7 +53,14 @@ an OpenMP team meets at a barrier after every matmul, so its slowest thread sets
 pace. That is Apple Silicon's P-cores (`hw.perflevel0`), and on x86 the cores of the
 highest `EfficiencyClass` on Windows or the `cpu_core` PMU's on Linux (Intel's P-cores;
 an i5-13500, 6 P + 8 E cores, decoded Qwen3.8 IQ2_XS on the CPU at 9.40 tok/s on its 6
-P-cores against 9.00 on all 14). The GLM, Kimi K3, and OLMoE engines also apply that
+P-cores against 9.00 on all 14). On Linux the efficiency cores are also the LP E-cores of
+Meteor Lake and Arrow Lake-H (`cpu_lowpower`, in neither of the other two lists), and where
+there are no such lists a core under 90% of the largest `cpu_capacity` (ARM's big.LITTLE) or,
+without that, of the largest `cpuinfo_max_freq` (AMD's Zen 5c cores): 90%, so a favoured core
+a few percent faster does not split a CPU of one kind. A team larger than the P-cores was
+measured on the i5-13500, Qwen3.6 Q4_K_M on the CPU, 300 tokens a run: 6 threads 12.6-13.4
+and 13.4-13.9 tok/s, 8 threads 12.6 and 13.1, 10 (the P-cores and half the E-cores) 12.6 and
+13.1 twice, 14 threads 12.9 and 13.5. The GLM, Kimi K3, and OLMoE engines also apply that
 cap when launched directly; explicit `OMP_NUM_THREADS` and the
 `COLI_NO_OMP_TUNE` kill switch always take precedence.
 
@@ -64,8 +71,11 @@ cap when launched directly; explicit `OMP_NUM_THREADS` and the
 > right before the re-exec, so explicit `OMP_*` pinning works as documented.
 > `COLI_OMP_TUNED=1` remains the escape hatch that skips the re-exec entirely.
 
-The re-exec binds the team with `OMP_PROC_BIND=close` and `OMP_PLACES=cores`, one place
-per core. Without the places libgomp makes one per hardware thread, and on a CPU that
+The re-exec binds the team with `OMP_PROC_BIND=close` and `OMP_PLACES` one place per core,
+the performance cores first (`coli_omp_places`; `cores` on a CPU of one kind), so a team of
+their count runs on them where the system numbers the efficiency cores first (an ARM board,
+an AMD part with Zen 5c cores). `coli` gives DeepSeek V4 the same places
+(`resource_plan.omp_places`). Without the places libgomp makes one per hardware thread, and on a CPU that
 numbers a core's SMT siblings side by side (Intel's hybrid CPUs on Linux: CPUs 0 and 1 are
 P-core 0) the team of six P-core threads sat on CPUs 0-5, three cores. On an i5-13500 that
 cost Mistral-Large-4 UD-IQ1_S a quarter of its decode (0.59-0.61 tok/s against 0.76-0.80
@@ -112,7 +122,10 @@ The OpenMP runtime reads these variables before `main()`, so they must be set
 on the engine invocation rather than exported after startup. The engine uses
 `overwrite=0`; explicit values remain authoritative. `GOMP_SPINCOUNT` applies
 to libgomp and `KMP_BLOCKTIME` to Intel/LLVM OpenMP runtimes, so carrying both
-keeps the command portable across common builds.
+keeps the command portable across common builds. On Windows, MinGW's libgomp
+(the gcc builds) ignores the wait policy and the spin count alike: its barriers
+always sleep on a semaphore. A clang build links LLVM's libomp, which does spin
+(#2286, [deepseek-v4.md](deepseek-v4.md#build)).
 
 Treat this as a measured per-host override, not a recommended CUDA default.
 Compare it against the unchanged command with stable page-cache state and an
@@ -270,7 +283,13 @@ Speculative decoding requires that the draft and verify paths compute the same
 function — `SPEC_PIN=1` (default since [#294](https://github.com/JustVugg/colibri/pull/294))
 pins every forward issued while drafts are live to the platform's S=1 kernel
 family. For byte-exact reproducibility across runs: `DRAFT=0`, plus `IDOT=0
-COLI_CUDA=0` if you also want kernel-family/GPU independence. Acceptance
+COLI_CUDA=0` if you also want kernel-family/GPU independence. With GLM's
+CUDA/HIP expert tier on (`c/colibri.c`, `CUDA_EXPERT_GB`), also freeze the
+usage history it is filled from (`USAGE_SAVE=0`, or
+`PIN=<frozen copy of .coli_usage>`) and keep `REPIN=0`, so every run puts
+the same experts on the GPU; the Qwen3.6/3.8 tier and a GGUF's tier place
+experts at run time instead
+([GPU_BACKENDS.md](../GPU_BACKENDS.md#known-behavior-notes)). Acceptance
 percentages are not comparable across engine versions under `--topp`
 ([#163](https://github.com/JustVugg/colibri/issues/163) has the full story).
 

@@ -40,6 +40,7 @@
 #include "backend_cuda.h"
 #include "cuda_chain.h"   /* the dense chain's table (one optional export) */
 #include "cu_tier_ops.h"   /* the routed-expert tier's table (one optional export) */
+#include "backend_cuda_ink.h"   /* inkling's bf16 matrices (one optional export) */
 
 /* Which backend DLL this host looks for, and how it labels its own messages.
  * The Makefile defines COLI_HIP_DLL for a HIP_DLL=1 host and leaves it undefined
@@ -68,6 +69,7 @@ typedef int            (*fn_available_device_count)(void);
 typedef int            (*fn_device_at)(int index);
 typedef int            (*fn_mem_info)(int device, size_t *free_bytes, size_t *total_bytes);
 typedef int            (*fn_device_integrated)(int device);
+typedef int            (*fn_device_ats)(int device);
 typedef void           (*fn_stats)(int device, size_t *tensor_count, size_t *tensor_bytes);
 typedef void           (*fn_group_stats)(uint64_t *calls, uint64_t *experts, uint64_t *rows,
                                          double *h2d_ms, double *kernel_ms, double *d2h_ms);
@@ -103,18 +105,37 @@ typedef int            (*fn_dn_set_state)(ColiCudaDn *d, const float *ring, cons
 typedef int            (*fn_dn_get_state)(ColiCudaDn *d, float *ring, float *rec);
 typedef int            (*fn_dn_step)(ColiCudaDn *d, ColiCudaTensor *proj, ColiCudaTensor *projz, ColiCudaTensor *outp, const float *x, float *out, const float *egh, const float *beta);
 typedef int            (*fn_tensor_overwrite)(ColiCudaTensor *tensor, const void *weights, const float *scales);
+typedef void           (*fn_ragged_forget)(ColiCudaTensor *kv_b, const void *key, int from_pos);
 typedef int            (*fn_host_register)(void *p, size_t bytes);
 typedef void           (*fn_host_unregister)(void *p);
 typedef int            (*fn_planar_rows)(int device, int D, int I);
 typedef int            (*fn_block_elems)(int fmt);
 typedef int            (*fn_tensor_upload_at)(ColiCudaTensor **tensor, void *dev, size_t cap, const void *weights, int fmt, int I, int O, int device);
+typedef int            (*fn_tensor_upload_g_at)(ColiCudaTensor **tensor, void *dev, size_t cap, const void *weights, const float *scales,
+                                                int fmt, int I, int O, int device, int gs);
+typedef int            (*fn_upload_g_at_ok)(void);
+typedef void *         (*fn_host_alloc)(int device, size_t bytes);
+typedef void           (*fn_host_free)(int device, void *p);
+typedef int            (*fn_slot_fill_s4)(int device, void *dev_w, const void *w, size_t nw, float *dev_s, const float *s, size_t ns);
+typedef int            (*fn_tensor_at_g)(ColiCudaTensor **tensor, void *dev_w, float *dev_s, int I, int O, int device, int gs);
+typedef int            (*fn_tensor_at_f8)(ColiCudaTensor **tensor, void *dev_w, float *dev_s, int I, int O, int device);
 typedef const ColiCudaChainOps *(*fn_chain_ops)(void);
 typedef const CuTierOps *(*fn_tier_ops)(void);
+typedef const ColiInkCudaOps *(*fn_ink_ops)(void);
 typedef int            (*fn_e8_set_grid)(const void *grid);
+typedef int            (*fn_tensor_upload_rows)(ColiCudaTensor **tensor, const void *weights, int fmt, int I, int O, int device, int row0, int n);
 typedef int            (*fn_fp8_set_lut)(const float *lut);
+typedef int            (*fn_vision_attention)(int device, float *out, const float *qkv, int n, int heads, int D, float scale);
+typedef int            (*fn_hy4_attention)(int device, float *ctx, const float *q, int S, const float *new_rows, const int *new_slots, int nw, const int *idx, const int *offs, const void *w_dev, float *kv_dev, const float *sinks_dev, int H, int Q, int R, int V, int K, float scale);
+typedef int            (*fn_vision_linear)(int device, float *y, const float *x, const float *w, int S, int I, int O);
+typedef int            (*fn_vision_blocks)(int device, float *x, int n, int heads, int D, int inter, float eps,
+                                           const float *cos_t, const float *sin_t, const ColiCudaVisBlock *blocks, int count);
 typedef int            (*fn_matmul)(ColiCudaTensor **tensor, float *y, const float *x,
                                     const void *weights, const float *scales,
                                     int fmt, int S, int I, int O, int device, int gs);
+typedef int            (*fn_matmul_i8act)(ColiCudaTensor *tensor, float *y, const signed char *xq,
+                                         const float *sx, int S, int I, int O);
+typedef int            (*fn_tuned_default)(const char *knob, int generic);
 typedef int            (*fn_matmul_mxfp4)(float *y, const float *x, const unsigned char *q4,
                                           const unsigned char *e8s, int S, int I, int O);
 typedef int (*fn_expert_mxfp4)(float *y, const float *x,
@@ -127,6 +148,7 @@ typedef size_t         (*fn_tensor_bytes)(const ColiCudaTensor *tensor);
 typedef size_t         (*fn_tensor_vram)(const ColiCudaTensor *tensor);
 typedef size_t         (*fn_alloc_footprint)(size_t bytes);
 typedef int            (*fn_tensor_device)(const ColiCudaTensor *tensor);
+typedef int            (*fn_tensor_dev)(const ColiCudaTensor *tensor, const void **w, const float **sc, int *gs);
 
 /* --- #111 GPU resident pipeline additions (matched to backend_cuda.h) --- */
 
@@ -144,6 +166,8 @@ typedef int (*fn_attention_project_batch_dev)(ColiCudaTensor *kv_b,ColiCudaTenso
 typedef int (*fn_attention_project_batch_dev_out)(ColiCudaTensor *kv_b,ColiCudaTensor *o_proj, float *out_dev,const float *q_dev,const float *latent_dev,const float *rope_dev, int S,int H,int Q,int R,int V,int K,int T,float scale);
 typedef int (*fn_pipe_add)(int device,float *x_dev,const float *t_dev,size_t n);
 typedef void * (*fn_pipe_alloc)(int device,size_t bytes);
+typedef void (*fn_ledger_label)(const char *kind,const char *name);
+typedef void (*fn_ledger_step)(void);
 typedef int (*fn_pipe_copy2d)(int device,float *dst,int dpitch,const float *src, int spitch,int width,int height);
 typedef int (*fn_pipe_download)(int device,const void *src,void *dst,size_t bytes);
 typedef void (*fn_pipe_free)(int device,void *p);
@@ -184,6 +208,7 @@ static struct {
     fn_device_at       device_at;
     fn_mem_info        mem_info;
     fn_device_integrated device_integrated;
+    fn_device_ats device_ats;
     fn_stats           stats;
     fn_group_stats     group_stats;
     fn_group_stats_device group_stats_device;
@@ -197,15 +222,30 @@ static struct {
     fn_tensor_upload_g tensor_upload_g;
     fn_dn_create dn_create; fn_dn_free dn_free; fn_dn_set_state dn_set_state; fn_dn_get_state dn_get_state; fn_dn_step dn_step;   /* optional: gated delta layer on the device */
     fn_tensor_overwrite tensor_overwrite;   /* optional: DLLs before it leave it NULL */
+    fn_ragged_forget ragged_forget;         /* optional: DLLs before it leave it NULL */
     fn_host_register host_register; fn_host_unregister host_unregister; fn_planar_rows planar_rows;   /* optional: the tier's RAM staged for a prompt chunk */
     fn_block_elems block_elems;   /* optional: a GGUF's block formats on the device */
     fn_tensor_upload_at tensor_upload_at;   /* optional: a block-format tensor in an arena's slot */
+    fn_tensor_upload_g_at tensor_upload_g_at;   /* optional: an int4 tensor with group scales in an arena's slot */
+    fn_tensor_dev tensor_dev;   /* optional: a resident tensor's device copy (an engine's own table for the chain's cc_moe) */
+    fn_upload_g_at_ok upload_g_at_ok;
+    fn_slot_fill_s4 slot_fill_s4; fn_tensor_at_g tensor_at_g;   /* optional: a native int4 expert in an arena's slot */
+    fn_tensor_at_f8 tensor_at_f8;   /* optional: an fp8 expert's matrix over an arena's slot */
+    fn_host_alloc host_alloc; fn_host_free host_free;           /* optional: page-locked staging for the tier's uploads */
     fn_chain_ops chain_ops;                 /* optional: the dense chain (cuda_chain.h); NULL = none */
     fn_tier_ops tier_ops;                   /* optional: the routed-expert tier (cu_tier_ops.h); NULL = none */
+    fn_ink_ops ink_ops;                     /* optional: inkling's bf16 matrices (backend_cuda_ink.h); NULL = none */
     fn_e8_set_grid     e8_set_grid;
     fn_fp8_set_lut     fp8_set_lut;
+    fn_tensor_upload_rows tensor_upload_rows;     /* optional: a block-format tensor a range of rows at a time */
     fn_matmul          matmul;
     fn_matmul_mxfp4    matmul_mxfp4;
+    fn_vision_attention vision_attention;
+    fn_hy4_attention hy4_attention;   /* optional: Hy4-Flash's decode attention on the card */
+    fn_vision_linear vision_linear;
+    fn_vision_blocks vision_blocks;
+    fn_matmul_i8act    matmul_i8act;
+    fn_tuned_default   tuned_default;
     fn_expert_mxfp4    expert_mxfp4;
     fn_tensor_free     tensor_free;
     fn_tensor_bytes    tensor_bytes;
@@ -222,6 +262,7 @@ static struct {
     fn_attention_project_batch_dev_out attention_project_batch_dev_out;
     fn_pipe_add pipe_add;
     fn_pipe_alloc pipe_alloc;
+    fn_ledger_label ledger_label; fn_ledger_step ledger_step;   /* optional: Ledger's map and window */
     fn_pipe_copy2d pipe_copy2d;
     fn_pipe_download pipe_download;
     fn_pipe_free pipe_free;
@@ -1289,16 +1330,15 @@ static int coli_cuda_load(void){
 
 #ifdef COLI_HIP_DLL
     /* No synchronisation here, and that is a traced conclusion rather than an
-     * assumption: coli_cuda_load has exactly three callers -- coli_cuda_init,
-     * coli_cuda_attention_project_ragged, and (via the wrapper of #1577)
-     * coli_cuda_available_device_count, which qwen36_tier.c calls while it is
-     * still choosing the devices to hand to init. colibri.c calls init on the
-     * main thread before model initialisation and therefore before any worker
-     * thread exists; the ragged path is reachable only after that init
-     * succeeded; and the tier's count is asked on that same main thread during
-     * start-up, before the tier has created any thread of its own. If a caller
-     * outside that start-up window ever appears, or the guard in colibri.c
-     * moves, this needs an explicit lock instead. */
+     * assumption: coli_cuda_load has three callers: coli_cuda_init,
+     * coli_cuda_available_device_count and coli_cuda_attention_project_ragged.
+     * colibri.c calls init on the main thread before model initialisation and
+     * before any worker thread exists. qwen36_tier.c's qt_init asks for the
+     * available count on that main thread during model load, while choosing
+     * the devices to pass to init and before creating the tier's workers.
+     * The ragged path is reachable only after init succeeded. If a concurrent
+     * caller ever appears, or either start-up path moves outside this window,
+     * this needs an explicit lock instead. */
     if(!coli_hip_configure(&cfg)) return 0;
     runtime = coli_hip_acquire_runtime(&cfg);
     if(!runtime){
@@ -1443,6 +1483,9 @@ static int coli_cuda_load(void){
      * "not integrated" (0), so the RAM-budget correction simply doesn't apply
      * rather than taking the whole GPU backend down over one missing symbol. */
     RESOLVE_OPT(device_integrated, fn_device_integrated)
+    RESOLVE_OPT(device_ats, fn_device_ats)
+    RESOLVE_OPT(ledger_label, fn_ledger_label)
+    RESOLVE_OPT(ledger_step, fn_ledger_step)
     RESOLVE(stats,          fn_stats)
     RESOLVE(group_stats,    fn_group_stats)
     RESOLVE(group_stats_device, fn_group_stats_device)
@@ -1460,13 +1503,23 @@ static int coli_cuda_load(void){
     RESOLVE_OPT(dn_get_state, fn_dn_get_state)
     RESOLVE_OPT(dn_step, fn_dn_step)
     RESOLVE_OPT(tensor_overwrite, fn_tensor_overwrite)
+    RESOLVE_OPT(ragged_forget, fn_ragged_forget)
     RESOLVE_OPT(host_register, fn_host_register)
     RESOLVE_OPT(host_unregister, fn_host_unregister)
     RESOLVE_OPT(planar_rows, fn_planar_rows)
     RESOLVE_OPT(block_elems, fn_block_elems)
     RESOLVE_OPT(tensor_upload_at, fn_tensor_upload_at)
+    RESOLVE_OPT(tensor_upload_g_at, fn_tensor_upload_g_at)
+    RESOLVE_OPT(upload_g_at_ok, fn_upload_g_at_ok)
+    RESOLVE_OPT(tensor_dev, fn_tensor_dev)
+    RESOLVE_OPT(slot_fill_s4, fn_slot_fill_s4)
+    RESOLVE_OPT(host_alloc, fn_host_alloc)
+    RESOLVE_OPT(host_free, fn_host_free)
+    RESOLVE_OPT(tensor_at_g, fn_tensor_at_g)
+    RESOLVE_OPT(tensor_at_f8, fn_tensor_at_f8)
     RESOLVE_OPT(chain_ops, fn_chain_ops)
     RESOLVE_OPT(tier_ops, fn_tier_ops)
+    RESOLVE_OPT(ink_ops, fn_ink_ops)
     RESOLVE_OPT(e8_set_grid, fn_e8_set_grid)
     RESOLVE_OPT(fp8_set_lut, fn_fp8_set_lut)
     RESOLVE(matmul,         fn_matmul)
@@ -1474,8 +1527,17 @@ static int coli_cuda_load(void){
      * nothing by this name, and the wrapper's 0 is the engine's own "fall back
      * to CPU" result, so an older DLL still serves GLM and Qwen3.6 (#1405). */
     RESOLVE_OPT(matmul_mxfp4,   fn_matmul_mxfp4)
+    RESOLVE_OPT(tensor_upload_rows, fn_tensor_upload_rows)
+    RESOLVE_OPT(vision_attention, fn_vision_attention)
+    RESOLVE_OPT(hy4_attention, fn_hy4_attention)
+    RESOLVE_OPT(vision_linear, fn_vision_linear)
+    RESOLVE_OPT(vision_blocks, fn_vision_blocks)
+    /* Qwen3.8's exact int8 trunk product. Optional: an older DLL lacks it and the engine keeps the CPU path. */
+    RESOLVE_OPT(matmul_i8act,   fn_matmul_i8act)
+    /* A platform's measured defaults. Optional: an older DLL lacks it and every switch keeps the code's default. */
+    RESOLVE_OPT(tuned_default,  fn_tuned_default)
     RESOLVE_OPT(expert_mxfp4,   fn_expert_mxfp4)
-    RESOLVE_OPT(available_device_count, fn_available_device_count)   /* qwen36 tier (#1533); older DLLs fall back to device_count */
+    RESOLVE_OPT(available_device_count, fn_available_device_count)   /* older DLLs still support explicit device selection */
     RESOLVE(tensor_free,    fn_tensor_free)
     RESOLVE(tensor_bytes,   fn_tensor_bytes)
     /* Optional, same reasoning as e8_set_grid above: a DLL predating #687
@@ -1564,16 +1626,21 @@ int coli_cuda_device_count(void){
 
 /* qwen36_tier.c's device selection asks for the usable count; the loader had
  * no wrapper for it, so the first CUDA_DLL build of qwen36 that compiled the
- * tier in failed to link (#1533). It asks BEFORE coli_cuda_init -- the count
- * decides which devices init is given -- so this wrapper has to load the DLL
- * itself, exactly as coli_cuda_attention_project_ragged does: gating on
- * g_cuda.available alone answered 0 on every Windows host and the tier fell
- * back to the CPU path unless COLI_GPUS was set (#1577). Optional export:
- * a DLL predating it leaves the pointer NULL and the count falls back to
- * device_count(). */
+ * tier in failed to link (#1533). Device selection precedes coli_cuda_init,
+ * so this wrapper must load the DLL itself, as the ragged-attention wrapper
+ * does. Merely checking g_cuda.available silently returned zero before init.
+ * An older DLL without this export cannot discover visible devices through
+ * device_count: that function counts contexts created by init. */
 int coli_cuda_available_device_count(void){
+    /* The tier probes before init when no device list was supplied. */
     if(!coli_cuda_load()) return 0;
-    if(!g_cuda.available_device_count) return g_cuda.device_count();   /* a DLL from before the export */
+    if(!g_cuda.available_device_count){
+        /* device_count reports initialized contexts, not visible devices. */
+        fprintf(stderr, COLI_VENDOR_TAG " " COLI_BACKEND_DLL
+                " missing symbol coli_cuda_available_device_count; "
+                "rebuild the backend DLL or select devices with COLI_GPUS\n");
+        return 0;
+    }
     return g_cuda.available_device_count();
 }
 
@@ -1590,6 +1657,11 @@ int coli_cuda_mem_info(int device, size_t *free_bytes, size_t *total_bytes){
 int coli_cuda_device_integrated(int device){
     if(!g_cuda.available || !g_cuda.device_integrated) return 0;
     return g_cuda.device_integrated(device);
+}
+
+int coli_cuda_device_ats(int device){
+    if(!g_cuda.available || !g_cuda.device_ats) return 0;
+    return g_cuda.device_ats(device);
 }
 
 void coli_cuda_stats(int device, size_t *tensor_count, size_t *tensor_bytes){
@@ -1693,6 +1765,11 @@ int coli_cuda_tensor_overwrite(ColiCudaTensor *tensor, const void *weights, cons
     return g_cuda.tensor_overwrite(tensor, weights, scales);
 }
 
+void coli_cuda_ragged_forget(ColiCudaTensor *kv_b, const void *key, int from_pos){
+    if(!g_cuda.available || !g_cuda.ragged_forget) return;
+    g_cuda.ragged_forget(kv_b, key, from_pos);
+}
+
 int coli_cuda_host_register(void *p, size_t bytes){
     if(!g_cuda.available || !g_cuda.host_register) return 0;   /* older DLL: the host's step for those experts */
     return g_cuda.host_register(p, bytes);
@@ -1706,18 +1783,61 @@ int coli_cuda_planar_rows(int device, int D, int I){
 int coli_cuda_tensor_upload_at(ColiCudaTensor **tensor, void *dev, size_t cap, const void *weights, int fmt, int I, int O, int device){
     return g_cuda.available && g_cuda.tensor_upload_at ? g_cuda.tensor_upload_at(tensor, dev, cap, weights, fmt, I, O, device) : 0;
 }
+int coli_cuda_tensor_upload_g_at(ColiCudaTensor **tensor, void *dev, size_t cap, const void *weights, const float *scales,
+                                 int fmt, int I, int O, int device, int gs){
+    return g_cuda.available && g_cuda.tensor_upload_g_at ? g_cuda.tensor_upload_g_at(tensor, dev, cap, weights, scales, fmt, I, O, device, gs) : 0;
+}
+int coli_cuda_upload_g_at_ok(void){ return g_cuda.available && g_cuda.upload_g_at_ok && g_cuda.tensor_upload_g_at ? g_cuda.upload_g_at_ok() : 0; }
+void *coli_cuda_host_alloc(int device, size_t bytes){
+    return g_cuda.available && g_cuda.host_alloc ? g_cuda.host_alloc(device, bytes) : NULL;
+}
+void coli_cuda_host_free(int device, void *p){
+    if(g_cuda.available && g_cuda.host_free) g_cuda.host_free(device, p);
+}
+int coli_cuda_slot_fill_s4(int device, void *dev_w, const void *w, size_t nw, float *dev_s, const float *s, size_t ns){
+    return g_cuda.available && g_cuda.slot_fill_s4 ? g_cuda.slot_fill_s4(device, dev_w, w, nw, dev_s, s, ns) : 0;
+}
+int coli_cuda_tensor_at_g(ColiCudaTensor **tensor, void *dev_w, float *dev_s, int I, int O, int device, int gs){
+    return g_cuda.available && g_cuda.tensor_at_g ? g_cuda.tensor_at_g(tensor, dev_w, dev_s, I, O, device, gs) : 0;
+}
+int coli_cuda_tensor_at_f8(ColiCudaTensor **tensor, void *dev_w, float *dev_s, int I, int O, int device){
+    return g_cuda.available && g_cuda.tensor_at_f8 ? g_cuda.tensor_at_f8(tensor, dev_w, dev_s, I, O, device) : 0;
+}
 int coli_cuda_block_elems(int fmt){
     if(!coli_cuda_load()) return 0;   /* asked before any device: the engine decides where a GGUF runs */
     return g_cuda.block_elems ? g_cuda.block_elems(fmt) : 0;   /* older DLL: no block formats */
 }
 
 const ColiCudaChainOps *coli_cuda_chain_ops(void){
+    /* asked before any device (qwen38's chain reserve on an FP8 snapshot): the DLL loads here, or the
+     * caller would keep "no chain" (cuda_chain.h's cc_ops) for the whole run */
+    if(!coli_cuda_load()) return NULL;
     if(!g_cuda.available || !g_cuda.chain_ops) return NULL;   /* older DLL: no chain, the per-matrix path */
     return g_cuda.chain_ops();
 }
 const CuTierOps *coli_cuda_tier_ops(void){
+    if(!coli_cuda_load()) return NULL;   /* the same: the tier's table asked before any device */
     if(!g_cuda.available || !g_cuda.tier_ops) return NULL;   /* older DLL: no CUDA tier, the experts on the CPU */
     return g_cuda.tier_ops();
+}
+int coli_cuda_tensor_upload_rows(ColiCudaTensor **tensor, const void *weights, int fmt, int I, int O, int device, int row0, int n){
+    return g_cuda.available && g_cuda.tensor_upload_rows ? g_cuda.tensor_upload_rows(tensor, weights, fmt, I, O, device, row0, n) : 0;
+}
+
+/* inkling's six (backend_cuda_ink.h) through the DLL's table. ink_cuda_init comes before any
+ * coli_cuda_init, so the table loads the DLL itself; a DLL without it (or no DLL) says no to
+ * each, and inkling runs on Vulkan or the CPU. */
+const ColiInkCudaOps *coli_cuda_ink_ops(void){
+    if(!coli_cuda_load() || !g_cuda.ink_ops) return NULL;
+    return g_cuda.ink_ops();
+}
+int ink_cuda_init(int dev){ const ColiInkCudaOps *o = coli_cuda_ink_ops(); return o ? o->init(dev) : -1; }
+size_t ink_cuda_free_bytes(void){ const ColiInkCudaOps *o = coli_cuda_ink_ops(); return o ? o->free_bytes() : 0; }
+void *ink_cuda_upload(const void *h, size_t n){ const ColiInkCudaOps *o = coli_cuda_ink_ops(); return o ? o->upload(h, n) : NULL; }
+int ink_cuda_download(void *h, const void *d, size_t n){ const ColiInkCudaOps *o = coli_cuda_ink_ops(); return o ? o->download(h, d, n) : -1; }
+void ink_cuda_free(void *d){ const ColiInkCudaOps *o = coli_cuda_ink_ops(); if(o) o->free(d); }
+int ink_cuda_matmul_bf16(float *y, const float *x, const void *W, int S, int I, int O){
+    const ColiInkCudaOps *o = coli_cuda_ink_ops(); return o ? o->matmul_bf16(y, x, W, S, I, O) : -1;
 }
 
 int coli_cuda_e8_set_grid(const void *grid){
@@ -1735,6 +1855,40 @@ int coli_cuda_matmul(ColiCudaTensor **tensor, float *y, const float *x,
                      int fmt, int S, int I, int O, int device, int gs){
     if(!g_cuda.available) return 0;
     return g_cuda.matmul(tensor, y, x, weights, scales, fmt, S, I, O, device, gs);
+}
+
+int coli_cuda_matmul_i8act(ColiCudaTensor *tensor, float *y, const signed char *xq, const float *sx,
+                           int S, int I, int O){
+    if(!g_cuda.available || !g_cuda.matmul_i8act) return 0;   /* 0 = the CPU path */
+    return g_cuda.matmul_i8act(tensor, y, xq, sx, S, I, O);
+}
+
+int coli_cuda_tuned_default(const char *knob, int generic){
+    if(!g_cuda.available || !g_cuda.tuned_default) return generic;   /* no table: the code's own default */
+    return g_cuda.tuned_default(knob, generic);
+}
+
+int coli_cuda_vision_attention(int device, float *out, const float *qkv, int n, int heads, int D, float scale){
+    if(!g_cuda.available || !g_cuda.vision_attention) return 0;   /* an older backend: the CPU's */
+    return g_cuda.vision_attention(device, out, qkv, n, heads, D, scale);
+}
+
+int coli_cuda_hy4_attention(int device, float *ctx, const float *q, int S, const float *new_rows,
+                            const int *new_slots, int nw, const int *idx, const int *offs, const void *w_dev,
+                            float *kv_dev, const float *sinks_dev, int H, int Q, int R, int V, int K, float scale){
+    if(!g_cuda.available || !g_cuda.hy4_attention) return 0;   /* an older backend: the CPU's */
+    return g_cuda.hy4_attention(device, ctx, q, S, new_rows, new_slots, nw, idx, offs, w_dev, kv_dev, sinks_dev, H, Q, R, V, K, scale);
+}
+
+int coli_cuda_vision_linear(int device, float *y, const float *x, const float *w, int S, int I, int O){
+    if(!g_cuda.available || !g_cuda.vision_linear) return 0;   /* an older backend: the CPU's */
+    return g_cuda.vision_linear(device, y, x, w, S, I, O);
+}
+
+int coli_cuda_vision_blocks(int device, float *x, int n, int heads, int D, int inter, float eps,
+                            const float *cos_t, const float *sin_t, const ColiCudaVisBlock *blocks, int count){
+    if(!g_cuda.available || !g_cuda.vision_blocks) return 0;   /* an older backend: the matrices one at a time */
+    return g_cuda.vision_blocks(device, x, n, heads, D, inter, eps, cos_t, sin_t, blocks, count);
 }
 
 int coli_cuda_matmul_mxfp4(float *y, const float *x, const unsigned char *q4,
@@ -1780,6 +1934,10 @@ size_t coli_cuda_alloc_footprint(size_t bytes){
 int coli_cuda_tensor_device(const ColiCudaTensor *tensor){
     if(!g_cuda.available) return -1;
     return g_cuda.tensor_device(tensor);
+}
+int coli_cuda_tensor_dev(const ColiCudaTensor *tensor, const void **w, const float **sc, int *gs){
+    /* an older DLL: none, and the engine keeps its routed experts on the host (glm53's MTP head) */
+    return g_cuda.available && g_cuda.tensor_dev ? g_cuda.tensor_dev(tensor, w, sc, gs) : 0;
 }
 
 /* ---- #111 pipeline wrappers ---- */
@@ -1834,6 +1992,14 @@ int coli_cuda_pipe_add(int device,float *x_dev,const float *t_dev,size_t n){
 void * coli_cuda_pipe_alloc(int device,size_t bytes){
     if(!g_cuda.available){ return NULL; }
     return g_cuda.pipe_alloc(device, bytes);
+}
+
+void coli_cuda_ledger_label(const char *kind,const char *name){
+    if(g_cuda.available && g_cuda.ledger_label) g_cuda.ledger_label(kind, name);
+}
+
+void coli_cuda_ledger_step(void){
+    if(g_cuda.available && g_cuda.ledger_step) g_cuda.ledger_step();
 }
 
 int coli_cuda_pipe_copy2d(int device,float *dst,int dpitch,const float *src, int spitch,int width,int height){

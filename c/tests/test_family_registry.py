@@ -110,6 +110,27 @@ MINIMAX_M3_FIXTURE = FamilyDescriptor(
 )
 
 
+def _qwen4_exp_text():
+    return {
+        "model_type": "qwen4_exp_text",
+        "num_hidden_layers": 48, "hidden_size": 2560, "vocab_size": 248320,
+        "max_position_embeddings": 262144, "eos_token_id": 248044,
+        "num_attention_heads": 24, "num_key_value_heads": 2, "head_dim": 256,
+        "rope_parameters": {"partial_rotary_factor": 1.001},
+        "layer_types": ["linear_attention"] * 36 + ["full_attention"] * 12,
+        "indexer_kv_heads": 1, "indexer_head_dim": 256,
+        "indexer_n_heads": 4, "indexer_budget": 2048, "indexer_compress_ratio": 4,
+        "linear_num_value_heads": 48, "linear_num_key_heads": 16,
+        "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4, "hc_count": 4, "hc_lowrank": 320,
+        "ple_layer_ids": [2], "ple_embed_dim": 2560,
+        "ple_conv_kernel_size": 4, "ngram_size": 3,
+        "heads_per_ngram": 8, "split_ngram_parts": 128,
+        "num_experts": 512, "moe_intermediate_size": 640,
+        "num_experts_per_tok": 10, "shared_expert_intermediate_size": 640,
+    }
+
+
 class FamilyRegistryTest(unittest.TestCase):
     def test_qwen36_public_metadata_advertises_gateway_tool_support(self):
         family = next(family for family in FAMILIES if family.id == "qwen36")
@@ -129,8 +150,8 @@ class FamilyRegistryTest(unittest.TestCase):
         # `logprobs_echo` is the numeric logprobs/echo channel: the engine emits one ECHO
         # frame per prompt position it read out, position 0 included. `submit_gbytes` is
         # the header SHAPE -- the seventh numeric field coli_submit_parse reads, which a
-        # sibling engine's six-field parser would take for a malformed key and answer with
-        # "bad submit extension". Neither is published metadata: they describe the engine
+        # sibling engine's six-field parser would take for a malformed key and refuse
+        # ("bad submit header"). Neither is published metadata: they describe the engine
         # link, not the user surface.
         by_id, _ = _build_registry(FAMILIES)
         for family_id, echo, gbytes in (("glm", True, True), ("mimo", True, True),
@@ -143,6 +164,12 @@ class FamilyRegistryTest(unittest.TestCase):
         caps = FamilyCapabilities(True, False, False, True)
         self.assertFalse(caps.logprobs_echo)
         self.assertFalse(caps.submit_gbytes)
+        # `seed` is the engine's word that it seeds each request from the SUBMIT key.
+        self.assertFalse(caps.seed)
+        seeded = {"qwen36", "glm53", "mimo"}
+        for family in FAMILIES:
+            with self.subTest(seeds=family.id):
+                self.assertEqual(family.capabilities.seed, family.id in seeded)
 
     def test_capabilities_carry_the_image_bit_for_families_with_an_image_path(self):
         # The bit says the gateway has a placeholder expansion for the family. Whether
@@ -153,8 +180,9 @@ class FamilyRegistryTest(unittest.TestCase):
         for family_id, expected in (("glm53", True), ("qwen38", True), ("qwen36", True),
                                     ("deepseek_v41", True), ("mimo", True),
                                     ("glm", True),   # Mistral-Large-4's pictures (expand_ml4_images); GLM-5.2's engine says vision=0
-                                    ("kimi", False),
-                                    ("inkling", False), ("olmoe", False),
+                                    ("inkling", True),   # Inkling-2's pictures (expand_inkling2_images); Inkling's renderer refuses them
+                                    ("nemochonk", True),   # expand_nemochonk_images; the engine says vision=0 without mmproj.gguf
+                                    ("kimi", False), ("olmoe", False),
                                     ("deepseek_v4", False), ("qwen_image", False)):
             with self.subTest(family=family_id):
                 self.assertIs(by_id[family_id].capabilities.image, expected)
@@ -336,24 +364,7 @@ class FamilyRegistryTest(unittest.TestCase):
         # int(256 * 1.001) is 256, so the derived-dimension check never sees
         # that the factor is larger than the head. The indexer dim is the
         # head dim too, or the sparse-indexer check would reject it first.
-        text = {
-            "model_type": "qwen4_exp_text",
-            "num_hidden_layers": 48, "hidden_size": 2560, "vocab_size": 248320,
-            "max_position_embeddings": 262144, "eos_token_id": 248044,
-            "num_attention_heads": 24, "num_key_value_heads": 2, "head_dim": 256,
-            "rope_parameters": {"partial_rotary_factor": 1.001},
-            "layer_types": ["linear_attention"] * 36 + ["full_attention"] * 12,
-            "indexer_kv_heads": 1, "indexer_head_dim": 256,
-            "indexer_n_heads": 4, "indexer_budget": 2048, "indexer_compress_ratio": 4,
-            "linear_num_value_heads": 48, "linear_num_key_heads": 16,
-            "linear_key_head_dim": 128, "linear_value_head_dim": 128,
-            "linear_conv_kernel_dim": 4, "hc_count": 4, "hc_lowrank": 320,
-            "ple_layer_ids": [2], "ple_embed_dim": 2560,
-            "ple_conv_kernel_size": 4, "ngram_size": 3,
-            "heads_per_ngram": 8, "split_ngram_parts": 128,
-            "num_experts": 512, "moe_intermediate_size": 640,
-            "num_experts_per_tok": 10, "shared_expert_intermediate_size": 640,
-        }
+        text = _qwen4_exp_text()
         family = _build_registry(FAMILIES)[1]["qwen4_exp_text"]
         over = type("R", (), {"descriptor": family, "family_config": text, "model_dir": "."})()
         with self.assertRaisesRegex(ValueError, "partial_rotary_factor"):
@@ -362,6 +373,19 @@ class FamilyRegistryTest(unittest.TestCase):
         exact["rope_parameters"]["partial_rotary_factor"] = 1.0
         ok = type("R", (), {"descriptor": family, "family_config": exact, "model_dir": "."})()
         self.assertEqual(planner_geometry(ok, 32).configured_experts, 512)
+
+    def test_qwen4_indexed_attention_counts_as_qsa_layer(self):
+        # transformers > 5.16.1 saves the QSA layers as indexed_attention.
+        family = _build_registry(FAMILIES)[1]["qwen4_exp_text"]
+        geometry = {}
+        for kind in ("full_attention", "qwen_sparse_attention", "indexed_attention"):
+            text = _qwen4_exp_text()
+            text["rope_parameters"]["partial_rotary_factor"] = 0.25
+            text["layer_types"] = ["linear_attention"] * 36 + [kind] * 12
+            resolved = type("R", (), {"descriptor": family, "family_config": text, "model_dir": "."})()
+            geometry[kind] = planner_geometry(resolved, 32)
+        self.assertEqual(geometry["indexed_attention"], geometry["full_attention"])
+        self.assertEqual(geometry["qwen_sparse_attention"], geometry["full_attention"])
 
     def test_qwen38_gguf_directory_is_sized_as_the_file_holds_it(self):
         # tools/gguf_import.py: resource_plan names each expert's slice of the
@@ -539,6 +563,7 @@ class FamilyRegistryTest(unittest.TestCase):
             "deepseek_v4": {
                 "model_type": "deepseek_v4",
                 "hidden_size": 2048,
+                "hc_mult": 4,
                 "num_hidden_layers": 4,
                 "num_attention_heads": 16,
                 "head_dim": 32,
@@ -952,6 +977,7 @@ class FamilyRegistryTest(unittest.TestCase):
         config = {
             "model_type": "deepseek_v4",
             "hidden_size": 2048,
+            "hc_mult": 4,
             "num_hidden_layers": 4,
             "num_attention_heads": 16,
             "head_dim": 32,
@@ -982,6 +1008,7 @@ class FamilyRegistryTest(unittest.TestCase):
         config = {
             "model_type": "deepseek_v4",
             "hidden_size": 2048,
+            "hc_mult": 4,
             "num_hidden_layers": 4,
             "num_attention_heads": 16,
             "head_dim": 32,
@@ -1009,6 +1036,7 @@ class FamilyRegistryTest(unittest.TestCase):
         config = {
             "model_type": "deepseek_v4",
             "hidden_size": 2048,
+            "hc_mult": 4,
             "num_hidden_layers": 4,
             "num_attention_heads": 16,
             "head_dim": 32,
@@ -1024,18 +1052,54 @@ class FamilyRegistryTest(unittest.TestCase):
         family = by_id["deepseek_v4"]
         resolved = type("R", (), {"descriptor": family, "family_config": config,
                                    "model_dir": "."})()
-        geometry = planner_geometry(resolved, 32)
-        ctx = 32
         q_width = 16 * 32       # heads * head_dim
         oa_width = 4 * 64       # o_groups * o_lora_rank
-        expected = (ctx * (16 + 2 * q_width + 32 + oa_width) +
-                    max(16, 32)) * 4
-        self.assertEqual(geometry.workspace_bytes, expected)
+        row = 16 + 2 * q_width + 32 + oa_width
+        streams = 2 * 4 * 2048 * 4      # state + next: hc_mult * hidden floats a row
+
+        def expected(block_rows, segment_rows):
+            return (block_rows * row + max(16, 32)) * 4 + segment_rows * streams
+
+        # a short prompt: one block, one segment, both the context's rows
+        self.assertEqual(planner_geometry(resolved, 32).workspace_bytes, expected(32, 32))
+        # deepseek_v4.c's blocks are 128 rows and its segments 4096: past them nothing grows
+        self.assertEqual(planner_geometry(resolved, 1000).workspace_bytes, expected(128, 1000))
+        full = planner_geometry(resolved, 262144)
+        self.assertEqual(full.workspace_bytes, expected(128, 4096))
+        self.assertEqual(planner_geometry(resolved, 8192).workspace_bytes, full.workspace_bytes)
+        # the conversation's own state still scales with the context
+        self.assertGreater(full.context_state_bytes, planner_geometry(resolved, 8192).context_state_bytes)
+        # the engine's settings, read as its atoi does: V4_PREFILL_SEGMENT at least 64,
+        # V4_PREFILL_CHUNK in [1, 128] (anything else is 128)
+        cases = (({"V4_PREFILL_SEGMENT": "1024"}, expected(128, 1024)),
+                 ({"V4_PREFILL_SEGMENT": "16"}, expected(64, 64)),
+                 ({"V4_PREFILL_SEGMENT": "junk"}, expected(64, 64)),
+                 ({"V4_PREFILL_CHUNK": "32"}, expected(32, 4096)),
+                 ({"V4_PREFILL_CHUNK": "512"}, expected(128, 4096)),
+                 ({"V4_PREFILL_CHUNK": "0"}, expected(128, 4096)))
+        for env, want in cases:
+            with self.subTest(env=env), mock.patch.dict("os.environ", env):
+                self.assertEqual(planner_geometry(resolved, 262144).workspace_bytes, want)
+
+    def test_dsv4_geometry_needs_hc_mult(self):
+        # the engine refuses a config without hc_mult (deepseek_v4.c: required_int)
+        config = {
+            "model_type": "deepseek_v4", "hidden_size": 2048, "num_hidden_layers": 4,
+            "num_attention_heads": 16, "head_dim": 32, "q_lora_rank": 16, "o_groups": 4,
+            "o_lora_rank": 64, "sliding_window": 8, "index_head_dim": 24,
+            "n_routed_experts": 32, "compress_ratios": [0, 2, 4, 4],
+        }
+        by_id, _ = _build_registry(FAMILIES)
+        resolved = type("R", (), {"descriptor": by_id["deepseek_v4"], "family_config": config,
+                                   "model_dir": "."})()
+        with self.assertRaises(ValueError):
+            planner_geometry(resolved, 32)
 
     def test_dsv4_geometry_rejects_bad_compress_ratios(self):
         config = {
             "model_type": "deepseek_v4",
             "hidden_size": 2048,
+            "hc_mult": 4,
             "num_hidden_layers": 4,
             "num_attention_heads": 16,
             "head_dim": 32,
@@ -1066,6 +1130,7 @@ class FamilyRegistryTest(unittest.TestCase):
         config = {
             "model_type": "deepseek_v4",
             "hidden_size": 2048,
+            "hc_mult": 4,
             "num_hidden_layers": 4,
             "num_attention_heads": 16,
             "head_dim": 32,
@@ -1100,7 +1165,8 @@ class FamilyRegistryTest(unittest.TestCase):
         source = cli_path.read_text(encoding="utf-8")
         self.assertNotRegex(source, r"family\.(?:cli|gateway)_adapter\s+not in")
         self.assertNotIn("K3CHAT1", source)
-        self.assertEqual(source.count("if not family.has_gateway_adapter:"), 3)
+        # tune, chat, serve, tui and bench start the gateway: each checks the adapter first
+        self.assertEqual(source.count("if not family.has_gateway_adapter:"), 5)
         self.assertEqual(source.count("if not family.has_cli_adapter:"), 1)
         self.assertEqual(set(openai_server.family_ids()),
                          {family.id for family in FAMILIES})
@@ -1144,11 +1210,9 @@ class FamilyRegistryTest(unittest.TestCase):
             "inkling": "<|user|>hello {world}<|assistant|>",
             "kimi": "K3CHAT1\nM user 13\nhello {world}G 0\n\n",
             "olmoe": "<|user|>\nhello {world}\n<|assistant|>\n",
-            # Qwen3.6's generation prompt MUST open <think>: the model was
-            # never trained on the bare "assistant\\n" state and greedy argmax
-            # there lands on an EOS special (measured gen=0).
-            "qwen36": "<|im_start|>user\nhello {world}<|im_end|>\n"
-                      "<|im_start|>assistant\n<think>\n",
+            # qwen36's checkpoints ship different templates: `coli tune` renders
+            # through the gateway (tune_renders_chat, tests/test_tune_chat_prompt.py)
+            "qwen36": "hello {world}",
             "qwen38": "<|im_start|>system\nReasoning effort is set to xhigh. Please think carefully "
                       "through the task, validate key assumptions, consider plausible alternatives, "
                       "and prioritize correctness, consistency, and clarity in the final answer."
@@ -1158,6 +1222,13 @@ class FamilyRegistryTest(unittest.TestCase):
             # V4.1 ships its chat encoding as a Python module (encoding/encoding.py),
             # not a jinja template, so the replay prompt stays the bare text like V4.
             "deepseek_v41": "hello {world}",
+            "hy4_flash": "hello {world}",
+            # NemoChonk: render_chat_nemochonk's cue, the default effort (high) in its settings block
+            "nemochonk": '<s>[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]hello {world}[/INST]',
+            # Ergo: render_chat_ergo's cue with thinking on, after the template's default system turn
+            "ergo": ("System<ctrl0>You are Ergo, a model built by Amazon. You are a helpful agent that is good at "
+                     "everything. Do not present yourself as a real human being; act as a helpful assistant."
+                     "<ctrl100>\nUser<ctrl0>hello {world}<ctrl100>\nAssistant<ctrl0><ctrl1>"),
             # MiMo-V2.6: render_chat_mimo's cue with thinking on (its template's default)
             "mimo": "<|im_start|>user\nhello {world}<|im_end|><|im_start|>assistant\n<think>",
             # An image model has no chat template and nothing to tune; the
@@ -1166,6 +1237,8 @@ class FamilyRegistryTest(unittest.TestCase):
             # A decision model answers questions; it has no prompt to replay.
             "laya": "hello {world}",
             "gliner_decide": "hello {world}",
+            # speech to text: no chat template, the bare text
+            "qwen3_asr": "hello {world}",
         }
         self.assertEqual(
             {family.id: tuning_replay_prompt(family, prompt) for family in FAMILIES},

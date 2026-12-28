@@ -21,6 +21,16 @@
 /* The size of the list when Q38_MTP_VOCAB is unset. On replays of recorded drafts, 1,000 tokens
  * lost speed on short chats and 16,000 gained. */
 #define DRAFT_VOCAB_DEFAULT_TOP 16000
+/* The size beside the CUDA chain's card head (q38cc_head_card), which scores the list on the card:
+ * 64,000 of Qwen3.8's 151,936 tokens held 92-95 % of the picks against 81-84 % at 16,000, and
+ * 512-token answers gained 70.3-70.6 -> 74.1-74.8 tok/s (the whole vocabulary 69.9-71.2: its rows
+ * cost more than the picks they add) */
+#define DRAFT_VOCAB_CARD_TOP 64000
+/* The same for a vocabulary past DRAFT_VOCAB_BIG_VOCAB tokens (Qwen4's 248,320): each draft scores the list's lm_head
+ * rows, 0.28 ms at 64,000 against an 11 ms step on an RTX PRO 4000, and 32,000 held 98 % of English picks and the same
+ * acceptance on English, Italian and code; 256-token answers 110.7-112.4 -> 114.4 tok/s (Qwen4-35B-A3B UD-Q4_K_XL) */
+#define DRAFT_VOCAB_BIG_VOCAB 200000
+#define DRAFT_VOCAB_CARD_TOP_BIG 32000
 
 /* A token whose count is at least NUM/DEN of the count of the last listed one is almost as
  * frequent, so the list includes it instead of ending exactly at the N-th token. */
@@ -54,6 +64,7 @@ typedef struct {
     float *count;                         /* per token id; floats, so halving is exact and never rounds a count to 0 */
     uint8_t *in_list, *in_conversation;   /* per token id */
     int *list, list_n;                    /* ascending ids from the last rebuild, then the appended ones */
+    unsigned long long list_gen;          /* bumped on every rebuild so device copies can append deltas */
     int counted;                          /* tokens counted since the last halving */
     char *path;                           /* the counts file, allocated; set by draft_vocab_load */
     DraftVocabLoad found;                 /* what draft_vocab_load found at the path */
@@ -108,6 +119,7 @@ static void draft_vocab_rebuild(DraftVocab *v) {
         else if(zero_slots>0){in=1;zero_slots--;}
         if(in||v->in_conversation[id]){v->in_list[id]=1;v->list[v->list_n++]=id;}
     }
+    v->list_gen++;
 }
 
 static void draft_vocab_free(DraftVocab *v) {

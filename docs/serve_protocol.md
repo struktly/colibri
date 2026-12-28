@@ -36,7 +36,12 @@ served modalities are known before the first request. Today the one key is `visi
 (`1`: a vision tower is loaded; `0`: none — a text-only checkpoint, or a config that
 declares a tower whose tensors are not in the container). Engines that say nothing
 leave the server's flag unknown. glm53, qwen38, qwen36 and deepseek_v41 emit it;
-`openai_server.py` derives `/v1/models` `input_modalities` from it.
+`openai_server.py` derives `/v1/models` `input_modalities` from it. `concurrent=N` says
+the engine runs at most N requests at once over its `KV_SLOTS` slots (glm53: its slots, a
+decode step of each running request in turn; `1` with `GLM53_MUX=0`, one request at a time,
+each slot a cached conversation); the server then keeps the others
+in its queue instead of sending a `SUBMIT` the engine would answer `SLOT_BUSY`. Without
+it the server runs as many requests at once as there are slots.
 
 Two more keys say what kind of engine answers. `decide=1`: the engine takes
 `DECIDE` (below), and the gateway sends `POST /v1/systemone` to it as one record
@@ -109,7 +114,7 @@ DECIDE <id> <slot> <bytes>\n<payload>\n
   saved pins; the next request recomputes from a clean state. A control
   received after the complete prefill retains that valid prefix. Response time
   depends on one full prompt-layer (or one chunk) of work, not a fixed
-  millisecond bound. Image turns, prompt logprobs, layer dumps, qpack and
+  millisecond bound. Image turns, prompt logprobs, layer dumps, qpack, the Metal graph and
   `KV_SLOTS>1` retain their existing whole-prefill handling. The gateway logs
   a client that leaves mid-turn (reading the prompt or generating) and the
   moment the engine frees the slot.
@@ -137,8 +142,15 @@ TOPK <id> 5 <logprob> <hextext> ... ×5     # candidates for the sampled token (
 HITS <rows> <cols> <hex>                   # ~every 6 tokens: routed-expert bitmap since last HITS
 REPIN <layer> <eid> <old_tier> <gpu>       # live re-pin swap events, as they happen
 ...
-DONE <id> STAT <emitted> <tok_s> <hit_pct> <rss_gb> <prompt_tokens> <length_limited>
+DONE <id> STAT <emitted> <tok_s> <hit_pct> <rss_gb> <prompt_tokens> <length_limited> [cached=<n>]
 ```
+
+An engine that tracks prompt-prefix reuse appends `cached=<n>` (the exact number
+of prompt tokens skipped via live prefix reuse, pinned snapshots, prefix-store
+blocks, or cross-slot adoption, `0 <= n <= prompt_tokens`; DeepSeek V4 carries
+the same count as a bare integer in that position). The gateway exposes it as
+`usage.prompt_tokens_details.cached_tokens` on OpenAI completion routes and
+`usage.input_tokens_details.cached_tokens` on the Responses shim.
 
 and for `DECIDE`:
 
@@ -146,6 +158,11 @@ and for `DECIDE`:
 DECISION <id> <n>\n<n bytes of JSON>\n    # once
 DONE <id> STAT 0 <tok_s> 0.0 <rss_gb> <tokens_read> 0
 ```
+
+`<tok_s>` is the decode rate: `<emitted>` divided by the seconds from the end of
+the prompt's prefill to the end of decoding, so a long prompt does not lower it.
+`<hit_pct>` is the turn's own expert-cache hit rate: the hits and misses of this
+request (its prefill and decode), not the process's running totals.
 
 Kimi K3 emits a zero-byte `TOOL` frame immediately after `ACCEPT` for every
 chat request. That frame declares the sideband authoritative even when no tool
@@ -189,8 +206,6 @@ All telemetry is advisory: servers render what they know and skip the rest.
   `"colibri"` field.
 - `GET /experts` — the latest `EMAP`/`HITS` state: `{rows, cols, map, hits, seq,
   gpus, entropy, repin}`.
-- `GET /*` — static hosting of `web/dist` (SPA fallback, path-traversal-safe), plus
-  `experts.json` if published there (the measured expert atlas, #175/#218).
 
 ## Legacy protocol (`run_serve`, `coli chat`)
 
@@ -209,3 +224,7 @@ buffer). The cause rides the `STAT` line as an eighth token (`PROMPT_TOO_LONG`,
 right hint instead of an empty answer: `:reset` clears a full history, a
 shorter prompt (or a larger `CTX`) fits an over-long turn. Raise `CTX` or
 shorten the prompt; in chat, `\x02RESET` clears a full history.
+
+On the legacy interactive path, `coli chat` sends each prompt as one complete
+UTF-8 line. A `HISTORY_FULL` refusal leaves the history in place. Enter
+`:reset` explicitly, then enter your next prompt.

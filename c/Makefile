@@ -11,10 +11,12 @@
 DETECT_CC := $(if $(filter default,$(origin CC)),gcc,$(CC))
 TRIPLET   := $(shell $(DETECT_CC) -dumpmachine 2>/dev/null)
 
-MINGW  := $(findstring mingw,$(TRIPLET))
+# clang names the same MinGW target x86_64-w64-windows-gnu (MSYS2's clang, llvm-mingw)
+MINGW  := $(findstring mingw,$(TRIPLET))$(findstring windows-gnu,$(TRIPLET))
 CYGWIN := $(findstring cygwin,$(TRIPLET))
 DARWIN := $(findstring darwin,$(TRIPLET))
 LINUX  := $(findstring linux,$(TRIPLET))
+FREEBSD := $(findstring freebsd,$(TRIPLET))
 IS_WIN := $(MINGW)$(CYGWIN)
 
 # A gcc that targets the MSYS or Cygwin runtime (MSYS2's "MSYS" shell, or its plain
@@ -47,6 +49,7 @@ ifeq ($(IS_WIN),)
 UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
 DARWIN  := $(findstring Darwin,$(UNAME_S))
+FREEBSD := $(findstring FreeBSD,$(UNAME_S))
 endif
 endif
 
@@ -141,7 +144,41 @@ CFLAGS  = -D_FILE_OFFSET_BITS=64 -O3 -march=$(ARCH) -fopenmp -Wall -Wextra -Wno-
 # #pragma comment(lib,"psapi.lib") for MSVC, but MinGW gcc ignores that pragma
 # (warns), so link psapi explicitly or the build fails undefined-reference on
 # modern GCC (e.g. 16.x under UCRT). Harmless where the pragma also resolves it.
-LDFLAGS = -lm -fopenmp -static -lpsapi $(EXTRA_LDFLAGS)
+LDFLAGS = $(OMP_SPIN_LFLAGS) -lm -fopenmp -static -lpsapi $(EXTRA_LDFLAGS)
+# The -static link needs libgomp.a. Since gcc 16 MSYS2 ships it in its own package
+# (mingw-w64-ucrt-x86_64-libgomp) instead of pulling it in with gcc, so a fresh
+# install has -fopenmp but no archive, and the link stops with a bare
+# "cannot find -lgomp" (#1900, #2612). Ask the compiler where the archive is: when
+# it is missing, -print-file-name just echoes "libgomp.a" back. Warn up front and
+# name the package; the build still goes on, so goals that never link OpenMP are
+# not blocked. LIBGOMP_CHECK=0 silences it. clang's -fopenmp links LLVM's libomp.a
+# instead, from its own package (#2286).
+ifneq ($(LIBGOMP_CHECK),0)
+ifneq ($(filter-out clean%,$(or $(MAKECMDGOALS),all)),)
+OMP_LIB := $(if $(findstring clang,$(notdir $(DETECT_CC))),omp,gomp)
+OMP_PKG := $(if $(findstring clang,$(notdir $(DETECT_CC))),llvm-openmp,libgomp)
+OMP_DOC := $(if $(findstring clang,$(notdir $(DETECT_CC))),docs/deepseek-v4.md,docs/windows.md)
+ifeq ($(shell $(DETECT_CC) -print-file-name=lib$(OMP_LIB).a 2>/dev/null),lib$(OMP_LIB).a)
+$(warning $(DETECT_CC) has no lib$(OMP_LIB).a, so the -static -fopenmp link will fail with "cannot find -l$(OMP_LIB)". In the "MSYS2 UCRT64" shell run: pacman -S --needed mingw-w64-ucrt-x86_64-$(OMP_PKG) ($(OMP_DOC)))
+endif
+endif
+endif
+# MinGW's libgomp never spins: its barriers and the end of every parallel region wait on a
+# semaphore (config/posix/bar.c), so OMP_WAIT_POLICY and GOMP_SPINCOUNT do nothing here, and an
+# empty region costs 44 us at 16 threads (Ryzen 9 7940HX, Windows 11; about 1 us spinning).
+# A gcc build links omp_spin.c instead: the same OpenMP calls, with a team that spins between
+# regions, from a libgomp.a of its own (omp_spin/) that -fopenmp's -lgomp finds before MinGW's,
+# so a call it does not implement fails the link instead of reaching MinGW's runtime (ld takes
+# every -L for every -l, so OMP_SPIN_LFLAGS leads LDFLAGS). OMP_SPIN=0 links MinGW's libgomp.
+# clang (its MinGW triple says windows-gnu, gcc's mingw32) links LLVM's libomp, which spins (#2286).
+ifneq ($(OMP_SPIN),0)
+ifneq (,$(findstring mingw,$(TRIPLET)))
+ifeq (,$(findstring clang,$(notdir $(DETECT_CC))))
+OMP_SPIN_LIB := omp_spin/libgomp.a
+OMP_SPIN_LFLAGS := -Lomp_spin
+endif
+endif
+endif
 ifeq ($(LTO),1)
 CFLAGS  += -flto
 LDFLAGS += -flto
@@ -217,7 +254,11 @@ endif
 EXE     =
 else
 # --- Linux / *BSD x86-64 (percorso originale, invariato) ---
-CC      = gcc
+# FreeBSD: clang, the base system's compiler, whose -fopenmp links the base system's
+# libomp. gcc is a package there, and its libgomp has no thread affinity on FreeBSD
+# ("libgomp: Affinity not supported on this configuration") and decodes slower.
+# CC=gcc on the command line still builds with gcc.
+CC      = $(if $(FREEBSD),clang,gcc)
 # ARCH=native -> ottimizzato per QUESTA macchina (default, piu' veloce).
 # ARCH=x86-64-v3 -> binario PORTABILE su qualsiasi x86-64 moderno con AVX2 (per distribuire).
 # ARCH=x86-64 -> massima compatibilita' (niente AVX2: usa il path scalare di fallback).
@@ -260,6 +301,8 @@ INSTALL    ?= install
 #                   clean. See backend_loader.c and README "cuda-dll" below.
 CUDA      ?= 0
 CUDA_DLL  ?= 0
+# CUDA_STATIC=1 with CUDA=1 on Linux: the CUDA runtime linked in (a release's engine package needs only the driver)
+CUDA_STATIC ?= 0
 COLI_ANS  ?= 0
 DIETGPU_ROOT ?=
 DEEPGEMM  ?= 0
@@ -291,8 +334,8 @@ endif
 # CUDA target selection. Default `native` builds SASS for the build machine's GPU
 # only (fast local dev). A headless CI/Docker build has no GPU, so `-arch=native`
 # there detects nothing and the shipped coli_cuda.dll fails at first kernel dispatch.
-# For a portable/release DLL that runs on any Ampere..Blackwell card AND JITs on
-# newer archs, build with CUDA_ARCH=portable: it emits SASS for sm_80/86/89/90/120
+# For a portable/release DLL that runs on any Turing..Blackwell card AND JITs on
+# newer archs, build with CUDA_ARCH=portable: it emits SASS for sm_75/80/86/89/90/120
 # plus a compute_120 PTX fallback (sm_120 / RTX 50-series needs CUDA >= 12.8).
 # sm_121 (GB10 Spark) needs CUDA >= 12.9, so its gencode joins only when the
 # detected toolkit supports it — the portable floor stays 12.8. The version
@@ -300,7 +343,8 @@ endif
 # compute_120 PTX still JITs on sm_121).
 CUDA_ARCH ?= native
 ifeq ($(CUDA_ARCH),portable)
-CUDA_GENCODE = -gencode arch=compute_80,code=sm_80 \
+CUDA_GENCODE = -gencode arch=compute_75,code=sm_75 \
+               -gencode arch=compute_80,code=sm_80 \
                -gencode arch=compute_86,code=sm_86 \
                -gencode arch=compute_89,code=sm_89 \
                -gencode arch=compute_90,code=sm_90 \
@@ -314,8 +358,37 @@ ifeq ($(shell printf '%s\n' 12.9 $(NVCC_RELEASE) | sort -V 2>/dev/null | head -1
 CUDA_GENCODE += -gencode arch=compute_121,code=sm_121
 endif
 endif
+else ifeq ($(CUDA_ARCH),portable-arm)
+# The aarch64 release's engines (linux-aarch64-cuda13): GH200 (sm_90), GB200 (sm_100), Jetson Thor (sm_110) and GB10, the
+# DGX Spark (sm_121), with a compute_90 PTX the driver compiles for newer cards; CUDA >= 13.0 (sm_110)
+CUDA_GENCODE = -gencode arch=compute_90,code=sm_90 \
+               -gencode arch=compute_100,code=sm_100 \
+               -gencode arch=compute_110,code=sm_110 \
+               -gencode arch=compute_121,code=sm_121 \
+               -gencode arch=compute_90,code=compute_90
+else ifeq ($(CUDA_ARCH),portable-pre-ampere)
+# DeepSeek V4's Pascal/Volta/Turing preset, the same list as Makefile.deepseek-v4's
+# (see the reasoning there): the Windows coli_cuda_dsv4.dll is built here, and
+# the loader's "no usable backend" message names this preset with NO_TC=1.
+CUDA_GENCODE = -gencode arch=compute_61,code=sm_61 -gencode arch=compute_70,code=sm_70 \
+               -gencode arch=compute_75,code=sm_75 \
+               -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 \
+               -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90 \
+               -gencode arch=compute_90,code=compute_90
 else
 CUDA_GENCODE = -arch=$(CUDA_ARCH)
+endif
+# Blackwell's FP4 prompt experts (cuda_fp4.cu): the block-scaled MMA needs the arch-specific targets, so that
+# file alone is built for sm_120a (RTX 50, RTX PRO Blackwell) and sm_121a (GB10) where the build's cards
+# include them, and to nothing elsewhere (the backend's f16 tiles then take a prompt chunk's experts).
+FP4_COMMA := ,
+ifeq ($(CUDA_ARCH),native)
+CUDA_CC_NATIVE := $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d ' ')
+CUDA_FP4_GENCODE := $(if $(filter 12.0,$(CUDA_CC_NATIVE)),-gencode arch=compute_120a$(FP4_COMMA)code=sm_120a,$(if $(filter 12.1,$(CUDA_CC_NATIVE)),-gencode arch=compute_121a$(FP4_COMMA)code=sm_121a))
+else ifeq ($(CUDA_ARCH),portable)
+CUDA_FP4_GENCODE := -gencode arch=compute_120a,code=sm_120a $(if $(filter arch=compute_121%,$(CUDA_GENCODE)),-gencode arch=compute_121a$(FP4_COMMA)code=sm_121a)
+else
+CUDA_FP4_GENCODE := $(if $(filter sm_120 sm_120a,$(CUDA_ARCH)),-gencode arch=compute_120a$(FP4_COMMA)code=sm_120a,$(if $(filter sm_121 sm_121a,$(CUDA_ARCH)),-gencode arch=compute_121a$(FP4_COMMA)code=sm_121a))
 endif
 # NVCC_STD is a variable so an optional backend can raise the standard without
 # rewriting the whole flag line: DEEPGEMM=1 needs C++20, and replacing
@@ -340,8 +413,11 @@ NVCCFLAGS ?= -O3 -std=$(NVCC_STD) -ftz=false $(CUDA_GENCODE) -Xcompiler=-Wall,-W
 # under C++17 (noexcept is part of the function type since C++17). Force-include
 # a compat header that strips __THROW from the host pass; see
 # glibc_c23_math_compat.h. MSVC never sees glibc headers, so Linux-only.
+CUDA_GLIBC_MATH_COMPAT ?= 1
 ifneq ($(LINUX),)
+ifeq ($(CUDA_GLIBC_MATH_COMPAT),1)
 NVCCFLAGS += -Xcompiler=-include,$(CURDIR)/glibc_c23_math_compat.h
+endif
 endif
 endif
 # CUDA 13.1 host_config.h accepts only Visual Studio 2019-2022 and refuses
@@ -507,7 +583,7 @@ endif
 # and any two that each added a test conflicted on that line by construction; #386 hit it
 # twice while being rebased. A first attempt (#731) globbed tests/test_*.c, which was wrong
 # in the other direction: it promoted files that deliberately have no rule (a branch's
-# work-in-progress test, test_fse, test_tok, test_tok_kimi, test_vk_mxfp4) into gates, and
+# work-in-progress test, test_tok, test_tok_kimi, test_vk_mxfp4) into gates, and
 # they fail to link. Having a rule is the honest definition of "this is a gate".
 # RULE_NAMES is every `NAME$(EXE):` rule, with its directory; one pass over the
 # Makefile serves both TEST_RULES here and ENGINE_RULES (#1741, end of file).
@@ -521,12 +597,12 @@ TEST_RULES  := $(patsubst tests/%,%,$(filter tests/test_%,$(RULE_NAMES)))
 # arm64 (e.g. macOS): "unsupported option '-msse4.1' for target arm64-...".
 # Appended back below only on x86-64 hosts, alongside the other conditional
 # platform tests already handled the same way.
-# test_xdna_execution and test_xdna_failure are Windows-only for the same kind
-# of reason: they load tests/xdna_fake_helper.dll through the XDNA loader, which
-# is LoadLibraryExA. Off Windows the loader answers ABSENT by design, so there
-# is nothing for them to bind to, and the synthetic helper is a __declspec DLL
-# that gcc and clang refuse to compile. The other three XDNA owners (registry,
-# prepared state, QT state) touch no loader and stay portable gates.
+# test_xdna_execution and test_xdna_failure run on Windows and Linux: they load
+# the synthetic helper (tests/xdna_fake_helper.dll / .so) through the XDNA
+# loader, which is LoadLibraryExA or dlopen. Elsewhere the loader answers ABSENT
+# by design, so there is nothing for them to bind to. The other three XDNA
+# owners (registry, prepared state, QT state) touch no loader and stay portable
+# gates.
 # test_e8x4g64_loader takes a minted container directory on argv and prints its
 # usage (exit 2) without one, so it is a harness rather than a gate: it has a
 # rule here so it compiles under the suite's own $(CFLAGS) and its warnings are
@@ -537,37 +613,58 @@ TEST_RULES  := $(patsubst tests/%,%,$(filter tests/test_%,$(RULE_NAMES)))
 # (qwen38_tiny_fp8, gitignored); it runs from qwen38-tier-engine-check. test_qwen38_dn_gpu does the same from
 # qwen38-dn-gpu-check.
 TEST_EXCLUDE = test_uring test_deepseek_v4 test_v4_ownership test_v4_serve_framing \
-	test_segment_adapters_registration test_segment_adapters_real \
+	test_segment_adapters_registration test_segment_adapters_real test_olmoe_segment_real \
 	test_edge_adapters_registration test_edge_adapters_real \
-	test_xdna_execution test_xdna_failure \
-	test_gsgemv_sse41 test_qgemv_sse41 test_olmoe_dot_i8_16_sse41 test_st_f16_bf16_simd_sse41 test_qwen38_tier_engine test_qwen38_dn_gpu test_qwen38_cuda_chain \
-	test_e8x4g64_loader test_qwenimage_vae test_vk_tier \
-	test_i4_grouped_sse41 test_i4_grouped_sse41_o1 test_i4_grouped_sse41_no_contract test_idot_ssse3 \
+	test_xdna_execution test_xdna_failure test_npu_lane \
+	test_gsgemv_sse41 test_qgemv_sse41 test_olmoe_dot_i8_16_sse41 test_st_f16_bf16_simd_sse41 test_qwen38_tier_engine test_qwen38_fp8_scale_layout test_qwen38_dn_gpu test_qwen38_cuda_chain \
+	test_e8x4g64_loader test_qwenimage_vae test_qwenimage_vision test_vk_tier \
+	test_i4_grouped_sse41 test_i4_grouped_sse41_o1 test_i4_grouped_sse41_no_contract test_idot_ssse3 test_int_kernel_exact_ssse3 \
 	test_ggml_quants test_gguf_c test_gq_dot
-TEST_EXCLUDE += test_vk_chain test_vk_memtype test_glm53_vk_f32
+TEST_EXCLUDE += test_vk_chain test_vk_memtype test_glm53_vk_f32 test_vk_dev2_window test_vk_pcache
 # needs a CUDA device and the CUDA objects: make tests/test_cu_tier CUDA=1
 TEST_EXCLUDE += test_cu_tier
 # takes a fixture and the CPU build's logits on its command line (ci.yml, the int4 gs64 A/B step)
 TEST_EXCLUDE += test_qwen36_tier_stream_engine
+# runs qwen36.c's main on a GGUF named on its command line: tests/test_qwen36_gguf_hostdrop.py drives it
+TEST_EXCLUDE += test_qwen36_gguf_hostdrop
+# the chain's ops on Metal: needs METAL=1 and a GPU that finishes its work, run from metal-chain-check
+TEST_EXCLUDE += test_metal_chain
 TEST_BINS    = $(addprefix tests/,$(addsuffix $(EXE),$(filter-out $(TEST_EXCLUDE),$(TEST_RULES))))
 ifneq (,$(LINUX))
 TEST_BINS += tests/test_uring$(EXE)
 endif
-ifneq (,$(IS_WIN))
+ifneq (,$(IS_WIN)$(LINUX))
 TEST_BINS += tests/test_xdna_execution$(EXE) tests/test_xdna_failure$(EXE)
+# the Intel NPU lane's host side, on its synthetic helpers (the same loader shape)
+TEST_BINS += tests/test_npu_lane$(EXE)
 endif
 ifneq (,$(X86_64))
 TEST_BINS += tests/test_gsgemv_sse41$(EXE) tests/test_qgemv_sse41$(EXE) \
 	tests/test_olmoe_dot_i8_16_sse41$(EXE) tests/test_st_f16_bf16_simd_sse41$(EXE) \
 	tests/test_i4_grouped_sse41$(EXE) \
 	tests/test_i4_grouped_sse41_o1$(EXE) tests/test_i4_grouped_sse41_no_contract$(EXE) \
-	tests/test_idot_ssse3$(EXE)
+	tests/test_idot_ssse3$(EXE) tests/test_int_kernel_exact_ssse3$(EXE)
 endif
 ifeq ($(COLI_V4_SUPPORTED),1)
+TEST_BINS += tests/test_v4_gpu_devices$(EXE)
+TEST_BINS += tests/test_v4_hybrid_policy$(EXE) tests/test_k3_fill_budget$(EXE) tests/test_v4_bank_pair$(EXE)
 TEST_BINS += tests/test_deepseek_v4$(EXE) tests/test_v4_ownership$(EXE) \
 	tests/test_v4_serve_framing$(EXE) \
 	tests/test_segment_adapters_registration$(EXE) \
 	tests/test_edge_adapters_registration$(EXE)
+endif
+
+# omp_spin.c's runtime for the gcc builds on Windows (OMP_SPIN_LIB, above). Every NAME$(EXE)
+# rule has it as a prerequisite (the names with a dash too, which RULE_NAMES leaves out:
+# qpack-inspect, qwen36-canonical, colibri-tui), so no binary links MinGW's libgomp because it
+# was built first.
+ifneq ($(OMP_SPIN_LIB),)
+OMP_SPIN_EXES := $(shell sed -n 's|^\([A-Za-z0-9_/.-]*\)\$$(EXE):.*|\1|p' $(firstword $(MAKEFILE_LIST)))
+$(OMP_SPIN_LIB): omp_spin.c
+	@mkdir -p omp_spin
+	$(CC) $(CFLAGS) -c omp_spin.c -o omp_spin/omp_spin.o
+	$(AR) rcs $@ omp_spin/omp_spin.o
+$(addsuffix $(EXE),$(OMP_SPIN_EXES)): $(OMP_SPIN_LIB)
 endif
 
 # Windows CUDA/HIP DLL path: host links the loader, NOT cudart or amdhip64.
@@ -576,6 +673,8 @@ ifneq ($(IS_WIN),)
 ifeq ($(CUDA_DLL),1)
 CFLAGS  += -DCOLI_CUDA
 CUDA_OBJ = backend_loader.o cu_tier.o
+# inkling's bf16 matrices (backend_cuda_ink.cu) are in coli_cuda.dll too: the loader's ink_cuda_*
+INK_CUDA_OBJ = $(CUDA_OBJ)
 endif
 ifeq ($(HIP_DLL),1)
 # -DCOLI_CUDA keeps the existing shared GPU ABI (Linux HIP already reuses the
@@ -584,6 +683,8 @@ ifeq ($(HIP_DLL),1)
 # amdhip64 into the MinGW host is exactly what the DLL split exists to avoid.
 CFLAGS  += -DCOLI_CUDA -DCOLI_HIP_DLL
 CUDA_OBJ = backend_loader.o cu_tier.o
+# inkling's bf16 matrices (backend_cuda_ink.cu) are in coli_hip.dll too, as in coli_cuda.dll: the loader's ink_cuda_*
+INK_CUDA_OBJ = $(CUDA_OBJ)
 endif
 endif
 
@@ -600,9 +701,18 @@ ifeq ($(HIP),1)
 $(error choose CUDA=1 or HIP=1, not both)
 endif
 CFLAGS   += -DCOLI_CUDA
+ifeq ($(CUDA_STATIC),1)
+# A release's engine package (tools/release_components.py): the CUDA runtime linked in and no path to this machine's
+# toolkit, so the engines need only the NVIDIA driver (libcuda, which the static runtime opens). No engine calls
+# cuBLAS: readelf found libcudart their only CUDA library.
+LDFLAGS  += -L$(CUDA_HOME)/lib64 -lcudart_static -ldl -lrt -lpthread -lstdc++
+else
 LDFLAGS  += -L$(CUDA_HOME)/lib64 -Wl,-rpath,$(CUDA_HOME)/lib64 -lcudart -lcublasLt -lcublas -lstdc++
-CUDA_OBJ  = backend_cuda.o cuda_chain.o cu_xb.o cu_tier.o
-INK_CUDA_OBJ = backend_cuda_ink.o
+endif
+CUDA_OBJ  = backend_cuda.o cuda_chain.o cu_xb.o cu_tier.o cuda_fp4.o
+# inkling's bf16 dense matrices (backend_cuda_ink.o), and the expert tier Inkling-2's
+# experts run on (cu_tier.o over the backend)
+INK_CUDA_OBJ = backend_cuda_ink.o $(CUDA_OBJ)
 ifeq ($(COLI_ANS),1)
 ifeq ($(strip $(DIETGPU_ROOT)),)
 $(error DIETGPU_ROOT is required when COLI_ANS=1)
@@ -657,6 +767,8 @@ endif
 CFLAGS    += -DCOLI_CUDA
 LDFLAGS   += -L$(ROCM_HOME)/lib -Wl,-rpath,$(ROCM_HOME)/lib -lamdhip64 -lstdc++
 CUDA_OBJ   = backend_cuda.o cuda_chain.o cu_xb.o cu_tier.o
+# inkling's bf16 dense matrices and its expert tier, as the CUDA build
+INK_CUDA_OBJ = backend_cuda_ink.o $(CUDA_OBJ)
 GPUCC      = $(HIPCC)
 GPUFLAGS   = $(HIPCCFLAGS)
 GPUCC_NAME = hipcc (set ROCM_HOME or HIPCC)
@@ -664,11 +776,15 @@ GPUCC_NAME = hipcc (set ROCM_HOME or HIPCC)
 # it for a plain link the way nvcc adds cudart (#1499: `make hip-test` failed
 # with undefined hipStreamSynchronize and the suite never ran on ROCm).
 GPU_TEST_LIBS = -L$(ROCM_HOME)/lib -lamdhip64
+endif
 # rocWMMA needs matrix cores (MFMA gfx908+ / WMMA gfx11xx); on these archs its
 # headers static_assert (ROCm/TheRock#1944). Compile the WMMA paths out and
 # let backend_gpu_compat.h fall back via COLI_GPU_HAS_WMMA=0. The flag must
 # reach both hipcc passes, hence a compile define, not an arch macro. If a
-# HIP_ARCH=native build dies inside rocwmma, set the arch explicitly.
+# HIP_ARCH=native build dies inside rocwmma, set the arch explicitly. Linux's
+# HIP=1 and Windows' coli_hip.dll (hip-dll) alike: an RDNA2 card on Windows
+# (gfx1031, an RX 6700 XT) has no rocWMMA in its SDK either.
+ifneq ($(HIP)$(HIP_DLL),00)
 NO_WMMA_ARCHS = gfx803 gfx900 gfx902 gfx904 gfx906 gfx90c \
                 gfx1010 gfx1011 gfx1012 gfx1013 \
                 gfx1030 gfx1031 gfx1032 gfx1033 gfx1034 gfx1035 gfx1036 gfx1103
@@ -683,10 +799,104 @@ endif
 endif
 endif
 
+# SYCL=1 builds the SAME backend for Intel GPUs (Data Center GPU Max, the Arc B-series and
+# the Xe2 / Xe3 integrated parts) with oneAPI's icpx: the units in sycl/ are the dpct
+# migration of backend_cuda.cu, cuda_chain.cu and cu_xb.cu (sycl/MIGRATION.md) plus the
+# profile, device and matrix-engine layer of sycl/coli_sycl.h, exporting the coli_cuda_*
+# ABI, so the engines build with -DCOLI_CUDA exactly as the CUDA=1 / HIP=1 arms. Every
+# device decision is made at run time from the device (sycl/README.md); the AOT list only
+# decides which GPUs carry native code in the binary (any other JITs from the SPIR-V).
+#   make -C c qwen36 colibri SYCL=1 ARCH=x86-64-v4    (intel/oneapi-basekit, setvars sourced)
+#   SYCL_DEVICES=pvc,bmg   ocloc's -device list (SYCL_DEVICES=pvc for one card)
+#   SYCL_TARGETS=spir64    JIT only, no ocloc (the default spir64_gen is AOT for SYCL_DEVICES)
+# The C engine stays gcc's: icpx compiles only the SYCL units (fat objects: host code plus
+# the device IR), and one -fsycl-link step turns their device parts into a plain object
+# holding the AOT images and the runtime's registration (sycl/coli_sycl_dev.o), so the
+# existing gcc link lines take the SYCL objects like any other (checked: the gcc-linked
+# binary carries the pvc and bmg images and their registration; -fPIE on that step keeps
+# the PIE link free of text relocations). No icpx-driven final link is needed.
+SYCL         ?= 0
+ICPX         ?= icpx
+SYCL_DEVICES ?= pvc,bmg
+SYCL_TARGETS ?= spir64_gen
+# AOT precision experiment: both division and sqrt correctly rounded by IGC.
+# Default preserves the qualified OpenCL-precision kernels. Explicitly reject JIT
+# mode here: that needs runtime build-option plumbing, not an ignored setting.
+SYCL_IEEE_DIV_SQRT ?= 0
+ifneq ($(SYCL_IEEE_DIV_SQRT),0)
+ifneq ($(SYCL_IEEE_DIV_SQRT),1)
+$(error SYCL_IEEE_DIV_SQRT must be 0 or 1)
+endif
+endif
+ifeq ($(SYCL_IEEE_DIV_SQRT),1)
+ifneq ($(SYCL_TARGETS),spir64_gen)
+$(error SYCL_IEEE_DIV_SQRT=1 requires SYCL_TARGETS=spir64_gen)
+endif
+SYCL_AOT_MATH = -options -cl-fp32-correctly-rounded-divide-sqrt
+endif
+ifeq ($(SYCL_TARGETS),spir64_gen)
+SYCL_TARGET_FLAGS = -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen "-device $(SYCL_DEVICES) $(SYCL_AOT_MATH)"
+else
+SYCL_TARGET_FLAGS = -fsycl -fsycl-targets=$(SYCL_TARGETS)
+endif
+# -fp-model=precise: icpx defaults to fast math, which the migrated backend refuses by design
+# (its fmt=8 guard, sycl/MIGRATION.md). COLI_GPU_PORTABLE_ONLY keeps the NVIDIA-only arms
+# out, as the migration's input had them. The migrated units' own copies of
+# backend_gpu_compat.h and sycl_blocks.hpp sit beside them in sycl/, found first by their
+# quoted includes; the ABI headers come from -I. and dpct's helpers from -Isycl/include.
+ICPXFLAGS ?= -O3 -std=c++17 $(SYCL_TARGET_FLAGS) -fp-model=precise -fPIE -Wall -Wextra \
+             -Wno-unused-parameter -Wno-unused-function -I. -Isycl -Isycl/include -DCOLI_GPU_PORTABLE_ONLY=1
+# every unit in sycl/: the migrated .cpp and the hand-written .cpp (the profile, its
+# rules, the stubs, the XMX family when it lands), so a new unit needs no Makefile line
+SYCL_DNNL ?= 0
+SYCL_SRC = $(filter-out sycl/coli_sycl_dnnl.cpp,$(sort $(wildcard sycl/*.cpp)))
+SYCL_PROFILE_OBJ = sycl/coli_sycl_profile.o sycl/coli_sycl_profile_rules.o sycl/coli_sycl_stubs.o
+ifeq ($(SYCL_DNNL),1)
+ifneq ($(SYCL),1)
+$(error SYCL_DNNL=1 requires SYCL=1)
+endif
+ifeq (,$(strip $(DNNLROOT)))
+$(error SYCL_DNNL=1 requires DNNLROOT pointing to the tested oneDNN installation)
+endif
+SYCL_SRC += sycl/coli_sycl_dnnl.cpp
+SYCL_PROFILE_OBJ += sycl/coli_sycl_dnnl.o
+sycl/coli_sycl_dnnl.o: private DNNL_INC = -I"$(DNNLROOT)/include"
+SYCL_DNNL_LIBS = -L"$(DNNLROOT)/lib" -Wl,--push-state,--no-as-needed -ldnnl -Wl,--pop-state
+else ifneq ($(SYCL_DNNL),0)
+$(error SYCL_DNNL must be 0 or 1)
+endif
+SYCL_FAT_OBJ = $(SYCL_SRC:.cpp=.o)
+SYCL_DEV_OBJ = sycl/coli_sycl_dev.o
+SYCL_OBJ     = $(SYCL_FAT_OBJ) $(SYCL_DEV_OBJ)
+ifeq ($(SYCL),1)
+ifeq (,$(LINUX))
+$(error SYCL=1 is supported only on Linux)
+endif
+ifneq (,$(filter 1,$(CUDA) $(HIP) $(CUDA_DLL) $(HIP_DLL)))
+$(error choose SYCL=1 or CUDA=1 / HIP=1, not both: each builds the one backend_cuda.h ABI)
+endif
+# VK=1 stays independent, as it is of CUDA=1 (a build for a box with both kinds of card).
+# The gcc link also needs icpx's own runtime behind the fat objects' host code: libintlc
+# (the optimizer emits _intel_fast_memcpy / _intel_fast_memset at -O3) and the math
+# libraries an icpx-driven link would add (libimf, libsvml, libirng); all four are in the
+# basekit's LIBRARY_PATH (setvars) and in the runtime image's /opt/intel/oneapi/redist/lib.
+CFLAGS     += -DCOLI_CUDA -DCOLI_SYCL
+LDFLAGS    += -lsycl -lstdc++ -lintlc -limf -lsvml -lirng $(SYCL_DNNL_LIBS)
+CUDA_OBJ    = $(SYCL_OBJ) cu_tier.o
+GPUCC       = $(ICPX)
+GPUFLAGS    = $(ICPXFLAGS)
+GPUCC_NAME  = icpx (source /opt/intel/oneapi/setvars.sh or set ICPX)
+endif
+
 # METAL=1 adds an opt-in Apple-GPU backend (macOS only). The shader is compiled at
 # runtime, so no Xcode / offline metal compiler is required. Default build unchanged.
 METAL     ?= 0
 METAL_OBJ  =
+QWEN36_METAL_OBJ =
+QWEN36_GRAPH_CFLAGS =
+QWEN36_GRAPH_LDFLAGS =
+QWEN38_METAL_OBJ =
+QWEN38_METAL_CFLAGS =
 METALXX    = clang++ -x objective-c++ -std=gnu++17 -fobjc-arc -O3
 ifeq ($(METAL),1)
 ifeq (,$(DARWIN))
@@ -695,6 +905,22 @@ endif
 CFLAGS   += -DCOLI_METAL
 LDFLAGS  += -framework Metal -framework Foundation -lc++
 METAL_OBJ = backend_metal.o
+QWEN36_METAL_OBJ = qwen36_metal.o
+QWEN36_GRAPH_CFLAGS = -DQWEN36_METAL
+QWEN36_GRAPH_LDFLAGS = -framework Accelerate
+QWEN38_METAL_OBJ = qwen38_metal.o
+QWEN38_METAL_CFLAGS = -DQ38_METAL
+endif
+# METAL=1 without VK=1: the chain engines' Vulkan chain (vk_chain.h) on Metal, vk_metal.c on the Qwen3.6 graph's
+# runtime (qwen36_metal.o) with the chain's shaders in metal/chain.metal, and the routed-expert tier (vk_tier.c as
+# it is, vk_tier_metal.o) on vk_metal_tier.c's device side; COLI_VULKAN=1 turns them on, as Vulkan.
+CHAIN_METAL_OBJ =
+CHAIN_METAL_CFLAGS =
+ifeq ($(METAL),1)
+ifneq ($(VK),1)
+CHAIN_METAL_OBJ = vk_metal.o vk_metal_tier.o vk_tier_metal.o vk_metal_stubs.o qwen36_metal.o
+CHAIN_METAL_CFLAGS = -DCOLI_VULKAN
+endif
 endif
 
 # VK=1 adds an opt-in Vulkan compute backend (any Vulkan 1.2 driver, e.g. Mesa/RADV)
@@ -721,7 +947,7 @@ endif
 # vk_tier.o: the routed-expert tier the MoE engines share (vk_tier.h); an engine
 # that does not call it links nothing from it.
 VK_OBJ    = backend_vulkan.o vk_tier.o
-VK_SPV    = shaders/qmatmul.spv shaders/qmatmul_gate_up.spv shaders/qmatmul_bd.spv shaders/qmatmul_gate_up_bd.spv shaders/attention_absorb.spv shaders/rmsnorm.spv \
+VK_SPV    = shaders/qmatmul.spv shaders/qmatmul_gate_up.spv shaders/qmatmul_bd.spv shaders/qmatmul_gate_up_bd.spv shaders/attention_absorb.spv shaders/rmsnorm.spv shaders/vk_idle.spv \
             shaders/qmatmul_gemm.spv shaders/qmatmul_coop.spv shaders/expert_act.spv \
             shaders/expert_act_v4.spv shaders/qmatmul_grp.spv shaders/qmatmul_grp_gate_up.spv shaders/expert_sum.spv shaders/qmatmul_grp_gemv.spv shaders/qmatmul_grp_gemv_gate_up.spv
 # vk_chain.o: a layer's dense chain recorded into one submission (vk_chain.h), and
@@ -737,10 +963,16 @@ VK_SPV   += shaders/chain_mla.spv shaders/chain_hgemv.spv shaders/chain_dsa.spv
 VK_SPV   += shaders/chain_kda.spv shaders/chain_kda_rows.spv shaders/chain_mhc.spv
 # the int8 decode GEMV with per-matrix rows per workgroup (optional at run time)
 VK_SPV   += shaders/chain_gemv2.spv
-# DeepSeek V4.1 Flash and DeepSeek V4 attention (vk_chain.h: vkc_dsv4_*)
-VK_SPV   += shaders/chain_dsv4.spv
+# DeepSeek V4.1 Flash and DeepSeek V4 attention (vk_chain.h: vkc_dsv4_*), its
+# indexer's scores in tiles of rows on a module of their own (workgroup memory is
+# sized a module), and a prompt chunk's attention in three passes
+VK_SPV   += shaders/chain_dsv4.spv shaders/chain_dsv4_idx.spv shaders/chain_dsv4_pa.spv
+# Hy4-Flash's iHC, Engram gate, RoPE, KV rows, compressed indexer and sink attention (vk_chain.h: vkc_hy4_*)
+VK_SPV   += shaders/chain_hy4.spv
 # Kimi K3's attention residuals and SiTU-GLU (vk_chain.h)
 VK_SPV   += shaders/chain_ares.spv
+# Inkling-2's attention residuals, L2 clips and dynamic convolutions (vk_chain.h: vkc_ink2_*)
+VK_SPV   += shaders/chain_ink2.spv
 # the router's pick on the device, every MoE engine's kind (vk_chain.h: vkc_route)
 VK_SPV   += shaders/chain_route.spv shaders/chain_fetch.spv
 # the routed experts on the device, their weights by address (vk_chain.h: vkc_moe)
@@ -762,11 +994,13 @@ VK_SPV   += shaders/qmatmul_grp_q.spv shaders/qmatmul_grp_gate_up_q.spv
 VK_SPV   += shaders/qmatmul_grp_qc.spv shaders/qmatmul_grp_gate_up_qc.spv
 # inkling's chain ops (made on first use): the short convolution and the attention
 # with its relative-position bias
-VK_SPV   += shaders/chain_sconv.spv shaders/chain_relattn.spv
+VK_SPV   += shaders/chain_sconv.spv shaders/chain_relattn.spv shaders/chain_relattn_tile.spv
 # blocked attention for prompt chunks (made on first use; vk_chain.c, chain_attnb.comp)
 VK_SPV   += shaders/chain_attnb.spv
 # a grid of copy regions in one dispatch (made on first use; vk_chain.c, chain_copy2d.comp)
 VK_SPV   += shaders/chain_copy2d.spv
+# prism.hadamard's activation rotation (made on first use; vk_chain.c, chain_hadamard.comp)
+VK_SPV   += shaders/chain_hadamard.spv
 # the int8/int4 prompt GEMM on the matrix units (optional at run time)
 VK_SPV   += shaders/chain_gemm.spv
 # the KV cache split between the device and the host past the device's budget
@@ -800,19 +1034,40 @@ CFLAGS   += -DCOLI_XDNA
 XDNA_OBJ  = backend_xdna.o
 endif
 
+# Optional Intel NPU lane (OpenVINO), Inkling-2's routed experts in prompt chunks. Same
+# opt-in shape as XDNA=1: the host never links OpenVINO; backend_npu.c resolves the helper
+# (coli_npu.dll, built with MSVC by tools/build_npu_helper.cmd) beside the executable at
+# run time, so an NPU=1 build starts normally without NPU, OpenVINO or helper, and stays
+# off until `coli --npu` (COLI_NPU=1). See docs/intel-npu.md.
+NPU       ?= 0
+NPU_OBJ    =
+ifeq ($(NPU),1)
+CFLAGS   += -DCOLI_NPU
+NPU_OBJ   = backend_npu.o
+endif
+
 all: colibri$(EXE)
 
-# Tiny Kimi K3 fixture + vendor oracle.  The generator is numpy-only and
+# Tiny Kimi K3 fixture + vendor oracle (and K3.1's, the same weights plus the DSA
+# indexer, checked against tools/k3_ref.py: Moonshot ships no K3.1 modeling code).  The generator is numpy-only and
 # deterministic; ref.json is committed and comes from Moonshot's own modeling
 # code (tools/make_kimi_k3_ref.py, maintainer-run, SHA-256-pinned), so CI
 # needs neither torch nor network.  kimi_k3 builds on every platform, so
-# unlike the V4 targets this needs no support gate.
+# unlike the V4 targets this needs no support gate.  tests/kimi_k3_mirror_check.py
+# reads the routed experts from COLI_MODEL_MIRROR copies and expects the same tokens.
 .PHONY: kimi-k3-tiny-generate kimi-k3-tiny-check
 kimi-k3-tiny-generate:
 	$(PYTHON) tools/make_kimi_k3_tiny.py --output ./kimi_k3_tiny --force
+	$(PYTHON) tools/make_kimi_k3_tiny.py --output ./kimi_k31_tiny --force --k31
 
 kimi-k3-tiny-check: kimi-k3-tiny-generate kimi_k3$(EXE)
 	$(PYTHON) tests/test_kimi_k3_tiny.py \
+		--binary ./kimi_k3$(EXE) \
+		--fixture ./kimi_k3_tiny
+	$(PYTHON) tests/kimi_k3_mirror_check.py \
+		--binary ./kimi_k3$(EXE) \
+		--fixture ./kimi_k3_tiny
+	$(PYTHON) tests/kimi_k3_long_prompt_harness.py \
 		--binary ./kimi_k3$(EXE) \
 		--fixture ./kimi_k3_tiny
 	$(PYTHON) tests/test_kimi_k3_ckpt.py \
@@ -824,6 +1079,24 @@ kimi-k3-tiny-check: kimi-k3-tiny-generate kimi_k3$(EXE)
 	$(PYTHON) tests/test_kimi_k3_dashboard.py \
 		--binary ./kimi_k3$(EXE) \
 		--fixture ./kimi_k3_tiny
+	$(PYTHON) tests/kimi_k31_tiny_harness.py \
+		--binary ./kimi_k3$(EXE) \
+		--fixture ./kimi_k31_tiny
+	$(PYTHON) tests/test_kimi_k3_ckpt.py \
+		--binary ./kimi_k3$(EXE) \
+		--fixture ./kimi_k31_tiny
+	$(PYTHON) tests/kimi_k3_park_harness.py \
+		--binary ./kimi_k3$(EXE) \
+		--fixture ./kimi_k31_tiny
+	KIMI_K3_TINY=./kimi_k3_tiny $(PYTHON) -m unittest tests.test_kimi_k3_prefix_store
+	KIMI_K3_TINY=./kimi_k31_tiny $(PYTHON) -m unittest tests.test_kimi_k3_prefix_store
+
+# Kimi K3's CUDA chain (kimi_k3_cuchain.h) against the CPU on the tiny K3 and K3.1, on a machine
+# with a card: make CUDA=1 kimi-k3-cuda-chain-check
+.PHONY: kimi-k3-cuda-chain-check
+kimi-k3-cuda-chain-check: kimi-k3-tiny-generate kimi_k3$(EXE)
+	$(PYTHON) tests/kimi_k3_cuda_chain_harness.py --binary ./kimi_k3$(EXE) \
+		--k3 ./kimi_k3_tiny --k31 ./kimi_k31_tiny
 
 .PHONY: deepseek-v4 deepseek-v4-oracle deepseek-v4-tiny-generate \
 	deepseek-v4-tiny-check deepseek-v4-clean
@@ -836,8 +1109,8 @@ ifeq ($(COLI_V4_SUPPORTED),1)
 # CUDA=1 on Linux: the routed-expert tier on the CUDA device too (cu_tier.h), from this
 # Makefile's CUDA objects, which Makefile.deepseek-v4 links (V4_CUT_OBJS).
 V4_CUT_OBJS = $(if $(filter 1,$(CUDA)),$(if $(IS_WIN),,$(CUDA_OBJ)))
-deepseek-v4: $(VK_SPV) $(V4_CUT_OBJS)
-	$(MAKE) -f Makefile.deepseek-v4 ARCH=$(ARCH) V4_CUT_OBJS="$(V4_CUT_OBJS)" deepseek-v4
+deepseek-v4: $(VK_SPV) $(V4_CUT_OBJS) $(CHAIN_METAL_OBJ)
+	$(MAKE) -f Makefile.deepseek-v4 ARCH=$(ARCH) V4_CUT_OBJS="$(V4_CUT_OBJS)" V4_METAL_OBJS="$(CHAIN_METAL_OBJ)" deepseek-v4
 
 deepseek-v4-clean:
 	$(MAKE) -f Makefile.deepseek-v4 deepseek-v4-clean
@@ -858,6 +1131,13 @@ deepseek-v4-tiny-check: deepseek-v4-tiny-generate
 	$(PYTHON) tests/test_deepseek_v4_brio.py \
 		--binary $(CURDIR)/$(if $(IS_WIN),deepseek_v4.exe,deepseek_v4) \
 		--fixture $(CURDIR)/deepseek_v4_tiny
+
+# Windows + GPU: COLI_DSV4_DLL as a path loads a backend outside the engine's folder with
+# the CUDA runtime only on PATH. DSV4_DLL names a built coli_cuda_dsv4*.dll (copied, never changed).
+.PHONY: dsv4-dll-path-check
+dsv4-dll-path-check: deepseek-v4
+	@test -n "$(DSV4_DLL)" || { echo "usage: make dsv4-dll-path-check DSV4_DLL=C:/path/coli_cuda_dsv4.dll" >&2; exit 2; }
+	DSV4_TEST_DLL="$(DSV4_DLL)" $(PYTHON) tests/test_dsv4_dll_path.py -v
 
 deepseek-v4-oracle: deepseek-v4
 	@test -n "$(MODEL)" || { echo "usage: make deepseek-v4-oracle MODEL=/path/to/checkpoint" >&2; exit 2; }
@@ -898,7 +1178,7 @@ glm: colibri$(EXE)
 # rewrite it ONLY when they change (evaluated here at parse time, so the file's
 # timestamp moves exactly when the config moves). The binary and CUDA/loader objects depend
 # on it, so they relink on a config change and stay put otherwise. (#306)
-BUILD_CONFIG     := $(CC)|$(CFLAGS)|$(LDFLAGS)|CUDA=$(CUDA)|CUDA_DLL=$(CUDA_DLL)|ARCH=$(ARCH)|CUDA_ARCH=$(CUDA_ARCH)|METAL=$(METAL)|HIP=$(HIP)|HIP_DLL=$(HIP_DLL)|HIP_ARCH=$(HIP_ARCH)|VK=$(VK)|XDNA=$(XDNA)
+BUILD_CONFIG     := $(CC)|$(CFLAGS)|$(LDFLAGS)|CUDA=$(CUDA)|CUDA_DLL=$(CUDA_DLL)|CUDA_STATIC=$(CUDA_STATIC)|ARCH=$(ARCH)|CUDA_ARCH=$(CUDA_ARCH)|CUDA_GLIBC_MATH_COMPAT=$(CUDA_GLIBC_MATH_COMPAT)|METAL=$(METAL)|HIP=$(HIP)|HIP_DLL=$(HIP_DLL)|HIP_ARCH=$(HIP_ARCH)|VK=$(VK)|XDNA=$(XDNA)|NC_GPU_DLL=$(NC_GPU_DLL)|NPU=$(NPU)|SYCL=$(SYCL)|SYCL_TARGETS=$(SYCL_TARGETS)|SYCL_DEVICES=$(SYCL_DEVICES)|SYCL_IEEE_DIV_SQRT=$(SYCL_IEEE_DIV_SQRT)
 BUILD_CONFIG_OLD := $(shell cat .build-config 2>/dev/null)
 ifneq "$(BUILD_CONFIG)" "$(BUILD_CONFIG_OLD)"
 # $(file ...) writes via make's own primitive (GNU Make >= 4.0, 2013), NOT by
@@ -920,8 +1200,84 @@ endif
 endif
 .build-config: ;
 
-colibri$(EXE): colibri.c $(CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(VK_SPV) $(XDNA_OBJ) .build-config
-	$(CC) $(CFLAGS) colibri.c $(CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(XDNA_OBJ) -o colibri$(EXE) $(LDFLAGS)
+colibri$(EXE): colibri.c $(CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(VK_SPV) $(XDNA_OBJ) $(CHAIN_METAL_OBJ) .build-config
+	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) colibri.c $(CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(XDNA_OBJ) $(CHAIN_METAL_OBJ) -o colibri$(EXE) $(LDFLAGS)
+
+# NemoChonk (Mistral 5 Nano 95B-A7B), an engine of its own (nemochonk.c, the container from
+# tools/convert_nemochonk_int4.py). CUDA=1 links its own kernels (nemochonk_cuda.cu): the
+# prompt and the decode on the card, the CPU when there is none (COLI_CUDA=0 too). HIP=1 (Linux)
+# builds the same kernels with hipcc (nemochonk_mma.cuh's shuffles where there are no tensor cores).
+# Windows with HIP_DLL=1: the engine loads them from nemochonk_hip.dll (make nemochonk-hip-dll), as
+# it cannot link hipcc's objects; with CUDA_DLL=1 from nemochonk_cuda.dll (make nemochonk-cuda-dll),
+# as it cannot link nvcc's either. NC_GPU_DLL=1 builds the same loader on Linux, over
+# libnemochonk_gpu.so (make libnemochonk_gpu.so), to check it with CUDA.
+NC_CUDA_OBJ =
+NC_CUDA_CFLAGS =
+NC_GPU_LIBS =
+NC_GPUCC = "$(NVCC)" $(NVCCFLAGS) -Xcompiler -fopenmp
+ifeq ($(CUDA),1)
+NC_CUDA_OBJ = nemochonk_cuda.o
+NC_CUDA_CFLAGS = -DNC_CUDA
+endif
+ifeq ($(HIP),1)
+NC_CUDA_OBJ = nemochonk_cuda.o
+NC_CUDA_CFLAGS = -DNC_CUDA
+# (no -fopenmp: hipcc's is LLVM's runtime and the engine links gcc's; the experts' staging on one thread)
+NC_GPUCC = "$(HIPCC)" $(HIPCCFLAGS) -Wno-unknown-pragmas
+endif
+ifeq ($(HIP_DLL),1)
+NC_CUDA_CFLAGS = -DNC_CUDA -DNC_GPU_DLL
+endif
+ifneq ($(IS_WIN),)
+ifeq ($(CUDA_DLL),1)
+NC_CUDA_CFLAGS = -DNC_CUDA -DNC_GPU_DLL
+endif
+endif
+ifeq ($(NC_GPU_DLL),1)
+NC_CUDA_OBJ =
+NC_CUDA_CFLAGS = -DNC_CUDA -DNC_GPU_DLL
+NC_GPU_LIBS = -ldl
+endif
+ifneq ($(EXE),)
+.PHONY: nemochonk
+nemochonk: nemochonk$(EXE)
+endif
+nemochonk_cuda.o: nemochonk_cuda.cu nemochonk.h nemochonk_mma.cuh backend_gpu_compat.h
+	$(NC_GPUCC) -c nemochonk_cuda.cu -o nemochonk_cuda.o
+libnemochonk_gpu.so: nemochonk_cuda.cu nemochonk.h nemochonk_mma.cuh
+	"$(NVCC)" $(NVCCFLAGS) -Xcompiler -fopenmp,-fPIC -shared -DNC_GPU_LIB nemochonk_cuda.cu -o $@
+# macOS: the decode on the Apple GPU as libnemochonk_metal.dylib beside an engine built with NC_GPU_DLL=1
+#   make nemochonk NC_GPU_DLL=1 && make libnemochonk_metal.dylib
+libnemochonk_metal.dylib: nemochonk_metal.m metal/nemochonk.metal nemochonk.h
+	clang -x objective-c -std=gnu2x -fobjc-arc -O2 -Wall -Wextra -Wno-unused-parameter -dynamiclib nemochonk_metal.m -o $@ -framework Metal -framework Foundation
+# Windows, AMD: the kernels as nemochonk_hip.dll beside nemochonk.exe (built with HIP_DLL=1), the
+# SDK as for hip-dll. No OpenMP there: the experts' staging on one thread.
+#   make nemochonk-hip-dll HIP_DLL=1 HIP_SDK_ROOT=<sdk> HIP_ARCH=gfx1031
+.PHONY: nemochonk-hip-dll
+nemochonk-hip-dll: nemochonk_cuda.cu nemochonk.h nemochonk_mma.cuh backend_gpu_compat.h
+	@test -x "$(HIPCC)" || command -v "$(HIPCC)" >/dev/null 2>&1 || { echo "hipcc not found at \"$(HIPCC)\": set HIP_SDK_ROOT=<path>, HIP_BIN_DIR=<path> or HIPCC=<path>" >&2; exit 1; }
+	"$(HIPCC)" $(HIPCCFLAGS) -Wno-unknown-pragmas -shared -DNC_GPU_LIB \
+		--hip-path="$(HIP_SDK_ROOT)" \
+		-I"$(HIP_INCLUDE_DIR)" \
+		--rocm-device-lib-path="$(HIP_DEVICE_LIB_PATH)" \
+		-L"$(HIP_LIB_DIR)" -lamdhip64 \
+		nemochonk_cuda.cu -o nemochonk_hip.dll
+# Windows, NVIDIA: the kernels as nemochonk_cuda.dll beside nemochonk.exe (built with CUDA_DLL=1), nvcc with MSVC
+# as for cuda-dll (a shell with vcvars64), linking the CUDA runtime that goes beside it (cudart64_12.dll). No OpenMP
+# there, as in coli_cuda.dll: the experts' staging on one thread.
+#   make nemochonk.exe CUDA_DLL=1 && make nemochonk-cuda-dll CUDA_ARCH=portable
+.PHONY: nemochonk-cuda-dll
+nemochonk-cuda-dll: nemochonk_cuda.cu nemochonk.h nemochonk_mma.cuh backend_gpu_compat.h cuda_bd.cuh
+	@command -v "$(NVCC)" >/dev/null 2>&1 || { echo "nvcc not found: set CUDA_HOME or NVCC" >&2; exit 1; }
+	@command -v cl >/dev/null 2>&1 || { echo "cl.exe (MSVC) not in PATH: run vcvars64.bat first" >&2; exit 1; }
+	"$(NVCC)" $(NVCCFLAGS) -Xcompiler=-wd4068 -shared -DNC_GPU_LIB -L"$(CUDA_HOME)/lib/x64" -lcudart nemochonk_cuda.cu -o nemochonk_cuda.dll
+# nemochonk_mma.cuh's tensor-core instructions and their shuffle versions (NC_EMU_MMA, AMD's) against a CPU product
+.PHONY: nc-mma-check
+nc-mma-check:
+	"$(NVCC)" $(NVCCFLAGS) tests/nc_mma_check.cu -o tests/nc_mma_check_tc$(EXE) && ./tests/nc_mma_check_tc$(EXE)
+	"$(NVCC)" $(NVCCFLAGS) -DNC_EMU_MMA tests/nc_mma_check.cu -o tests/nc_mma_check_emu$(EXE) && ./tests/nc_mma_check_emu$(EXE)
+nemochonk$(EXE): nemochonk.c $(NC_CUDA_OBJ) .build-config
+	$(CC) $(CFLAGS) $(NC_CUDA_CFLAGS) nemochonk.c $(NC_CUDA_OBJ) -o nemochonk$(EXE) $(LDFLAGS) $(NC_GPU_LIBS)
 
 # Vulkan backend object (plain C + vulkan headers) and its SPIR-V shaders.
 backend_vulkan.o: backend_vulkan.c .build-config
@@ -1016,20 +1372,37 @@ backend_loader.o: backend_loader.c .build-config
 xdna-obj: backend_xdna.o
 backend_xdna.o: backend_xdna.c .build-config
 	$(CC) $(CFLAGS) -c backend_xdna.c -o $@
+# The Intel NPU lane's host side (NPU=1): resolves coli_npu.dll at run time, links nothing.
+backend_npu.o: backend_npu.c .build-config
+	$(CC) $(CFLAGS) -c backend_npu.c -o $@
+
+# The optional helper on Linux: the ONLY target that compiles against XRT, and
+# never part of `all` or `check`. Needs the XRT SDK (headers + libxrt_coreutil)
+# and a C++17 compiler; the runtime is found through the rpath set here, so the
+# helper can sit beside the executable with no LD_LIBRARY_PATH. On Windows the
+# helper is built with MSVC (see backend_xdna_helper.cpp).
+XRT_ROOT ?= /opt/xilinx/xrt
+CXX      ?= g++
+.PHONY: xdna-helper
+xdna-helper: libcoli_xdna.so
+libcoli_xdna.so: backend_xdna_helper.cpp
+	$(CXX) -std=c++17 -O2 -fPIC -shared -fvisibility=hidden -Wall -Wextra \
+		-I$(XRT_ROOT)/include $< -o $@ \
+		-L$(XRT_ROOT)/lib -Wl,-rpath,$(XRT_ROOT)/lib -lxrt_coreutil
 
 # Windows CUDA DLL: compile backend_cuda.cu with nvcc (+MSVC cl.exe as host
 # compiler, required by nvcc on Windows) into coli_cuda.dll. Run this from a
 # shell that has the MSVC environment set (e.g. after vcvars64.bat, or from a
 # "x64 Native Tools Command Prompt"). COLI_CUDA_BUILDING_DLL enables
 # __declspec(dllexport) so the 15 API symbols are exported.
-cuda-dll: backend_cuda.cu cuda_chain.cu cu_xb.cu backend_cuda.h cuda_chain.h cu_tier_ops.h fp8_format.h
+cuda-dll: backend_cuda.cu cuda_chain.cu cu_xb.cu backend_cuda_ink.cu backend_cuda.h cuda_chain.h cu_tier_ops.h fp8_format.h backend_cuda_ink.h ledger_map.h qwen36_cuda_profile.h
 	@command -v "$(NVCC)" >/dev/null 2>&1 || { echo "nvcc not found: set CUDA_HOME or NVCC" >&2; exit 1; }
 	@command -v cl >/dev/null 2>&1 || { echo "cl.exe (MSVC) not in PATH — run vcvars64.bat first" >&2; exit 1; }
 	# The banner is localized ("for x64" / "per x64" / "pour x64"): match the arch token only (#1531).
 	@cl 2>&1 | grep -qE "x64|AMD64" || { echo "cl.exe is the 32-bit (x86) compiler: nvcc then fails inside cuda_fp16.hpp with 'asm operand type size(8)'. Open 'x64 Native Tools Command Prompt for VS 2022' (or run vcvars64.bat), not the generic Developer Command Prompt (#1405)" >&2; exit 1; }
 	"$(NVCC)" $(NVCCFLAGS) -shared -DCOLI_CUDA_BUILDING_DLL \
 		-L"$(CUDA_HOME)/lib/x64" -lcudart \
-		backend_cuda.cu cuda_chain.cu cu_xb.cu -o coli_cuda.dll
+		backend_cuda.cu cuda_chain.cu cu_xb.cu backend_cuda_ink.cu -o coli_cuda.dll
 
 # Windows HIP DLL: the AMD sibling of cuda-dll above. hipcc compiles the SAME
 # backend_cuda.cu (through backend_gpu_compat.h) into coli_hip.dll, exporting
@@ -1052,7 +1425,7 @@ cuda-dll: backend_cuda.cu cuda_chain.cu cu_xb.cu backend_cuda.h cuda_chain.h cu_
 # survives. No path is hardcoded — see the HIP SDK contract above.
 #
 #   make hip-dll HIP_DLL=1 HIP_SDK_ROOT=<sdk> HIP_ARCH=gfx1151
-hip-dll: backend_cuda.cu cuda_chain.cu cu_xb.cu backend_cuda.h cuda_chain.h cu_tier_ops.h fp8_format.h backend_gpu_compat.h
+hip-dll: backend_cuda.cu cuda_chain.cu cu_xb.cu backend_cuda_ink.cu backend_cuda.h cuda_chain.h cu_tier_ops.h fp8_format.h backend_gpu_compat.h backend_cuda_ink.h qwen36_cuda_profile.h
 	@test -x "$(HIPCC)" || command -v "$(HIPCC)" >/dev/null 2>&1 || { echo "hipcc not found at \"$(HIPCC)\": set HIP_SDK_ROOT=<path>, HIP_BIN_DIR=<path> or HIPCC=<path>" >&2; exit 1; }
 	@test -d "$(HIP_INCLUDE_DIR)" || { echo "HIP include dir not found: \"$(HIP_INCLUDE_DIR)\" — set HIP_INCLUDE_DIR=<path>" >&2; exit 1; }
 	@test -f "$(HIP_INCLUDE_DIR)/hip/hip_runtime.h" || { echo "hip/hip_runtime.h missing under \"$(HIP_INCLUDE_DIR)\" — set HIP_INCLUDE_DIR=<path>" >&2; exit 1; }
@@ -1065,32 +1438,70 @@ hip-dll: backend_cuda.cu cuda_chain.cu cu_xb.cu backend_cuda.h cuda_chain.h cu_t
 		-I"$(HIP_INCLUDE_DIR)" \
 		--rocm-device-lib-path="$(HIP_DEVICE_LIB_PATH)" \
 		-L"$(HIP_LIB_DIR)" -lamdhip64 \
-		backend_cuda.cu cuda_chain.cu cu_xb.cu -o coli_hip.dll
+		backend_cuda.cu cuda_chain.cu cu_xb.cu backend_cuda_ink.cu -o coli_hip.dll
 
-backend_cuda_ink.o: backend_cuda_ink.cu backend_cuda_ink.h .build-config
-	@command -v "$(NVCC)" >/dev/null 2>&1 || { echo "nvcc not found: set CUDA_HOME or NVCC" >&2; exit 1; }
-	"$(NVCC)" $(NVCCFLAGS) -c backend_cuda_ink.cu -o $@
+backend_cuda_ink.o: backend_cuda_ink.cu backend_cuda_ink.h backend_gpu_compat.h cuda_uma.h .build-config
+	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
+	"$(GPUCC)" $(GPUFLAGS) -c backend_cuda_ink.cu -o $@
 
-backend_cuda.o: backend_cuda.cu backend_cuda.h cuda_bd.cuh cuda_chain.h fp8_format.h backend_gpu_compat.h .build-config
+backend_cuda.o: backend_cuda.cu backend_cuda.h cuda_bd.cuh cuda_uma.h cuda_route.cuh cuda_chain.h fp8_format.h backend_gpu_compat.h ledger_map.h .build-config qwen36_cuda_profile.h
 	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
 	"$(GPUCC)" $(GPUFLAGS) -c backend_cuda.cu -o $@
 
 # The dense chain on a CUDA device (cuda_chain.h): the backend's twin of vk_chain.c,
 # built into the same backend (one table export, coli_cuda_chain_ops).
-cuda_chain.o: cuda_chain.cu cuda_chain.h backend_cuda.h backend_gpu_compat.h .build-config
+cuda_chain.o: cuda_chain.cu cuda_chain.h cuda_lt.cuh cuda_route.cuh cuda_dsv4c.cuh cuda_glm53c.cuh cuda_k3c.cuh cuda_inkc.cuh cuda_dflash.cuh cuda_hy4c.cuh backend_cuda.h backend_gpu_compat.h .build-config qwen36_cuda_profile.h
 	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
 	"$(GPUCC)" $(GPUFLAGS) -c cuda_chain.cu -o $@
 
+# Blackwell's FP4 prompt experts (cuda_fp4.h): CUDA_FP4_GENCODE's targets in place of the build's, or the
+# build's (kernels of nothing, the table refusing every call) where it has none.
+cuda_fp4.o: cuda_fp4.cu cuda_fp4.h cuda_chain.h .build-config
+	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
+	"$(GPUCC)" $(if $(strip $(CUDA_FP4_GENCODE)),$(filter-out $(CUDA_GENCODE),$(GPUFLAGS)) $(CUDA_FP4_GENCODE) -DCOLI_FP4_SM120A,$(GPUFLAGS)) -c cuda_fp4.cu -o $@
+
 # The routed-expert tier on a CUDA device: vk_tier.c's logic (cu_tier.c compiles it again,
 # cu_tier.h) over the device side in cu_xb.cu (cu_tier_ops.h).
-cu_xb.o: cu_xb.cu cu_tier_ops.h cuda_bd.cuh vk_alloc.h backend_cuda.h backend_gpu_compat.h .build-config
+cu_xb.o: cu_xb.cu cu_tier_ops.h cuda_bd.cuh cuda_uma.h cuda_chain.h vk_alloc.h backend_cuda.h backend_gpu_compat.h .build-config
 	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
 	"$(GPUCC)" $(GPUFLAGS) -c cu_xb.cu -o $@
 cu_tier.o: cu_tier.c vk_tier.c vk_tier.h cu_tier.h cu_tier_ops.h .build-config
 	$(CC) $(CFLAGS) -c cu_tier.c -o $@
 
+# The SYCL units (SYCL=1): each a fat object (host code and device IR), then the one device
+# link that AOT-compiles every kernel for SYCL_DEVICES and wraps the images, with their
+# registration, into a plain object the gcc link takes. Pattern rule: a new unit in sycl/
+# builds with no line here.
+# The headers a unit may include, named so a reader can check them; the compile also writes
+# sycl/<unit>.d (-MMD -MP: the host compile's includes, dpct's helpers and this directory's
+# among them), read back below, so an edit to any header a unit really includes rebuilds it.
+SYCL_HDR = sycl/coli_sycl_kv.h sycl/chain_buffer.hpp sycl/coli_sycl.h sycl/coli_sycl_profile.h sycl/backend_sycl.h sycl/backend_gpu_compat.h sycl/sycl_blocks.hpp \
+           backend_cuda.h cuda_chain.h cu_tier_ops.h fp8_format.h vk_alloc.h
+sycl/%.o: sycl/%.cpp $(SYCL_HDR) .build-config
+	@command -v "$(ICPX)" >/dev/null 2>&1 || { echo "icpx not found: source /opt/intel/oneapi/setvars.sh or set ICPX (SYCL=1)" >&2; exit 1; }
+	"$(ICPX)" $(ICPXFLAGS) $(DNNL_INC) -MMD -MP -c $< -o $@
+ifeq ($(SYCL),1)
+-include $(SYCL_FAT_OBJ:.o=.d)
+endif
+$(SYCL_DEV_OBJ): $(SYCL_FAT_OBJ)
+	"$(ICPX)" $(SYCL_TARGET_FLAGS) -fPIE -fsycl-link $(SYCL_FAT_OBJ) -o $@
+# coli-sycl-list: the GPUs this backend would use, as text or (--json) for the launcher's
+# planner. Include the same optional hooks as the engine. A small link, built in
+# seconds; an order-only prerequisite of the device object, so every SYCL engine build leaves
+# it beside the engine.
+SYCL_LIST = coli-sycl-list$(EXE)
+$(SYCL_LIST): sycl/tools/coli_sycl_list.cpp $(SYCL_PROFILE_OBJ) $(SYCL_HDR)
+	"$(ICPX)" $(ICPXFLAGS) $< $(SYCL_PROFILE_OBJ) $(SYCL_DNNL_LIBS) -o $@
+$(SYCL_DEV_OBJ): | $(SYCL_LIST)
+# test_sycl_hello: the first kernel on each card, bit-checked against the host (the Level Zero
+# check `coli setup` ends a SYCL setup with, and `coli doctor --gpu`). The same host units as
+# coli-sycl-list and one small kernel, so this rule, not the pattern rule's link of every fat
+# object, builds it in seconds; `coli setup` builds it beside the engine.
+sycl/tests/test_sycl_hello$(EXE): sycl/tests/test_sycl_hello.cpp $(SYCL_PROFILE_OBJ) $(SYCL_HDR) sycl/tests/sycl_test_args.h
+	"$(ICPX)" $(ICPXFLAGS) $< $(SYCL_PROFILE_OBJ) $(SYCL_DNNL_LIBS) -o $@
 
-backend_cuda_dsv4.o: backend_cuda_dsv4.cu backend_cuda_dsv4.h .build-config $(DSV4_DEEPGEMM_DEP)
+
+backend_cuda_dsv4.o: backend_cuda_dsv4.cu backend_cuda_dsv4.h cuda_uma.h backend_cuda_dsv4_quant.cuh ledger_map.h .build-config $(DSV4_DEEPGEMM_DEP)
 	@command -v "$(NVCC)" >/dev/null 2>&1 || { echo "nvcc not found: set CUDA_HOME or NVCC" >&2; exit 1; }
 	"$(NVCC)" $(NVCCFLAGS) -c backend_cuda_dsv4.cu -o $@
 
@@ -1109,14 +1520,22 @@ deepgemm-fetch $(DEEPGEMM_STAMP):
 # backend_loader.c / coli_cuda.dll split. Run from a vcvars64 shell, like
 # cuda-dll. Two flavours ship side by side and the loader picks at runtime by
 # compute capability: coli_cuda_dsv4.dll is the GENERIC build (plain CUDA
-# kernels, any sm_80+ card; CUDA_ARCH=portable for a fat binary) and
+# kernels, any sm_80+ card; CUDA_ARCH=portable for a fat binary,
+# CUDA_ARCH=portable-pre-ampere NO_TC=1 adds Pascal, Volta and Turing) and
 # coli_cuda_dsv4_dg.dll the DeepGEMM sm_120a build (tensor-core prefill paths;
 # needs the sm120 DeepGEMM checkout at DEEPGEMM_HOME, see
 # patches-deepgemm-sm120-msvc.patch). Both need -lcuda for the TMA driver API.
 # DSV4_TC=0 leaves out the opt-in cuBLASLt MXFP8 path (DSV4_CUDA_TC=1 at run
 # time): the DLL then links no cuBLASLt and needs only cudart64_12.dll beside it
 # and the NVIDIA driver -- the form the Windows CUDA package ships (#2047):
-# cublasLt64_12.dll alone is hundreds of MB.
+# cublasLt64_12.dll alone is hundreds of MB. NO_TC=1, the name
+# Makefile.deepseek-v4 and the loader's advice use, means the same here.
+ifeq ($(NO_TC),1)
+ifeq ($(DSV4_TC),1)
+$(error NO_TC=1 means DSV4_TC=0, but DSV4_TC=1 is set (command line or environment): drop one)
+endif
+DSV4_TC ?= 0
+endif
 DSV4_TC ?= 1
 ifeq ($(DSV4_TC),0)
 DSV4_DLL_TC = -DCOLI_DSV4_NO_TC
@@ -1125,7 +1544,7 @@ else
 DSV4_DLL_TC =
 DSV4_DLL_LIBS = -lcublasLt -lcudart -lcuda
 endif
-cuda-dsv4-dll: backend_cuda_dsv4.cu backend_cuda_dsv4.h dsv4.def
+cuda-dsv4-dll: backend_cuda_dsv4.cu backend_cuda_dsv4.h backend_cuda_dsv4_quant.cuh ledger_map.h dsv4.def
 	@command -v "$(NVCC)" >/dev/null 2>&1 || { echo "nvcc not found: set CUDA_HOME or NVCC" >&2; exit 1; }
 	@command -v cl >/dev/null 2>&1 || { echo "cl.exe (MSVC) not in PATH — run vcvars64.bat first" >&2; exit 1; }
 	@cl 2>&1 | grep -qE "x64|AMD64" || { echo "cl.exe is the 32-bit (x86) compiler: nvcc then fails inside cuda_fp16.hpp with 'asm operand type size(8)'. Open 'x64 Native Tools Command Prompt for VS 2022' (or run vcvars64.bat), not the generic Developer Command Prompt (#1405)" >&2; exit 1; }
@@ -1138,7 +1557,7 @@ cuda-dsv4-dll: backend_cuda_dsv4.cu backend_cuda_dsv4.h dsv4.def
 # checkout into $(DEEPGEMM_HOME), see the DEEPGEMM block above); this target
 # fetches them on first use.
 DEEPGEMM_INC = -I"$(DEEPGEMM_HOME)/deep_gemm/include" -I"$(DEEPGEMM_HOME)/cutlass/include" -I"$(DEEPGEMM_HOME)/third-party/cutlass/include"
-cuda-dsv4-dg-dll: backend_cuda_dsv4.cu backend_cuda_dsv4.h dsv4.def $(DEEPGEMM_STAMP)
+cuda-dsv4-dg-dll: backend_cuda_dsv4.cu backend_cuda_dsv4.h backend_cuda_dsv4_quant.cuh dsv4.def $(DEEPGEMM_STAMP)
 	@command -v "$(NVCC)" >/dev/null 2>&1 || { echo "nvcc not found: set CUDA_HOME or NVCC" >&2; exit 1; }
 	@command -v cl >/dev/null 2>&1 || { echo "cl.exe (MSVC) not in PATH — run vcvars64.bat first" >&2; exit 1; }
 	@cl 2>&1 | grep -qE "x64|AMD64" || { echo "cl.exe is the 32-bit (x86) compiler: nvcc then fails inside cuda_fp16.hpp with 'asm operand type size(8)'. Open 'x64 Native Tools Command Prompt for VS 2022' (or run vcvars64.bat), not the generic Developer Command Prompt (#1405)" >&2; exit 1; }
@@ -1161,6 +1580,45 @@ backend_metal.o: backend_metal.mm backend_metal.h affine_quant.h
 metal-test: tests/test_backend_metal.mm backend_metal.mm backend_metal.h affine_quant.h
 	$(METALXX) tests/test_backend_metal.mm backend_metal.mm -framework Metal -framework Foundation -o backend_metal_test
 	./backend_metal_test
+
+# Qwen3.6 Metal layer: the kernels live in metal/qwen36.metal and are built
+# into qwen36_metal.o (#embed), so the executable needs no files at run time.
+QWEN36_METALC = clang -x objective-c -std=gnu2x -fobjc-arc -O2 -Wall -Wextra -Wno-unused-parameter
+qwen36_metal.o: qwen36_metal.m qwen36_gpu.h metal/qwen36.metal metal/chain.metal ggml_grids.h shaders/blockdec_table.h
+	$(QWEN36_METALC) -c qwen36_metal.m -o $@
+
+# Qwen4 / Qwen3.8 (qwen38) Metal layer: the prompt's GGUF matrix products and routed
+# experts (metal/qwen38.metal, built in with #embed like qwen36's).
+qwen38_metal.o: qwen38_metal.m qwen38_metal.h metal/qwen38.metal ggml_grids.h
+	$(QWEN36_METALC) -c qwen38_metal.m -o $@
+
+# Every Qwen3.6 kernel against a double-precision reference. No model needed.
+tests/test_qwen36_kernels: tests/test_qwen36_kernels.c qwen36_gpu.h qwen36_cpu_mm.h ggml_quants.h ggml_grids.h \
+                           matmul_f32.h qwen36_metal.o
+	$(CC) -O2 -Wall -Wextra -Wno-unused-function -std=c11 $< qwen36_metal.o -framework Metal -framework Foundation -framework Accelerate -lm -o $@
+
+.PHONY: test-qwen36-kernels
+test-qwen36-kernels: tests/test_qwen36_kernels
+	./tests/test_qwen36_kernels
+
+# qwen38's decode on the GPU, each operation against the CPU-side reference on random data at
+# the real model's shapes (no model needed): make test-qwen38-metal METAL=1
+tests/test_qwen38_metal: tests/test_qwen38_metal.c qwen38_metal.h ggml_quants.h qwen38_metal.o
+	$(CC) -O2 -Wall -Wextra -Wno-unused-function -std=c11 $< qwen38_metal.o -framework Metal -framework Foundation -lm -o $@
+
+.PHONY: test-qwen38-metal
+test-qwen38-metal: tests/test_qwen38_metal
+	./tests/test_qwen38_metal
+
+# The Metal graph against the CPU engine on a fixture the test writes (no
+# model needed). Needs a METAL=1 build of qwen36; where the graph cannot run
+# (the Apple Paravirtual device) it checks that the CPU engine takes over.
+# qwen36-canonical writes the fixture's experts.qc.
+.PHONY: test-qwen36-graph
+test-qwen36-graph: qwen36$(EXE) qwen36-canonical$(EXE)
+	$(if $(filter 1,$(METAL)),,$(error test-qwen36-graph needs METAL=1))
+	QWEN36_GRAPH_ENGINE=./qwen36$(EXE) QWEN36_CANONICAL_TOOL=./qwen36-canonical$(EXE) \
+		$(PYTHON) -m unittest -v tests.test_qwen36_graph
 
 # GLM-5.3 Metal correctness oracles. These exercise the clamped SwiGLU
 
@@ -1232,14 +1690,40 @@ rans: $(RANSLIB)
 $(RANSLIB): tools/rans_ctypes.c
 	$(CC) $(CFLAGS) -fPIC -shared $< -o $@ $(LDFLAGS)
 
-cuda-test: tests/test_mxfp4_expert_cuda.cu backend_cuda.cu backend_cuda.h fp8_format.h backend_gpu_compat.h tests/test_backend_cuda.cu tests/test_ragged_attention.cu tests/test_absorb_determinism.cu tests/test_mxfp4_cuda.cu tests/mxfp4_ref.c tests/test_fp8_warp_cuda.cu tests/test_fp8_cuda.cu tests/test_weights_owned_cuda.cu tests/test_cuda_fmt_trap_cuda.cu tests/test_alloc_footprint_cuda.cu tests/test_cuda_init_failure.cu
+# coli_cuda_expert_group_issue past 8 rows (the qwen36 tier's per-device group, up to
+# 32 rows): one 32-row issue, four 8-row issues and the pinned synchronous group must
+# give the same bits, per format. Needs a GPU; also run by cuda-test.
+.PHONY: expert-group-rows-test
+expert-group-rows-test: tests/test_expert_group_rows_cuda.cu backend_cuda.cu backend_cuda.h fp8_format.h backend_gpu_compat.h
+	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
+	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu tests/test_expert_group_rows_cuda.cu -o expert_group_rows_test$(EXE) $(GPU_TEST_LIBS)
+	./expert_group_rows_test$(EXE)
+
+cuda-test: tests/test_mxfp4_expert_cuda.cu tests/test_mxfp4_group_cuda.cu backend_cuda.cu backend_cuda.h fp8_format.h backend_gpu_compat.h tests/test_backend_cuda.cu tests/test_ragged_attention.cu tests/test_absorb_determinism.cu tests/test_mxfp4_cuda.cu tests/mxfp4_ref.c tests/test_fp8_warp_cuda.cu tests/test_fp8_tc_cuda.cu tests/test_fp8_cuda.cu tests/test_weights_owned_cuda.cu tests/test_cuda_fmt_trap_cuda.cu tests/test_alloc_footprint_cuda.cu tests/test_cuda_init_failure.cu tests/test_expert_group_rows_cuda.cu tests/test_vision_attention_cuda.cu tests/test_vision_blocks_cuda.cu tests/test_gemv_sk_part_cuda.cu tests/test_ragged_kv_cache_cuda.cu tests/test_bf16_cuda.cu
 	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
 	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu tests/test_backend_cuda.cu -o backend_cuda_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
 	./backend_cuda_test$(EXE)
+	# gemv_i8_w4's split partials with COLI_CUDA_SK_PART=0 and =1, each in its own process (the
+	# switch is read once): the same bits, the buffers a stream, a call past its buffer, a graph.
+	# Includes backend_cuda.cu itself, so only the test file is compiled.
+	"$(GPUCC)" $(GPUFLAGS) tests/test_gemv_sk_part_cuda.cu -o gemv_sk_part_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+	./gemv_sk_part_test$(EXE)
+	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu tests/test_expert_group_rows_cuda.cu -o expert_group_rows_test$(EXE) $(GPU_TEST_LIBS)
+	./expert_group_rows_test$(EXE)
 	"$(GPUCC)" $(GPUFLAGS) tests/test_cuda_init_failure.cu -o cuda_init_failure_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
 	./cuda_init_failure_test$(EXE)
 	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu tests/test_ragged_attention.cu -o ragged_attention_test$(EXE) $(GPU_TEST_LIBS)
 	./ragged_attention_test$(EXE)
+	# the ragged KV cache stays out of ColiCudaTensor: a pointer allocated only on the first
+	# ragged decode. Includes backend_cuda.cu itself so it reads sizeof and the field directly.
+	"$(GPUCC)" $(GPUFLAGS) tests/test_ragged_kv_cache_cuda.cu -o ragged_kv_cache_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+	./ragged_kv_cache_test$(EXE)
+	# the Qwen vision tower's attention on the card against double precision, and its bits launch to launch
+	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu tests/test_vision_attention_cuda.cu -o vision_attention_test$(EXE) $(GPU_TEST_LIBS)
+	./vision_attention_test$(EXE)
+	# the tower's matrices and whole blocks on the card against double precision
+	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu tests/test_vision_blocks_cuda.cu -o vision_blocks_test$(EXE) $(GPU_TEST_LIBS)
+	./vision_blocks_test$(EXE)
 	# weight_at's device-side refusal (the __trap()) on real silicon. The
 	# host-side half is tests/test_cuda_fmt_guard.c, which runs in the CPU
 	# suite and cannot execute device code. Includes backend_cuda.cu itself:
@@ -1247,6 +1731,15 @@ cuda-test: tests/test_mxfp4_expert_cuda.cu backend_cuda.cu backend_cuda.h fp8_fo
 	# API by design. Re-execs itself per probe (the trap poisons the context).
 	"$(GPUCC)" $(GPUFLAGS) tests/test_cuda_fmt_trap_cuda.cu -o cuda_fmt_trap_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
 	./cuda_fmt_trap_test$(EXE)
+	# fmt=9 (bf16): decode sweep over all 65536 bit patterns against st.h's
+	# bf16_to_f32, matmul parity against a double CPU reference, and the
+	# scale-free contract (upload/refresh/byte count with scales == NULL,
+	# plus the negative control that a scaled format still refuses NULL).
+	# Includes backend_cuda.cu itself, so only the test file is compiled.
+	# Runs early: it is the cheapest kernel test in the recipe and has no
+	# host-dependent failure mode.
+	"$(GPUCC)" $(GPUFLAGS) tests/test_bf16_cuda.cu -o bf16_cuda_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+	./bf16_cuda_test$(EXE)
 	# fmt=8 warp kernels (COLI_CUDA_F8_WARP): decode sweep, census + tail
 	# shapes, S-invariance, NaN/denormal policy. Includes backend_cuda.cu
 	# itself (kernel-level oracle), so only the test file is compiled.
@@ -1254,6 +1747,9 @@ cuda-test: tests/test_mxfp4_expert_cuda.cu backend_cuda.cu backend_cuda.h fp8_fo
 	# failure on some hosts and would otherwise abort the recipe first.
 	"$(GPUCC)" $(GPUFLAGS) tests/test_fp8_warp_cuda.cu -o fp8_warp_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
 	./fp8_warp_test$(EXE)
+	# fmt=8 groups on the tensor cores (COLI_CUDA_F8_TC): within the CPU's bound, the warp kernels' bits off
+	"$(GPUCC)" $(GPUFLAGS) tests/test_fp8_tc_cuda.cu -o fp8_tc_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+	./fp8_tc_test$(EXE)
 	# The batch and ragged absorb kernels must reproduce their own output: they
 	# reduce in a fixed tree order with no atomics, so two identical launches
 	# that disagree have read shared memory another thread was still writing.
@@ -1303,6 +1799,10 @@ cuda-test: tests/test_mxfp4_expert_cuda.cu backend_cuda.cu backend_cuda.h fp8_fo
 	./mxfp4_cuda_test$(EXE)
 	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu tests/test_mxfp4_expert_cuda.cu $(if $(filter 1,$(HIP)),-x none) tests/mxfp4_ref.o -o mxfp4_expert_cuda_test$(EXE) $(GPU_TEST_LIBS)
 	./mxfp4_expert_cuda_test$(EXE)
+	# fmt=7 expert groups (grouped_hidden_mx4_dual / grouped_down_mx4): the sync, pinned and
+	# issue/take calls against the expert MLP through quant.h, K%32==0 and short K, 1-9 rows
+	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu tests/test_mxfp4_group_cuda.cu $(if $(filter 1,$(HIP)),-x none) tests/mxfp4_ref.o -o mxfp4_group_cuda_test$(EXE) $(GPU_TEST_LIBS)
+	./mxfp4_group_cuda_test$(EXE)
 	# Allocator footprint (#687): what a cudaMalloc really takes off the card,
 	# which is what the expert tier has to be charged rather than the logical
 	# byte count. Runs LAST on purpose - it is the only test here that
@@ -1315,11 +1815,24 @@ cuda-test: tests/test_mxfp4_expert_cuda.cu backend_cuda.cu backend_cuda.h fp8_fo
 # The DeepSeek V4 kernels on their own: dense, batched attention and routed MoE
 # against the CPU reference in each test, then the generic build's kernel
 # variants (expert-major vs per-route MoE, warp vs block dense batch) against
-# each other bit for bit. Needs a GPU, so CI runs none of it; it does not
-# build these tests either, only backend_cuda_dsv4.cu itself.
-dsv4-cuda-test: tests/test_dsv4_dense_batch_cuda.c tests/test_dsv4_attention_batch_cuda.c tests/test_dsv4_moe_batch_cuda.c tests/test_dsv4_generic_bitwise_cuda.c tests/test_dsv4_bank_bytes_cuda.c backend_cuda_dsv4.h $(DSV4_CUDA_OBJ)
+# each other bit for bit, and the 128-block fp8 calls bit for bit against
+# coli_fp8_matvec_ref itself. Needs a GPU, so CI runs none of it; it does not
+# build these tests either, only backend_cuda_dsv4.cu itself. First, the
+# two-GPU start-up (peer probe, init rollback; it includes backend_cuda_dsv4.cu
+# with shims, so it links what the backend needs -- cuBLASLt for the default
+# tensor-core path, NCCL with NCCL=1 -- plus the driver API it asks whether a
+# context exists), then the decode MoE with experts on a peer GPU (peer
+# compute and in-place reads vs one GPU, and an injected peer failure; skips
+# without two peer-capable GPUs).
+dsv4-cuda-test: tests/test_dsv4_dense_batch_cuda.c tests/test_dsv4_attention_batch_cuda.c tests/test_dsv4_moe_batch_cuda.c tests/test_dsv4_generic_bitwise_cuda.c tests/test_dsv4_bank_bytes_cuda.c tests/test_dsv4_pin_overlap_cuda.c tests/test_dsv4_peer_init_cuda.cu tests/test_dsv4_peer_moe_cuda.c tests/test_dsv4_act_quant_cuda.c tests/deepseek_v4_native_quant.o backend_cuda_dsv4.cu backend_cuda_dsv4.h $(DSV4_CUDA_OBJ)
+	"$(NVCC)" $(NVCCFLAGS) tests/test_dsv4_peer_init_cuda.cu -o dsv4_peer_init_cuda_test$(EXE) -lcuda -lcublasLt $(if $(filter 1,$(NCCL)),-lnccl)
+	./dsv4_peer_init_cuda_test$(EXE)
+	$(CC) $(CFLAGS) tests/test_dsv4_peer_moe_cuda.c $(DSV4_CUDA_OBJ) -o dsv4_peer_moe_cuda_test$(EXE) $(LDFLAGS)
+	./dsv4_peer_moe_cuda_test$(EXE)
 	$(CC) $(CFLAGS) tests/test_dsv4_bank_bytes_cuda.c $(DSV4_CUDA_OBJ) -o dsv4_bank_bytes_cuda_test$(EXE) $(LDFLAGS)
 	./dsv4_bank_bytes_cuda_test$(EXE)
+	$(CC) $(CFLAGS) tests/test_dsv4_pin_overlap_cuda.c $(DSV4_CUDA_OBJ) -o dsv4_pin_overlap_cuda_test$(EXE) $(LDFLAGS)
+	./dsv4_pin_overlap_cuda_test$(EXE)
 	$(CC) $(CFLAGS) tests/test_dsv4_dense_batch_cuda.c $(DSV4_CUDA_OBJ) -o dsv4_cuda_test$(EXE) $(LDFLAGS)
 	./dsv4_cuda_test$(EXE)
 	$(CC) $(CFLAGS) tests/test_dsv4_attention_batch_cuda.c $(DSV4_CUDA_OBJ) -o dsv4_attention_cuda_test$(EXE) $(LDFLAGS)
@@ -1328,6 +1841,55 @@ dsv4-cuda-test: tests/test_dsv4_dense_batch_cuda.c tests/test_dsv4_attention_bat
 	./dsv4_moe_cuda_test$(EXE)
 	$(CC) $(CFLAGS) tests/test_dsv4_generic_bitwise_cuda.c $(DSV4_CUDA_OBJ) -o dsv4_generic_bitwise_cuda_test$(EXE) $(LDFLAGS)
 	./dsv4_generic_bitwise_cuda_test$(EXE)
+	$(CC) $(CFLAGS) tests/test_dsv4_act_quant_cuda.c tests/deepseek_v4_native_quant.o $(DSV4_CUDA_OBJ) -o dsv4_act_quant_cuda_test$(EXE) $(LDFLAGS)
+	./dsv4_act_quant_cuda_test$(EXE)
+
+# DSV4_CUDA_MOE_FUSED6 gate: the decode MoE's launch sequence and the fused cooperative
+# kernel on the same inputs, bit for bit (needs a GPU with cooperative launch). The test
+# is linked with backend_cuda_dsv4.cu itself, so it and the backend share one C runtime:
+# the switch is read with getenv on every call. Windows: run from a vcvars64 shell.
+.PHONY: dsv4-fused6-test
+dsv4-fused6-test: tests/test_dsv4_fused6_cuda.cu backend_cuda_dsv4.cu backend_cuda_dsv4.h
+	@command -v "$(NVCC)" >/dev/null 2>&1 || { echo "nvcc not found: set CUDA_HOME or NVCC" >&2; exit 1; }
+	"$(NVCC)" $(NVCCFLAGS) $(DSV4_DLL_TC) --expt-relaxed-constexpr --expt-extended-lambda \
+		$(if $(IS_WIN),-Xcompiler=/Zc:preprocessor -L"$(CUDA_HOME)/lib/x64") \
+		tests/test_dsv4_fused6_cuda.cu backend_cuda_dsv4.cu -o dsv4_fused6_cuda_test$(EXE) $(DSV4_DLL_LIBS)
+	./dsv4_fused6_cuda_test$(EXE)
+
+# V4_SPARSE_FAST: the decode step of the cached sparse attention (plain and indexed) with
+# the switch off and on, in two processes (it is read once), compared byte for byte; then
+# V4_SPARSE_VERIFY=1, which runs both kernels in one process and returns the old output.
+# Needs a GPU. Windows: coli_cuda_dsv4.dll of this tree beside the binary (make
+# cuda-dsv4-dll); elsewhere the backend objects ($(DSV4_CUDA_OBJ)).
+.PHONY: dsv4-sparse-fast-test
+dsv4-sparse-fast-test: tests/test_dsv4_sparse_fast_cuda.c backend_cuda_dsv4.h $(if $(IS_WIN),,$(DSV4_CUDA_OBJ))
+	$(CC) $(CFLAGS) tests/test_dsv4_sparse_fast_cuda.c $(if $(IS_WIN),backend_loader_dsv4.c,$(DSV4_CUDA_OBJ)) \
+		-o dsv4_sparse_fast_cuda_test$(EXE) $(LDFLAGS)
+	V4_SPARSE_FAST=0 ./dsv4_sparse_fast_cuda_test$(EXE) dsv4_sparse_fast_test_old.bin
+	V4_SPARSE_FAST=1 ./dsv4_sparse_fast_cuda_test$(EXE) dsv4_sparse_fast_test_new.bin
+	cmp dsv4_sparse_fast_test_old.bin dsv4_sparse_fast_test_new.bin
+	V4_SPARSE_FAST=1 V4_SPARSE_VERIFY=1 ./dsv4_sparse_fast_cuda_test$(EXE) dsv4_sparse_fast_test_verify.bin
+	cmp dsv4_sparse_fast_test_old.bin dsv4_sparse_fast_test_verify.bin
+	@echo "dsv4 sparse fast: old and fast kernels bit-identical"
+
+# V4_PREFILL_CHAIN: the prompt chunk's attention chain against the separate calls it
+# replaces (the batched wq_b, the host's norm and RoPE, the cached sparse attention, plain
+# and indexed, the host's inverse RoPE, wo_a + wo_b), bit for bit. Needs a GPU. Windows:
+# coli_cuda_dsv4.dll of this tree beside the binary; elsewhere the backend objects.
+.PHONY: dsv4-prefill-chain-test
+dsv4-prefill-chain-test: tests/test_dsv4_prefill_chain_cuda.c backend_cuda_dsv4.h $(if $(IS_WIN),,$(DSV4_CUDA_OBJ))
+	$(CC) $(CFLAGS) tests/test_dsv4_prefill_chain_cuda.c $(if $(IS_WIN),backend_loader_dsv4.c,$(DSV4_CUDA_OBJ)) 		-o dsv4_prefill_chain_cuda_test$(EXE) $(LDFLAGS)
+	./dsv4_prefill_chain_cuda_test$(EXE)
+
+# V4_ATTN_BATCH_PROJ: dsv4_cuda_proj_batch against per-call matvec, bit for bit (needs a GPU).
+# Windows: the DLL is loaded at run time and must sit next to the test binary (make
+# cuda-dsv4-dll first). On Linux build with CUDA=1: it links backend_cuda_dsv4.o, like
+# dsv4-cuda-test.
+.PHONY: dsv4-proj-batch-test
+dsv4-proj-batch-test: tests/test_dsv4_proj_batch_cuda.c backend_cuda_dsv4.h $(if $(IS_WIN),backend_loader_dsv4.c,$(DSV4_CUDA_OBJ))
+	$(CC) $(CFLAGS) -ffp-contract=off tests/test_dsv4_proj_batch_cuda.c $(if $(IS_WIN),backend_loader_dsv4.c,$(DSV4_CUDA_OBJ)) \
+		-o dsv4_proj_batch_cuda_test$(EXE) $(LDFLAGS)
+	./dsv4_proj_batch_cuda_test$(EXE)
 
 # Pure-CPU unit tests for the two headers the kernels consume. No GPU, no model.
 tests/test_dsv4_mhc$(EXE): tests/test_dsv4_mhc.c
@@ -1340,20 +1902,141 @@ tests/test_dsv4_quant$(EXE): tests/test_dsv4_quant.c
 cuda-chain-check: backend_cuda.o cuda_chain.o
 	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu cuda_chain.cu tests/test_cuda_chain.cu -o cuda_chain_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
 	./cuda_chain_test$(EXE)
+	$(MAKE) cuda-dsv4c-check
+	$(MAKE) cuda-glm53c-check
+	$(MAKE) cuda-k3c-check
+	$(MAKE) cuda-hy4c-check
+	$(MAKE) cuda-inkc-check
+# DeepSeek V4.1's layer ops on the CUDA chain (cuda_dsv4c.cuh) against the CPU's references.
+cuda-dsv4c-check: backend_cuda.o cuda_chain.o
+	$(CC) $(filter-out -MMD -MP -fopenmp,$(CFLAGS)) -c tests/cuda_dsv4c_ref.c -o tests/cuda_dsv4c_ref.o
+	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu cuda_chain.cu tests/test_cuda_dsv4c.cu $(if $(filter 1,$(HIP)),-x none) tests/cuda_dsv4c_ref.o -o cuda_dsv4c_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+	./cuda_dsv4c_test$(EXE)
+# GLM-5.3's layer ops on the CUDA chain (cuda_glm53c.cuh) against the CPU's references.
+cuda-glm53c-check: backend_cuda.o cuda_chain.o
+	$(CC) $(filter-out -MMD -MP -fopenmp,$(CFLAGS)) -ffp-contract=off -c tests/cuda_glm53c_ref.c -o tests/cuda_glm53c_ref.o
+	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu cuda_chain.cu tests/test_cuda_glm53c.cu $(if $(filter 1,$(HIP)),-x none) tests/cuda_glm53c_ref.o -o cuda_glm53c_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+	./cuda_glm53c_test$(EXE)
+
+# Kimi K3's residual mix and activation on the CUDA chain (cuda_k3c.cuh) against kimi_k3.c's arithmetic.
+cuda-k3c-check: backend_cuda.o cuda_chain.o
+	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu cuda_chain.cu tests/test_cuda_k3c.cu -o cuda_k3c_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+	./cuda_k3c_test$(EXE)
+
+# Hy4-Flash's ops on the CUDA chain (cuda_hy4c.cuh) against hy4_flash.c's arithmetic.
+cuda-hy4c-check: backend_cuda.o cuda_chain.o
+	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu cuda_chain.cu tests/test_cuda_hy4c.cu -o cuda_hy4c_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+	./cuda_hy4c_test$(EXE)
+
+# Inkling's and Inkling-2's ops on the CUDA chain (cuda_inkc.cuh) against the CPU's arithmetic.
+cuda-inkc-check: backend_cuda.o cuda_chain.o
+	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu cuda_chain.cu tests/test_cuda_inkc.cu -o cuda_inkc_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+	./cuda_inkc_test$(EXE)
+
+# DFlash2's drafter's convolution on the CUDA chain (cuda_dflash.cuh) against the CPU's arithmetic.
+cuda-dflash-check: backend_cuda.o cuda_chain.o
+	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu cuda_chain.cu tests/test_cuda_dflash.cu -o cuda_dflash_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+	./cuda_dflash_test$(EXE)
 
 hip-test:
 	$(MAKE) cuda-test HIP=1
+
+# The C side of the engines built with -DCOLI_CUDA, no toolkit needed: their CUDA chains'
+# host code. An ARM host with a card (DGX Spark, GH200, Jetson) builds it without the x86
+# SIMD kernels, so a name those alone define breaks only there; CI runs this at
+# ARCH=x86-64 (no AVX2) to see it on an x86 runner.
+CUDA_HOST_SRC = qwen38.c qwen36.c olmoe.c qwen36_tier.c backend_loader.c glm53.c deepseek_v41.c colibri.c kimi_k3.c inkling.c ergo.c
+cuda-host-syntax:
+	for f in $(CUDA_HOST_SRC); do $(CC) $(filter-out -MMD -MP,$(CFLAGS)) -fsyntax-only -DCOLI_CUDA $$f || exit 1; done
 
 # CI: compile the backend and its test binary WITHOUT executing them (for
 # runners with the toolchain but no GPU). Pass CUDA_ARCH/HIP=1+HIP_ARCH.
 gpu-compile: backend_cuda.o cuda_chain.o
 	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu cuda_chain.cu tests/test_cuda_chain.cu -o cuda_chain_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+	$(CC) $(filter-out -MMD -MP -fopenmp,$(CFLAGS)) -c tests/cuda_dsv4c_ref.c -o tests/cuda_dsv4c_ref.o
+	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu cuda_chain.cu tests/test_cuda_dsv4c.cu $(if $(filter 1,$(HIP)),-x none) tests/cuda_dsv4c_ref.o -o cuda_dsv4c_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+	$(CC) $(filter-out -MMD -MP -fopenmp,$(CFLAGS)) -ffp-contract=off -c tests/cuda_glm53c_ref.c -o tests/cuda_glm53c_ref.o
+	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu cuda_chain.cu tests/test_cuda_glm53c.cu $(if $(filter 1,$(HIP)),-x none) tests/cuda_glm53c_ref.o -o cuda_glm53c_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu cuda_chain.cu tests/test_cuda_k3c.cu -o cuda_k3c_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu cuda_chain.cu tests/test_cuda_inkc.cu -o cuda_inkc_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu cuda_chain.cu tests/test_cuda_dflash.cu -o cuda_dflash_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
 	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu tests/test_backend_cuda.cu -o backend_cuda_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
 	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu tests/test_ragged_attention.cu -o ragged_attention_test$(EXE) $(GPU_TEST_LIBS)
 	"$(GPUCC)" $(GPUFLAGS) backend_cuda.cu tests/test_absorb_determinism.cu -o absorb_determinism_test$(EXE) $(GPU_TEST_LIBS)
 	"$(GPUCC)" $(GPUFLAGS) tests/test_fp8_warp_cuda.cu -o fp8_warp_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+	"$(GPUCC)" $(GPUFLAGS) tests/test_fp8_tc_cuda.cu -o fp8_tc_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
 	"$(GPUCC)" $(GPUFLAGS) tests/test_weights_owned_cuda.cu -o weights_owned_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
 	"$(GPUCC)" $(GPUFLAGS) tests/test_cuda_fmt_trap_cuda.cu -o cuda_fmt_trap_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+	"$(GPUCC)" $(GPUFLAGS) tests/test_gemv_sk_part_cuda.cu -o gemv_sk_part_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+
+# fmt=8 groups on the tensor cores alone; BENCH=1 adds the kernels' time against the warp kernels
+fp8-tc-test: backend_cuda.cu backend_cuda.h fp8_format.h backend_gpu_compat.h tests/test_fp8_tc_cuda.cu
+	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
+	"$(GPUCC)" $(GPUFLAGS) tests/test_fp8_tc_cuda.cu -o fp8_tc_test$(EXE) $(ANS_NVCC_LIBS) $(GPU_TEST_LIBS)
+	./fp8_tc_test$(EXE)
+
+# SYCL=1 (sycl/README.md). sycl-compile: every SYCL object, no link (CI without a GPU, or
+# a check of one unit: make sycl/coli_sycl_profile.o SYCL=1). sycl-profile-test: the
+# host-only test of the profile's decisions (plain C++, no SYCL runtime: it runs anywhere).
+# sycl-test: that, plus the GPU tests built, not run (they need a card; sycl-chain-check
+# runs the chain's): the two migrated ones under their cuda-test names, and every other
+# sycl/tests/*.cpp as sycl/tests/<name> (the dispatch test, the XMX test, the next one
+# with no line here). The tests link the fat objects through icpx, which does their
+# device link itself.
+sycl-compile: $(SYCL_OBJ)
+sycl/tests/test_sycl_profile$(EXE): sycl/tests/test_sycl_profile.cpp sycl/coli_sycl_profile_rules.cpp sycl/coli_sycl_profile.h
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -Isycl sycl/tests/test_sycl_profile.cpp sycl/coli_sycl_profile_rules.cpp -o $@
+sycl-profile-test: sycl/tests/test_sycl_profile$(EXE)
+	./sycl/tests/test_sycl_profile$(EXE)
+sycl/tests/test_host_sync$(EXE): sycl/tests/test_host_sync.cpp sycl/coli_sycl_host_sync.h cuda_chain.h backend_cuda.h backend_names.h
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -pthread $< -o $@
+sycl-host-sync-test: sycl/tests/test_host_sync$(EXE)
+	./sycl/tests/test_host_sync$(EXE)
+sycl/tests/test_matmul_plan$(EXE): sycl/tests/test_matmul_plan.cpp sycl/coli_sycl_matmul_plan.h
+	$(CXX) -std=c++17 -O2 -Wall -Wextra $< -o $@
+sycl-matmul-plan-test: sycl/tests/test_matmul_plan$(EXE)
+	./sycl/tests/test_matmul_plan$(EXE)
+SYCL_GPU_TEST_SRC = $(filter-out sycl/tests/test_chain_sycl.cpp sycl/tests/test_backend_sycl.cpp sycl/tests/test_sycl_profile.cpp sycl/tests/test_host_sync.cpp sycl/tests/test_matmul_plan.cpp,$(sort $(wildcard sycl/tests/*.cpp)))
+ifeq ($(SYCL_DNNL),1)
+ATTN_TEST_PROFILE = $(filter-out sycl/coli_sycl_dnnl.o,$(SYCL_FAT_OBJ))
+sycl/tests/test_sycl_dnnl_attn$(EXE): sycl/tests/test_sycl_dnnl_attn.cpp sycl/coli_sycl_dnnl.cpp $(SYCL_HDR) .build-config $(ATTN_TEST_PROFILE)
+	"$(ICPX)" $(ICPXFLAGS) -I"$(DNNLROOT)/include" $< $(ATTN_TEST_PROFILE) $(SYCL_DNNL_LIBS) \
+	    -Wl,--wrap=dnnl_graph_sycl_interop_compiled_partition_execute_v2 \
+	    -Wl,--wrap=dnnl_graph_partition_compile -Wl,--wrap=dnnl_graph_compiled_partition_destroy \
+	    -Wl,--wrap=dnnl_engine_destroy -Wl,--wrap=dnnl_stream_destroy -Wl,--wrap=_Z17coli_sycl_is_openi -o $@
+else
+SYCL_GPU_TEST_SRC := $(filter-out sycl/tests/test_sycl_dnnl_attn.cpp,$(SYCL_GPU_TEST_SRC))
+endif
+SYCL_GPU_TEST_BIN = $(SYCL_GPU_TEST_SRC:.cpp=$(EXE))
+sycl/tests/test_qwen38_fp8_stages$(EXE): tests/qwen38_fp8_fixture.h
+ifeq ($(SYCL),1)
+# The Qwen engine's GCC final link resolves host expf through glibc, whereas an
+# icpx final link may embed Intel libm. Use this runner for bit-exact host SiLU
+# comparisons; the GPU test source and device registration are unchanged.
+sycl/tests/test_qwen38_fp8_stages_hostlink.o: sycl/tests/test_qwen38_fp8_stages.cpp tests/qwen38_fp8_fixture.h $(SYCL_HDR) sycl/tests/sycl_test_args.h
+	"$(ICPX)" $(ICPXFLAGS) -c $< -o $@
+sycl/tests/test_qwen38_fp8_stages_hostlink$(EXE): sycl/tests/test_qwen38_fp8_stages_hostlink.o $(SYCL_OBJ)
+	$(CC) $(CFLAGS) $< $(SYCL_OBJ) -o $@ $(LDFLAGS)
+endif
+sycl/tests/%$(EXE): sycl/tests/%.cpp $(SYCL_FAT_OBJ) $(SYCL_HDR) sycl/tests/sycl_test_args.h
+	"$(ICPX)" $(ICPXFLAGS) $< $(SYCL_FAT_OBJ) $(SYCL_DNNL_LIBS) -o $@
+# The test supplies the profile translation unit, including its private CPU fixture.
+sycl-loss-cpu-test: tests/test_sycl_loss_cpu.cpp sycl/coli_sycl_profile.cpp $(SYCL_FAT_OBJ) $(SYCL_HDR)
+	"$(ICPX)" $(ICPXFLAGS) $< $(filter-out sycl/coli_sycl_profile.o,$(SYCL_FAT_OBJ)) $(SYCL_DNNL_LIBS) -o tests/test_sycl_loss_cpu
+	ONEAPI_DEVICE_SELECTOR=opencl:cpu ./tests/test_sycl_loss_cpu
+.PHONY: sycl-loss-cpu-test
+sycl_chain_test$(EXE): sycl/tests/test_chain_sycl.cpp $(SYCL_FAT_OBJ) $(SYCL_HDR) sycl/tests/sycl_test_args.h
+	"$(ICPX)" $(ICPXFLAGS) $< $(SYCL_FAT_OBJ) $(SYCL_DNNL_LIBS) -o $@
+sycl_backend_test$(EXE): sycl/tests/test_backend_sycl.cpp $(SYCL_FAT_OBJ) $(SYCL_HDR) sycl/tests/sycl_test_args.h
+	"$(ICPX)" $(ICPXFLAGS) $< $(SYCL_FAT_OBJ) $(SYCL_DNNL_LIBS) -o $@
+# the old target names, kept for one release as aliases: they build the new name and say so
+cuda_chain_test$(EXE): sycl_chain_test$(EXE)
+	@echo "cuda_chain_test is now sycl_chain_test (built; the old name is a copy)"; cp -f sycl_chain_test$(EXE) $@
+backend_cuda_test$(EXE): sycl_backend_test$(EXE)
+	@echo "backend_cuda_test is now sycl_backend_test (built; the old name is a copy)"; cp -f sycl_backend_test$(EXE) $@
+sycl-test: sycl-profile-test sycl-host-sync-test sycl-matmul-plan-test sycl_chain_test$(EXE) sycl_backend_test$(EXE) $(SYCL_GPU_TEST_BIN)
+sycl-chain-check: sycl-test
+	./sycl_chain_test$(EXE)
 
 cuda-bench: backend_cuda.cu backend_cuda.h fp8_format.h backend_gpu_compat.h tests/bench_tensor_core.cu
 	@command -v "$(GPUCC)" >/dev/null 2>&1 || { echo "$(GPUCC_NAME) not found" >&2; exit 1; }
@@ -1381,8 +2064,8 @@ ifneq ($(EXE),)
 .PHONY: olmoe
 olmoe: olmoe$(EXE)
 endif
-olmoe$(EXE): olmoe.c $(CHAIN_CUDA_OBJ) $(VK_OBJ) $(VK_SPV) .build-config
-	$(CC) $(CFLAGS) olmoe.c $(CHAIN_CUDA_OBJ) $(VK_OBJ) -o olmoe$(EXE) $(LDFLAGS)
+olmoe$(EXE): olmoe.c $(CHAIN_CUDA_OBJ) $(VK_OBJ) $(VK_SPV) $(CHAIN_METAL_OBJ) .build-config
+	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) olmoe.c $(CHAIN_CUDA_OBJ) $(VK_OBJ) $(CHAIN_METAL_OBJ) -o olmoe$(EXE) $(LDFLAGS)
 
 # Qwen3.6-35B-A3B engine (hybrid Gated Attention + Gated DeltaNet + streaming
 # MoE). With CUDA=1 the optional VRAM expert tier (qwen36_tier.c) is compiled
@@ -1398,7 +2081,7 @@ olmoe$(EXE): olmoe.c $(CHAIN_CUDA_OBJ) $(VK_OBJ) $(VK_SPV) .build-config
 # the tier compiles in through the runtime loader exactly as it does through
 # the direct link, or `make qwen36.exe CUDA_DLL=1` silently produced a CPU-only
 # engine (#1533).
-ifneq (,$(filter 1,$(CUDA) $(CUDA_DLL) $(HIP) $(HIP_DLL)))
+ifneq (,$(filter 1,$(CUDA) $(CUDA_DLL) $(HIP) $(HIP_DLL) $(SYCL)))
 QWEN36_TIER_OBJ = qwen36_tier.o
 QWEN36_CFLAGS   = $(CFLAGS)
 QWEN36_LDFLAGS  = $(LDFLAGS)
@@ -1436,8 +2119,11 @@ qpack.o: qpack.c .build-config
 	$(CC) $(QWEN36_CFLAGS) -c qpack.c -o $@
 # Rebuild when CUDA_DLL changes; otherwise an existing CPU-only executable can
 # be reported as up to date despite selecting the Windows CUDA DLL tier.
-qwen36$(EXE): qwen36.c $(QWEN36_TIER_OBJ) $(QWEN36_QPACK_OBJ) $(CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(VK_SPV) .build-config
-	$(CC) $(QWEN36_CFLAGS) qwen36.c $(QWEN36_TIER_OBJ) $(QWEN36_QPACK_OBJ) $(CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) -o qwen36$(EXE) $(QWEN36_LDFLAGS)
+# METAL=1 also builds the Qwen3.6 Metal graph (QWEN36_GRAPH_CFLAGS, qwen36_metal.o,
+# Accelerate for the CPU's share of a prompt): the forward pass on the GPU,
+# docs/qwen36-metal.md. Tests that include qwen36.c keep the CPU engine.
+qwen36$(EXE): qwen36.c $(QWEN36_TIER_OBJ) $(QWEN36_QPACK_OBJ) $(CUDA_OBJ) $(METAL_OBJ) $(QWEN36_METAL_OBJ) $(VK_OBJ) $(VK_SPV) .build-config
+	$(CC) $(QWEN36_CFLAGS) $(QWEN36_GRAPH_CFLAGS) qwen36.c $(QWEN36_TIER_OBJ) $(QWEN36_QPACK_OBJ) $(CUDA_OBJ) $(METAL_OBJ) $(QWEN36_METAL_OBJ) $(VK_OBJ) -o qwen36$(EXE) $(QWEN36_LDFLAGS) $(QWEN36_GRAPH_LDFLAGS)
 
 # Qwen-Image-2.1 text-to-image (docs/qwen-image.md). It reads the diffusers
 # checkpoint as it is: no conversion step. qi_gemm.h is its one matrix kernel.
@@ -1445,8 +2131,23 @@ ifneq ($(EXE),)
 .PHONY: qwenimage
 qwenimage: qwenimage$(EXE)
 endif
-qwenimage$(EXE): qwenimage.c $(VK_OBJ) $(VK_SPV) .build-config
-	$(CC) $(CFLAGS) qwenimage.c $(VK_OBJ) -o qwenimage$(EXE) $(LDFLAGS)
+qwenimage$(EXE): qwenimage.c $(QWEN36_METAL_OBJ) $(VK_OBJ) $(VK_SPV) $(CUDA_OBJ) .build-config
+	$(CC) $(CFLAGS) qwenimage.c $(QWEN36_METAL_OBJ) $(VK_OBJ) $(CUDA_OBJ) -o qwenimage$(EXE) $(LDFLAGS) $(QWEN36_GRAPH_LDFLAGS)
+
+tests/bench_qwenimage_metal$(EXE): tests/bench_qwenimage_metal.c $(QWEN36_METAL_OBJ) $(VK_OBJ) .build-config
+	$(CC) $(CFLAGS) $< $(QWEN36_METAL_OBJ) $(VK_OBJ) -o $@ $(LDFLAGS) $(QWEN36_GRAPH_LDFLAGS)
+
+# colibri-tui: the terminal interface (docs/tui.md), a client of coli serve. One C file and the
+# chat page's mascot (tui_mascot.h, from tools/make_tui_mascot.py); no OpenMP, no GPU, no
+# libraries beyond the C library (and Winsock on Windows), so it builds the same everywhere.
+TUI_VERSION := $(shell sed -n 's/^__version__ = "\(.*\)"/\1/p' version.py)
+TUI_LIBS    := -lm $(if $(IS_WIN),-lws2_32 -static,)
+ifneq ($(EXE),)
+.PHONY: colibri-tui
+colibri-tui: colibri-tui$(EXE)
+endif
+colibri-tui$(EXE): tui.c tui_mascot.h version.py
+	$(CC) -O2 -std=c11 -Wall -Wextra -DCOLI_VERSION='"$(TUI_VERSION)"' tui.c -o colibri-tui$(EXE) $(TUI_LIBS)
 
 # Laya (Convai Innovations), a decision model: ModernBERT encoder + decision
 # head, served on POST /v1/systemone through the DECIDE command (docs/laya.md).
@@ -1468,6 +2169,28 @@ gliner_decide: gliner_decide$(EXE)
 endif
 gliner_decide$(EXE): gliner_decide.c $(CHAIN_CUDA_OBJ) $(VK_OBJ) $(VK_SPV) .build-config
 	$(CC) $(CFLAGS) gliner_decide.c $(CHAIN_CUDA_OBJ) $(VK_OBJ) -o gliner_decide$(EXE) $(LDFLAGS)
+
+# Qwen3-ASR speech-to-text (docs/plans/2026-11-22-qwen3-asr-port.md).
+# MVP scaffold: serve protocol + transcription endpoint wiring; model inference
+# (mel frontend, audio encoder, projector, Qwen3 decoder) is being implemented.
+ifneq ($(EXE),)
+.PHONY: qwen3_asr
+qwen3_asr: qwen3_asr$(EXE)
+endif
+qwen3_asr$(EXE): qwen3_asr.c $(VK_OBJ) $(VK_SPV) .build-config
+	$(CC) $(CFLAGS) qwen3_asr.c $(VK_OBJ) -o qwen3_asr$(EXE) $(LDFLAGS)
+
+QWEN3_ASR_MODEL ?= $(HOME)/.cache/huggingface/hub/models--Qwen--Qwen3-ASR-1.7B/snapshots/7278e1e70fe206f11671096ffdd38061171dd6e5
+# A JSON list of {"wav": 16-bit PCM WAV, "ref": its transcript}; a file not on this machine is skipped
+QWEN3_ASR_MANIFEST ?= testdata/qwen3_asr_hello3_refs.json
+.PHONY: test-qwen3-asr
+test-qwen3-asr: qwen3_asr$(EXE)
+	@if [ ! -d "$(QWEN3_ASR_MODEL)" ]; then echo "skip: QWEN3_ASR_MODEL not found: $(QWEN3_ASR_MODEL)"; exit 0; fi
+	@if [ -f "$(QWEN3_ASR_MANIFEST)" ]; then \
+		python3 tools/test_qwen3_asr_smoke.py --engine ./qwen3_asr$(EXE) --model "$(QWEN3_ASR_MODEL)" --manifest "$(QWEN3_ASR_MANIFEST)"; \
+	else \
+		python3 tools/test_qwen3_asr_smoke.py --engine ./qwen3_asr$(EXE) --model "$(QWEN3_ASR_MODEL)"; \
+	fi
 
 # Tiny Laya checkpoint + the laya package's own answers on it. The generator is
 # numpy and deterministic; laya_tiny/ref.json is committed and comes from the
@@ -1524,6 +2247,25 @@ jev-sdk-check: mimo$(EXE) laya$(EXE) gliner_decide$(EXE) qwen36$(EXE) mimo-tiny-
 tests/test_qi_gemm$(EXE): tests/test_qi_gemm.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
+# Hy4-Flash's headers on their own: the DFly drafter, the warm start's plan, the vision tower
+tests/test_hy4_dfly$(EXE): tests/test_hy4_dfly.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+tests/test_hy4_warmstart$(EXE): tests/test_hy4_warmstart.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+tests/test_hy4_vision$(EXE): tests/test_hy4_vision.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+tests/test_hy4_flash_guards$(EXE): tests/test_hy4_flash_guards.c hy4_flash.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+# Tencent Hy4-Flash (hy_v4_flash, 220B-A12B): iHC + hybrid Gated-MLA/DSA + SWA +
+# streamed Engram + LatentMoE. Supports Colibri int4g64, standard GGUF, and AngelSlim GGUF.
+ifneq ($(EXE),)
+.PHONY: hy4_flash
+hy4_flash: hy4_flash$(EXE)
+endif
+hy4_flash$(EXE): hy4_flash.c $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) $(CHAIN_METAL_OBJ) .build-config
+	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) hy4_flash.c $(CUDA_OBJ) $(VK_OBJ) $(CHAIN_METAL_OBJ) -o hy4_flash$(EXE) $(LDFLAGS)
+
 # DeepSeek V4.1 Flash: one file, like every other portable engine. The fp4 experts
 # stream from the official checkpoint and quant.h's mxfp4 kernel reads them as they
 # are, so there is no conversion target here to go with it.
@@ -1531,8 +2273,32 @@ ifneq ($(EXE),)
 .PHONY: deepseek_v41
 deepseek_v41: deepseek_v41$(EXE)
 endif
-deepseek_v41$(EXE): deepseek_v41.c $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) .build-config
-	$(CC) $(CFLAGS) deepseek_v41.c $(CUDA_OBJ) $(VK_OBJ) -o deepseek_v41$(EXE) $(LDFLAGS)
+deepseek_v41$(EXE): deepseek_v41.c $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) $(CHAIN_METAL_OBJ) .build-config
+	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) deepseek_v41.c $(CUDA_OBJ) $(VK_OBJ) $(CHAIN_METAL_OBJ) -o deepseek_v41$(EXE) $(LDFLAGS)
+
+# Amazon Ergo (1.1T, 55B active): one file reading the MXFP4 release as it is -- the
+# routed experts streamed per layer (four reads an expert), the dense part resident.
+ifneq ($(EXE),)
+.PHONY: ergo
+ergo: ergo$(EXE)
+endif
+ergo$(EXE): ergo.c $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) .build-config
+	$(CC) $(CFLAGS) ergo.c $(CUDA_OBJ) $(VK_OBJ) -o ergo$(EXE) $(LDFLAGS)
+
+# Tiny Ergo fixture + transformers oracle, the MiMo pattern: the generator is numpy and
+# deterministic; ref.json is committed and comes from transformers' own Ergo code
+# (tools/make_ergo_ref.py, maintainer-run, SHA-256-pinned), so CI needs neither torch
+# nor network.
+.PHONY: ergo-tiny-generate ergo-tiny-check
+ergo-tiny-generate:
+	$(PYTHON) tools/make_ergo_tiny.py --output ./ergo_tiny --force
+ergo-tiny-check: ergo-tiny-generate ergo$(EXE)
+	$(PYTHON) tests/ergo_tiny_harness.py --binary ./ergo$(EXE) --fixture ./ergo_tiny
+# The same fixture served: the prefix store's checkpoints where a turn ends (the windowed layers'
+# rings), every comparison against a cold engine
+.PHONY: ergo-tiny-serve-check
+ergo-tiny-serve-check: ergo-tiny-generate ergo$(EXE)
+	ERGO_TINY=./ergo_tiny $(PYTHON) -m unittest -v tests.test_ergo_prefix_store
 
 # Xiaomi MiMo-V2.6 (Flash 309B, Pro 1.02T): one file plus its ViT header, reading the
 # release as it is -- MXFP4 experts streamed per layer, FP8/BF16 dense resident.
@@ -1540,8 +2306,8 @@ ifneq ($(EXE),)
 .PHONY: mimo
 mimo: mimo$(EXE)
 endif
-mimo$(EXE): mimo.c $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) .build-config
-	$(CC) $(CFLAGS) mimo.c $(CUDA_OBJ) $(VK_OBJ) -o mimo$(EXE) $(LDFLAGS)
+mimo$(EXE): mimo.c $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) $(CHAIN_METAL_OBJ) .build-config
+	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) mimo.c $(CUDA_OBJ) $(VK_OBJ) $(CHAIN_METAL_OBJ) -o mimo$(EXE) $(LDFLAGS)
 
 # Tiny MiMo fixture + vendor oracle, the Kimi K3 pattern: the generator is numpy (and
 # Pillow for the test picture) and deterministic; ref.json is committed and comes from
@@ -1554,12 +2320,20 @@ mimo-tiny-generate:
 mimo-tiny-check: mimo-tiny-generate mimo$(EXE)
 	$(PYTHON) tests/mimo_tiny_harness.py --binary ./mimo$(EXE) --fixture ./mimo_tiny
 
+# MiMo-V2.6's CUDA chain (mimo_cuchain.h) against the CPU and the oracle on the tiny fixture, on a
+# machine with a card: make CUDA=1 mimo-cuda-chain-check
+.PHONY: mimo-cuda-chain-check
+mimo-cuda-chain-check: mimo-tiny-generate mimo$(EXE)
+	$(PYTHON) tools/make_mimo_tiny.py --output ./mimo_tiny_mtp --force --mtp 3
+	cp mimo_tiny/ref.json mimo_tiny_mtp/ref.json
+	$(PYTHON) tests/mimo_cuda_chain_harness.py --binary ./mimo$(EXE) --fixture ./mimo_tiny --mtp-fixture ./mimo_tiny_mtp
+
 # The same fixture served: KV prefix reuse, System One photos (the windowed layers'
 # rings, pictures, nested and stale photos), and /v1/systemone and chat logprobs
 # through the gateway. Every comparison is against a cold engine.
 .PHONY: mimo-tiny-serve-check
 mimo-tiny-serve-check: mimo-tiny-generate mimo$(EXE)
-	$(PYTHON) -m unittest -v tests.test_mimo_prefix_serve tests.test_brio_serve.MimoBrioServe \
+	$(PYTHON) -m unittest -v tests.test_mimo_prefix_serve tests.test_mimo_prefix_store tests.test_brio_serve.MimoBrioServe \
 		tests.test_systemone_api.MimoSystemOneEndToEnd
 
 # Qwen3.8-Flash-Next text-only sibling. qwen38.c owns the direct checkpoint
@@ -1570,8 +2344,8 @@ ifneq ($(EXE),)
 .PHONY: qwen38
 qwen38: qwen38$(EXE)
 endif
-qwen38$(EXE): qwen38.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) .build-config
-	$(CC) $(QWEN36_CFLAGS) qwen38.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) -o qwen38$(EXE) $(QWEN36_LDFLAGS)
+qwen38$(EXE): qwen38.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) $(CHAIN_METAL_OBJ) $(QWEN38_METAL_OBJ) .build-config
+	$(CC) $(QWEN36_CFLAGS) $(CHAIN_METAL_CFLAGS) $(QWEN38_METAL_CFLAGS) qwen38.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) $(CHAIN_METAL_OBJ) $(QWEN38_METAL_OBJ) -o qwen38$(EXE) $(QWEN36_LDFLAGS)
 
 .PHONY: qwen38-tiny-generate qwen38-tiny-check
 qwen38-tiny-generate:
@@ -1619,6 +2393,26 @@ qwen38-tiny-fp8-check: qwen38-tiny-fp8-generate qwen38$(EXE)
 
 qwen38-tier-engine-check: qwen38-tiny-fp8-generate tests/test_qwen38_tier_engine$(EXE)
 	./tests/test_qwen38_tier_engine$(EXE)
+	COLI_MAP_EXPERTS=1 ./tests/test_qwen38_tier_engine$(EXE)   # the slots view the shard's mapping: promoted all the same
+
+# The same fixture with a layer's scale sidecars where Qwen4-35B-A3B's FP8 release has them (#3254), and in the
+# other places a checkpoint may keep them (gaps between them, two shards, F32, a broken header): the scale bank
+# of each against the release's layout. The oracle runs on the first too, native and expanded -- it passes with
+# or without q38_scale_bank_runs, since the CPU's per-matrix loader needs no bank: only the test binary below
+# catches a layer left without one.
+QWEN38_FP8_LAYOUT = $(PYTHON) tools/safetensors_interleave_scales.py
+.PHONY: qwen38-fp8-scale-layout-check
+qwen38-fp8-scale-layout-check: qwen38-tiny-fp8-generate qwen38$(EXE) tests/test_qwen38_fp8_scale_layout$(EXE)
+	$(QWEN38_FP8_LAYOUT) ./qwen38_tiny_fp8 ./qwen38_tiny_fp8_interleaved
+	$(QWEN38_FP8_LAYOUT) --layout apart ./qwen38_tiny_fp8 ./qwen38_tiny_fp8_interleaved_apart
+	$(QWEN38_FP8_LAYOUT) --shards 2 ./qwen38_tiny_fp8 ./qwen38_tiny_fp8_interleaved_shards
+	$(QWEN38_FP8_LAYOUT) --f32 ./qwen38_tiny_fp8 ./qwen38_tiny_fp8_interleaved_f32
+	$(QWEN38_FP8_LAYOUT) --overlap ./qwen38_tiny_fp8 ./qwen38_tiny_fp8_interleaved_overlap
+	@for native in 1 0; do for cap in 1 2; do \
+		Q38_NATIVE_FP8=$$native OMP_NUM_THREADS=2 SNAP=./qwen38_tiny_fp8_interleaved ./qwen38$(EXE) $$cap 8 ./qwen38_tiny_fp8_interleaved/ref.json || exit $$?; \
+	done; \
+	done
+	./tests/test_qwen38_fp8_scale_layout$(EXE)
 
 qwen38-dn-gpu-check: qwen38-tiny-fp8-generate tests/test_qwen38_dn_gpu$(EXE)
 	./tests/test_qwen38_dn_gpu$(EXE)
@@ -1645,8 +2439,9 @@ qwen38-tiny-fp8-mtp-generate:
 #      batched, prefill-batch and mapped paths at caps 1, 2 and 4, with the
 #      last logits identical to the bit across them; the FP8 experts still
 #      reproduce ref.json and not ref_int4.json, so the gate tells them apart;
-#  (d) under COLI_CUDA=1 on the fake backend the tier declines the int4
-#      experts (it streams FP8 only) and the CPU still reproduces ref_int4.json.
+#  (d) under COLI_CUDA=1 on the fake backend the tier takes the int4 experts
+#      (its int4 mode, planar sources, copied as they pass) and, every issue
+#      refused, the CPU still reproduces ref_int4.json.
 .PHONY: qwen38-tiny-int4-generate qwen38-tiny-int4-check
 qwen38-tiny-int4-generate:
 	$(PYTHON) tools/make_qwen38_tiny.py --out ./qwen38_tiny_int4 --fp8-experts --int4-experts --expert-gain 3
@@ -1682,6 +2477,84 @@ qwen38-tiny-int4-check: qwen38-tiny-int4-generate qwen38-tiny-fp8-generate qwen3
 	done; \
 	echo "qwen38 int4-g64 experts: ref_int4.json reproduced in $$n configurations, last logits identical across paths; FP8 control ok"
 	./tests/test_qwen38_tier_engine$(EXE) ./qwen38_tiny_int4
+
+# The grouped decode (q38_moe_decode_grouped) with a RAM cache smaller than a step's distinct
+# experts: it takes them in waves of the cache's slots. The int4 fixture in the gguf-256 geometry
+# (the grouped path needs dims % 32; the default fixture's are 8) at caps 1, 2 and 8, the prompt
+# through the decode rows (Q38_PREFILL_BATCH=0: up to 8 distinct experts a step): the grouped path
+# runs at every cap and the last logits are identical to the bit (cap 8 is one wave). The run's
+# own oracle is not the gate: ref_int4.json is the small geometry's.
+.PHONY: qwen38-grouped-waves-check
+qwen38-grouped-waves-check: qwen38$(EXE)
+	$(PYTHON) tools/make_qwen38_tiny.py --out ./qwen38_tiny_g256_int4 --fp8-experts --int4-experts --expert-gain 3 --geometry gguf-256
+	@d=./qwen38_tiny_g256_int4/logits; rm -rf $$d; mkdir -p $$d; \
+	for cap in 1 2 8; do \
+		Q38_EXPERT_INT4=1 Q38_PREFILL_BATCH=0 DUMP=$$d/c$$cap.f32 OMP_NUM_THREADS=2 SNAP=./qwen38_tiny_g256_int4 \
+			./qwen38$(EXE) $$cap 8 ./qwen38_tiny_g256_int4/ref_int4.json > $$d/c$$cap.log 2>&1; \
+		grep -q '^C engine' $$d/c$$cap.log && [ -s $$d/c$$cap.f32 ] || { cat $$d/c$$cap.log; echo "FAIL cap=$$cap: no run"; exit 1; }; \
+		grep -q 'grouped by expert' $$d/c$$cap.log || { cat $$d/c$$cap.log; echo "FAIL cap=$$cap: the grouped decode did not run"; exit 1; }; \
+	done; \
+	for cap in 1 2; do cmp -s $$d/c$$cap.f32 $$d/c8.f32 || { echo "FAIL cap=$$cap: last logits differ from one wave (cap 8)"; exit 1; }; done; \
+	echo "qwen38 grouped decode in waves: caps 1, 2 and 8 give the same last logits"
+
+# The routed experts as AMD's Quark checkpoint ships them in MXFP4 (e2m1 nibbles, one E8M0
+# exponent per 32 inputs): --mxfp4-experts rounds the fixture's experts (scaled by 3, as the
+# int4 fixture's) to MXFP4, writes them under quark/ with Quark's tensor names and as FP8
+# shards that hold the same values exactly (e2m1 times a power of two is exact in e4m3 under a
+# power-of-two block scale), and tools/convert_qwen38_experts_mxfp4.py copies quark/ into the
+# experts-mxfp4/ sidecar. ref.json, in float32, is the reference of those values, so the FP8
+# shards and the sidecar answer to the same oracle. The test then checks every record against
+# the Quark bytes and every expert against the FP8 shards' values, to the bit.
+.PHONY: qwen38-tiny-mxfp4-generate
+qwen38-tiny-mxfp4-generate:
+	$(PYTHON) tools/make_qwen38_tiny.py --out ./qwen38_tiny_mxfp4 --mxfp4-experts --expert-gain 3
+	$(PYTHON) tests/test_qwen38_mxfp4_convert.py --model ./qwen38_tiny_mxfp4 --exact
+
+# The engine on that sidecar (Q38_EXPERT_LOWBIT=mxfp4, quant.h matmul_mxfp4). Gates:
+#  (a) the MXFP4 matmul equals a dequantized reference, every expert the single and the
+#      batch path load holds the sidecar's bytes, and every value is the FP8 shards' to the
+#      bit (tests/test_qwen38_mxfp4_experts);
+#  (b) ref.json reproduced through the single, batched, prefill-batch and mapped paths at
+#      caps 1, 2 and 4, the last logits identical to the bit across them; the FP8 experts
+#      of the same fixture reproduce it too, so both runs give the same tokens;
+#  (c) the two runs' last logits within cosine 0.99999, the refusals (another geometry, an
+#      incomplete conversion, a record not of the layout, no sidecar, an unknown
+#      Q38_EXPERT_LOWBIT) and the CUDA tier declining MXFP4 (tests/qwen38_mxfp4_engine_check.py);
+#  (d) the sidecar read from COLI_MODEL_MIRROR copies, as the int4 one (tests/qwen38_mirror_check.py).
+.PHONY: qwen38-tiny-mxfp4-check
+qwen38-tiny-mxfp4-check: qwen38-tiny-mxfp4-generate qwen38$(EXE) tests/test_qwen38_mxfp4_experts$(EXE)
+	OMP_NUM_THREADS=2 ./tests/test_qwen38_mxfp4_experts$(EXE) ./qwen38_tiny_mxfp4
+	@d=./qwen38_tiny_mxfp4/logits; rm -rf $$d; mkdir -p $$d; n=0; \
+	for trunk in 1024 0; do for cap in 1 2 4; do for mode in single batched prefill prefill-serial mapped; do \
+		case $$mode in \
+			single) e="Q38_PREFILL_BATCH=0 Q38_EXPERT_PARALLEL_READS=0";; \
+			batched) e="Q38_PREFILL_BATCH=0";; \
+			prefill) e="Q38_PREFILL_BATCH=1";; \
+			prefill-serial) e="Q38_PREFILL_BATCH=1 Q38_EXPERT_PARALLEL_READS=0";; \
+			mapped) e="COLI_MAP_EXPERTS=1";; \
+		esac; \
+		env $$e Q38_EXPERT_LOWBIT=mxfp4 Q38_TRUNK_MIN_KB=$$trunk DUMP=$$d/t$$trunk-c$$cap-$$mode.f32 OMP_NUM_THREADS=2 \
+			SNAP=./qwen38_tiny_mxfp4 ./qwen38$(EXE) $$cap 8 ./qwen38_tiny_mxfp4/ref.json > $$d/run.log 2>&1 \
+			|| { cat $$d/run.log; echo "FAIL mxfp4 experts, trunk=$$trunk cap=$$cap $$mode"; exit 1; }; \
+		grep -q 'routed experts: experts-mxfp4' $$d/run.log || { cat $$d/run.log; echo "FAIL the sidecar was not used"; exit 1; }; \
+		n=$$((n+1)); \
+	done; done; \
+	for f in $$d/t$$trunk-*.f32; do cmp -s $$f $$d/t$$trunk-c1-single.f32 \
+		|| { echo "FAIL $$f: last logits differ from the single path"; exit 1; }; done; done; \
+	Q38_EXPERT_INT4=0 DUMP=$$d/fp8.f32 OMP_NUM_THREADS=2 SNAP=./qwen38_tiny_mxfp4 \
+		./qwen38$(EXE) 2 8 ./qwen38_tiny_mxfp4/ref.json > $$d/run.log 2>&1 \
+		|| { cat $$d/run.log; echo "FAIL FP8 experts of the mxfp4 fixture"; exit 1; }; \
+	echo "qwen38 mxfp4 experts: ref.json reproduced in $$n configurations, last logits identical across paths; FP8 control ok"
+	$(PYTHON) tests/qwen38_mxfp4_engine_check.py --model ./qwen38_tiny_mxfp4 --engine ./qwen38$(EXE) \
+		--mxfp4 ./qwen38_tiny_mxfp4/logits/t1024-c2-batched.f32 --fp8 ./qwen38_tiny_mxfp4/logits/fp8.f32
+	$(PYTHON) tests/qwen38_mirror_check.py --model ./qwen38_tiny_mxfp4 --engine ./qwen38$(EXE) --lowbit mxfp4 --ref ref.json
+
+# The int4 fixture's sidecar read from COLI_MODEL_MIRROR copies in temporary directories: the
+# tokens and last logits of the run without a mirror, every replica serving records, a differing
+# file left on the primary, bad COLI_DISK_WEIGHTS refused (tests/qwen38_mirror_check.py).
+.PHONY: qwen38-tiny-mirror-check
+qwen38-tiny-mirror-check: qwen38-tiny-int4-generate qwen38$(EXE)
+	$(PYTHON) tests/qwen38_mirror_check.py --model ./qwen38_tiny_int4 --engine ./qwen38$(EXE)
 
 # Speculative decoding with the checkpoint's MTP head (Q38_MTP=1; qwen38_core.h,
 # "the MTP head"). The fixtures are the three above plus an MTP head (--mtp:
@@ -1728,6 +2601,15 @@ qwen36-tiny-mtp-check: qwen36-tiny-mtp-generate qwen36$(EXE)
 	$(PYTHON) tests/qwen36_mtp_harness.py --engine ./qwen36$(EXE) --source ./qwen36_tiny_mtp \
 		--model ./qwen36_tiny_mtp_i8 --model ./qwen36_tiny_mtp_i4
 
+# A Basalt .basalt qwen35 pack -> GGUF (tools/convert_basalt_to_gguf.py): the converter
+# on a tiny pack in Basalt's form (tests/basalt_fixture.py), then the converted file on
+# qwen36 (CPU): GGUF_CHECK, MTP drafts, residuals equal to the pack's values. Here the
+# engine part may not skip; test-python runs the same file and skips it when qwen36 is
+# not built.
+.PHONY: basalt-convert-check
+basalt-convert-check: qwen36$(EXE)
+	BASALT_CONVERT_REQUIRED=1 $(PYTHON) -m unittest -v tests.test_convert_basalt_to_gguf
+
 # Speculative decoding with deeper verifies (docs/speculative.md): the MTP head's
 # drafts up to 3 per verify (Q38_MTP_DRAFTS) and prompt-lookup drafts up to 5
 # (COLI_LOOKUP=1, spec_draft.h), on qwen38 and qwen36. tests/test_spec_draft
@@ -1738,7 +2620,7 @@ qwen36-tiny-mtp-check: qwen36-tiny-mtp-generate qwen36$(EXE)
 # vocabulary (--vocab 128), so a reply resent as text reads back as the ids the
 # engine generated. SPEC_ENV passes more settings to every run (the Vulkan family
 # in tests/vulkan_engines.sh runs the same gates in the dense chain).
-.PHONY: qwen36-tiny-v128-generate spec-drafts-check spec-drafts-run
+.PHONY: qwen36-tiny-v128-generate qwen36-seed-check qwen36-dump-check qwen36-tf-check spec-drafts-check spec-drafts-run
 qwen36-tiny-v128-generate:
 	$(PYTHON) tools/make_qwen36_tiny.py --out ./qwen36_tiny_v128 --ref-mode full --vocab 128 \
 		--emit-ref ./qwen36_tiny_v128/ref_full.json
@@ -1750,9 +2632,22 @@ qwen36-tiny-v128-generate:
 # The prompt echo's completeness on this engine (scoring gate): a client that asks for
 # the numeric channel reads one ECHO frame per prompt position, starting at 0. Fails on
 # a read-out that starts at 1, and on a live prefix resumed while the channel is on.
+qwen36-seed-check: qwen36-tiny-v128-generate qwen36$(EXE)
+	QWEN36_TINY=./qwen36_tiny_v128_c QWEN36_TINY_REQUIRED=1 $(PYTHON) -m unittest -v tests.test_qwen36_seed
+
 qwen36-echo-serve-check: qwen36-tiny-v128-generate qwen36$(EXE)
 	$(PYTHON) tests/qwen36_echo_serve_harness.py ./qwen36_tiny_v128_c
 	$(PYTHON) tests/qwen36_echo_serve_harness.py ./qwen36_tiny64_v128_c
+
+# DUMP on the generated fixture: one row a sampled token, the argmax the token sent, requests append.
+qwen36-dump-check: qwen36-tiny-v128-generate qwen36$(EXE)
+	QWEN36_TINY=./qwen36_tiny_v128_c QWEN36_TINY_REQUIRED=1 $(PYTHON) -m unittest -v tests.test_qwen36_dump
+
+# Teacher forcing on the generated fixture: every position's argmax against the reference's
+# tf_pred (the prompt's positions too), DUMP one row a position, a wrong entry fails the run.
+qwen36-tf-check: qwen36-tiny-v128-generate qwen36$(EXE)
+	QWEN36_TINY=./qwen36_tiny_v128_c QWEN36_TINY_REF=./qwen36_tiny_v128/ref_full.json QWEN36_TINY_REQUIRED=1 \
+		$(PYTHON) -m unittest -v tests.test_qwen36_tf
 
 tests/test_spec_draft$(EXE): tests/test_spec_draft.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
@@ -1787,10 +2682,20 @@ spec-drafts-run: qwen38$(EXE) qwen36$(EXE) tests/test_spec_draft$(EXE) tests/tes
 # Same tier objects as the engine: the test includes qwen36.c, so with CUDA=1
 # it links qwen36_tier.o and the backend object too (without CUDA, the header's
 # inline stubs cover it and both are empty).
+tests/test_qwen36_kv_layout$(EXE): tests/test_qwen36_kv_layout.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+tests/test_qwen36_yarn$(EXE): tests/test_qwen36_yarn.c qwen36.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ)
+	$(CC) $(CFLAGS) $< $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) -o $@ $(LDFLAGS)
+
 tests/test_qwen36_ctx$(EXE): tests/test_qwen36_ctx.c qwen36.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ)
 	$(CC) $(CFLAGS) $< $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) -o $@ $(LDFLAGS)
 
 tests/test_qwen36_prefill_control$(EXE): tests/test_qwen36_prefill_control.c qwen36.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ)
+	$(CC) $(CFLAGS) $< $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) -o $@ $(LDFLAGS)
+
+# qwen36's serve request framing, frozen on synthetic frames (no model)
+tests/test_qwen36_serve_framing$(EXE): tests/test_qwen36_serve_framing.c qwen36.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ)
 	$(CC) $(CFLAGS) $< $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) -o $@ $(LDFLAGS)
 
 tests/test_qwen36_weight_alloc$(EXE): tests/test_qwen36_weight_alloc.c qwen36.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ)
@@ -1874,8 +2779,16 @@ tests/test_qwen36_tokenizer_flint$(EXE): tests/test_qwen36_tokenizer_flint.c qwe
 tests/test_qwen36_tokenizer_o200k$(EXE): tests/test_qwen36_tokenizer_o200k.c qwen36.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ)
 	$(CC) $(QWEN36_CFLAGS) $< $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) -o $@ $(QWEN36_LDFLAGS)
 
+# A GGUF's qwen4 pre-tokenizer (Qwen3.5's split, whole pieces first) against HF's tokenizers (tests/fixtures/qwen4_tok_*).
+tests/test_qwen36_tokenizer_qwen4$(EXE): tests/test_qwen36_tokenizer_qwen4.c qwen36.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ)
+	$(CC) $(QWEN36_CFLAGS) $< $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) -o $@ $(QWEN36_LDFLAGS)
+
 # The serve sampler draws the same tokens as a sort of the whole vocabulary.
 tests/test_qwen36_sample$(EXE): tests/test_qwen36_sample.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+# qwen38's serve sampler (temperature, COLI_TOP_K, top_p) draws the same tokens as a sort of the whole vocabulary.
+tests/test_qwen38_sample$(EXE): tests/test_qwen38_sample.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 # Reproducible local timing evidence; intentionally not a noisy CI perf gate.
@@ -1887,8 +2800,8 @@ ifneq ($(EXE),)
 .PHONY: inkling
 inkling: inkling$(EXE)
 endif
-inkling$(EXE): inkling.c $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(VK_SPV) .build-config
-	$(CC) $(CFLAGS) inkling.c $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) -o inkling$(EXE) $(LDFLAGS)
+inkling$(EXE): inkling.c $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(VK_SPV) $(NPU_OBJ) $(CHAIN_METAL_OBJ) .build-config
+	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) inkling.c $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(NPU_OBJ) $(CHAIN_METAL_OBJ) -o inkling$(EXE) $(LDFLAGS)
 
 # ENGINES WITHOUT A CUDA BACKEND (#783).
 # kimi_k3.c contains no COLI_CUDA code at all — its GPU path is Vulkan. But
@@ -1899,7 +2812,7 @@ inkling$(EXE): inkling.c $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(VK_SPV) .build
 # flags for these targets and say so once, loudly.
 comma := ,
 NOCUDA_CFLAGS  = $(filter-out -DCOLI_CUDA -DCOLI_ANS,$(CFLAGS))
-NOCUDA_LDFLAGS = $(filter-out -lcudart -lcublasLt -lcublas -lstdc++ -lcuda -L$(CUDA_HOME)/lib64 \
+NOCUDA_LDFLAGS = $(filter-out -lcudart -lcublasLt -lcublas -lstdc++ -lcuda -lsycl -lintlc -limf -lsvml -lirng -L$(CUDA_HOME)/lib64 \
                    -Wl$(comma)-rpath$(comma)$(CUDA_HOME)/lib64,$(LDFLAGS))
 
 # GLM-5.3-Flash: routed experts stream from the int4-gs64 container.
@@ -1908,15 +2821,15 @@ ifneq ($(EXE),)
 .PHONY: glm53
 glm53: glm53$(EXE)
 endif
-glm53$(EXE): glm53.c $(CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(VK_SPV) .build-config
-	$(CC) $(CFLAGS) glm53.c $(CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) -o glm53$(EXE) $(LDFLAGS)
+glm53$(EXE): glm53.c $(CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(VK_SPV) $(CHAIN_METAL_OBJ) .build-config
+	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) glm53.c $(CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) $(CHAIN_METAL_OBJ) -o glm53$(EXE) $(LDFLAGS)
 
 ifneq ($(EXE),)
 .PHONY: kimi_k3
 kimi_k3: kimi_k3$(EXE)
 endif
-kimi_k3$(EXE): kimi_k3.c $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) $(METAL_OBJ) .build-config
-	$(CC) $(CFLAGS) kimi_k3.c $(CUDA_OBJ) $(VK_OBJ) $(METAL_OBJ) -o kimi_k3$(EXE) $(LDFLAGS)
+kimi_k3$(EXE): kimi_k3.c $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) $(METAL_OBJ) $(CHAIN_METAL_OBJ) .build-config
+	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) kimi_k3.c $(CUDA_OBJ) $(VK_OBJ) $(METAL_OBJ) $(CHAIN_METAL_OBJ) -o kimi_k3$(EXE) $(LDFLAGS)
 
 # Use a baseline that matches the compiler target. macOS already targets a
 # portable baseline when ARCH is empty; forcing the x86 value there breaks
@@ -1978,15 +2891,23 @@ tests/test_xdna_registry$(EXE): tests/test_xdna_registry.c backend_xdna.c
 # Synthetic ABI-2 helpers for the execution tests. Plain C, no XRT, no device:
 # they let the whole execution control flow be qualified on a machine with no
 # NPU. Three variants so the all-or-nothing binding contract is testable.
-XDNA_FAKE_HELPERS = tests/xdna_fake_helper.dll \
-                    tests/xdna_fake_helper_abi1.dll \
-                    tests/xdna_fake_helper_partial.dll
-tests/xdna_fake_helper.dll: tests/xdna_fake_helper.c
-	$(CC) $(CFLAGS) -shared $< -o $@
-tests/xdna_fake_helper_abi1.dll: tests/xdna_fake_helper.c
-	$(CC) $(CFLAGS) -DFAKE_ABI1 -shared $< -o $@
-tests/xdna_fake_helper_partial.dll: tests/xdna_fake_helper.c
-	$(CC) $(CFLAGS) -DFAKE_PARTIAL -shared $< -o $@
+# A .dll on Windows, a position-independent .so elsewhere.
+ifneq (,$(IS_WIN))
+XDNA_DLEXT   = .dll
+XDNA_SHARED  = -shared
+else
+XDNA_DLEXT   = .so
+XDNA_SHARED  = -shared -fPIC
+endif
+XDNA_FAKE_HELPERS = tests/xdna_fake_helper$(XDNA_DLEXT) \
+                    tests/xdna_fake_helper_abi1$(XDNA_DLEXT) \
+                    tests/xdna_fake_helper_partial$(XDNA_DLEXT)
+tests/xdna_fake_helper$(XDNA_DLEXT): tests/xdna_fake_helper.c
+	$(CC) $(CFLAGS) $(XDNA_SHARED) $< -o $@
+tests/xdna_fake_helper_abi1$(XDNA_DLEXT): tests/xdna_fake_helper.c
+	$(CC) $(CFLAGS) -DFAKE_ABI1 $(XDNA_SHARED) $< -o $@
+tests/xdna_fake_helper_partial$(XDNA_DLEXT): tests/xdna_fake_helper.c
+	$(CC) $(CFLAGS) -DFAKE_PARTIAL $(XDNA_SHARED) $< -o $@
 
 tests/test_xdna_execution$(EXE): tests/test_xdna_execution.c backend_xdna.c $(XDNA_FAKE_HELPERS)
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
@@ -1997,12 +2918,35 @@ tests/test_xdna_execution$(EXE): tests/test_xdna_execution.c backend_xdna.c $(XD
 tests/test_xdna_failure$(EXE): tests/test_xdna_failure.c colibri.c tests/backend_xdna_lane.o $(XDNA_FAKE_HELPERS) $(VK_OBJ)
 	$(CC) $(CFLAGS) -DCOLI_XDNA $< tests/backend_xdna_lane.o $(VK_OBJ) -o $@ $(LDFLAGS)
 
+# Intel NPU lane (backend_npu.c), host side only: binding refusals, memory cap, request life
+# cycle and failure path against synthetic helpers that contain no OpenVINO and touch no
+# device. The real helper's numerics are measured on hardware (COLI_NPU_CHECK, docs/intel-npu.md).
+NPU_FAKE_HELPERS = tests/npu_fake_helper$(XDNA_DLEXT) \
+                   tests/npu_fake_helper_abi_old$(XDNA_DLEXT) \
+                   tests/npu_fake_helper_partial$(XDNA_DLEXT)
+tests/npu_fake_helper$(XDNA_DLEXT): tests/npu_fake_helper.c
+	$(CC) $(CFLAGS) $(XDNA_SHARED) $< -o $@ $(LDFLAGS)
+tests/npu_fake_helper_abi_old$(XDNA_DLEXT): tests/npu_fake_helper.c
+	$(CC) $(CFLAGS) -DFAKE_ABI_OLD $(XDNA_SHARED) $< -o $@ $(LDFLAGS)
+tests/npu_fake_helper_partial$(XDNA_DLEXT): tests/npu_fake_helper.c
+	$(CC) $(CFLAGS) -DFAKE_PARTIAL $(XDNA_SHARED) $< -o $@ $(LDFLAGS)
+# backend_npu.c as its own object (one unit per command, so -MMD records its headers)
+tests/backend_npu_lane.o: backend_npu.c .build-config
+	$(CC) $(CFLAGS) -c backend_npu.c -o $@
+tests/test_npu_lane$(EXE): tests/test_npu_lane.c tests/backend_npu_lane.o $(NPU_FAKE_HELPERS)
+	$(CC) $(CFLAGS) $< tests/backend_npu_lane.o -o $@ $(LDFLAGS)
+# The lane's GGUF row -> f16 decode (backend_npu_rows.h): the vector path bit for bit against
+# the scalar one, every type it accelerates. Portable: no loader, no helper.
+tests/test_npu_rows$(EXE): tests/test_npu_rows.c tests/backend_npu_lane.o
+	$(CC) $(CFLAGS) $< tests/backend_npu_lane.o -o $@ $(LDFLAGS)
+
 # NOT a test gate -- intentionally absent from TEST_BINS (its name does not match
 # the tests/test_*$(EXE) pattern the gate list is derived from). It needs a real
-# XDNA2 NPU, a working XRT, a built coli_xdna.dll and the qualified artifact
-# bytes, none of which a build machine may assume. Build and run it explicitly:
+# XDNA2 NPU, a working XRT, a built helper (coli_xdna.dll, or libcoli_xdna.so
+# from `make xdna-helper` on Linux) and the qualified artifact bytes, none of
+# which a build machine may assume. Build and run it explicitly:
 #   make tests/xdna_physical_probe$(EXE)
-#   tests/xdna_physical_probe <artifact-root> <path-to-coli_xdna.dll> [M-list]
+#   tests/xdna_physical_probe <artifact-root> <path-to-helper> [M-list]
 #
 # M-list defaults to 1,32,64 (the M64 bucket); pass 65,130,256 to qualify
 # the M256 bucket through the same owner.
@@ -2010,6 +2954,9 @@ tests/xdna_physical_probe$(EXE): tests/xdna_physical_probe.c colibri.c tests/bac
 	$(CC) $(CFLAGS) -DCOLI_XDNA $< tests/backend_xdna_lane.o $(VK_OBJ) -o $@ $(LDFLAGS)
 
 tests/test_json$(EXE): tests/test_json.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+tests/test_tok_bpe_heap_equiv$(EXE): tests/test_tok_bpe_heap_equiv.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 tests/test_tok_o200k$(EXE): tests/test_tok_o200k.c
@@ -2021,7 +2968,8 @@ tests/test_tok_deepseek$(EXE): tests/test_tok_deepseek.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 tests/test_tok_tekken$(EXE): tests/test_tok_tekken.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
-# Mistral-Large-4's vision tower (mistral_vision.h) against tools/mistral_vision_ref.py on a tiny mmproj
+# The Pixtral vision tower (mistral_vision.h) against tools/mistral_vision_ref.py on a tiny mmproj, its
+# adapter's GELU exact (Mistral-Large-4) and tanh (NemoChonk)
 tests/mistral_vision_check$(EXE): tests/mistral_vision_check.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 .PHONY: mistral-vision-check
@@ -2032,6 +2980,8 @@ mistral-vision-check: tests/mistral_vision_check$(EXE)
 	  --out $${TMPDIR:-/tmp}/coli_mistral_vision_tiny/from_release
 	$(PYTHON) tools/make_mistral_vision_tiny.py --out $${TMPDIR:-/tmp}/coli_mistral_vision_tiny \
 	  --same-as $${TMPDIR:-/tmp}/coli_mistral_vision_tiny/from_release/mmproj.gguf
+	$(PYTHON) tools/make_mistral_vision_tiny.py --out $${TMPDIR:-/tmp}/coli_mistral_vision_tanh --gelu-tanh \
+	  --check ./tests/mistral_vision_check$(EXE)
 
 tests/test_k3_ram_budget$(EXE): tests/test_k3_ram_budget.c kimi_k3.c $(VK_OBJ)
 	$(CC) $(CFLAGS) $< $(VK_OBJ) -o $@ $(LDFLAGS)
@@ -2057,13 +3007,40 @@ tests/edge_runtime_nocuda.o: edge_runtime.c .build-config
 tests/test_qwen38_config$(EXE): tests/test_qwen38_config.c qwen38.c $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
 
+tests/test_qwen38_ple_gguf$(EXE): tests/test_qwen38_ple_gguf.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
 tests/test_dsv41_serve_budget$(EXE): tests/test_dsv41_serve_budget.c deepseek_v41.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+tests/test_dsv41_refused_image$(EXE): tests/test_dsv41_refused_image.c deepseek_v41.c $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
 
 tests/test_dsv41_untrusted_load$(EXE): tests/test_dsv41_untrusted_load.c deepseek_v41.c $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
 
+tests/test_dsv41_scratch_pool$(EXE): tests/test_dsv41_scratch_pool.c deepseek_v41.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+tests/test_dsv41_candidate_ids$(EXE): tests/test_dsv41_candidate_ids.c deepseek_v41.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+tests/test_dsv41_engram_stage$(EXE): tests/test_dsv41_engram_stage.c deepseek_v41.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+tests/test_dsv41_hc_post_team$(EXE): tests/test_dsv41_hc_post_team.c deepseek_v41.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+tests/test_dsv41_vision$(EXE): tests/test_dsv41_vision.c deepseek_v41.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
 tests/test_qwen38_idot$(EXE): tests/test_qwen38_idot.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+# Model-free stage fixtures from the actual GCC/AVX CPU functions. No GPU init.
+tests/export_qwen38_fp8_stages$(EXE): tests/export_qwen38_fp8_stages.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+tests/export_qwen38_fp8_native$(EXE): tests/export_qwen38_fp8_native.c tests/export_qwen38_fp8_stages.c qwen38.c $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
 
 # The token list of qwen38's MTP head (draft_vocab.h), with no model.
@@ -2079,7 +3056,15 @@ tests/test_qwen38_draft_head$(EXE): tests/test_qwen38_draft_head.c qwen38.c $(VK
 tests/test_qwen38_int4_experts$(EXE): tests/test_qwen38_int4_experts.c qwen38.c $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
 
+# The MXFP4 expert matmul with no model (part of test-c); given a converted snapshot on
+# argv it checks the experts-mxfp4/ sidecar's loaders too (qwen38-tiny-mxfp4-check).
+tests/test_qwen38_mxfp4_experts$(EXE): tests/test_qwen38_mxfp4_experts.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
 tests/test_qwen38_igpu_defaults$(EXE): tests/test_qwen38_igpu_defaults.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+tests/test_qwen38_cache_grow_floor$(EXE): tests/test_qwen38_cache_grow_floor.c qwen38.c $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
 
 tests/test_qwen38_serve_framing$(EXE): tests/test_qwen38_serve_framing.c qwen38.c $(VK_OBJ)
@@ -2113,6 +3098,15 @@ tests/test_qwenimage_encoder$(EXE): tests/test_qwenimage_encoder.c
 qwenimage-encoder-check: tests/test_qwenimage_encoder$(EXE) tests/test_qwenimage_vae$(EXE)
 	$(PYTHON) tools/check_qwenimage_encoder.py
 
+tests/test_qwenimage_vision$(EXE): tests/test_qwenimage_vision.c $(QWEN36_METAL_OBJ) $(VK_OBJ) .build-config
+	$(CC) $(CFLAGS) $< $(QWEN36_METAL_OBJ) $(VK_OBJ) -o $@ $(LDFLAGS) $(QWEN36_GRAPH_LDFLAGS)
+
+.PHONY: qwenimage-vision-check
+qwenimage-vision-check: tests/test_qwenimage_vision$(EXE)
+	@set -e; fixture=$$(mktemp -d); trap 'rm -rf "$$fixture"' EXIT; \
+	  $(PYTHON) tools/make_qwenimage_tiny.py "$$fixture" --vision-conditioning && \
+	  ./tests/test_qwenimage_vision$(EXE) "$$fixture"
+
 # Il percorso completo: frame IMAGE, torre, sostituzione degli embedding,
 # generazione. Prova che due immagini diverse danno risposte diverse, che e'
 # l'unica domanda a cui una fixture con pesi casuali sa rispondere onestamente.
@@ -2122,10 +3116,30 @@ qwen38-vision-serve-check: qwen38$(EXE)
 	$(PYTHON) tools/make_edge_tiny_tokenizer.py --vocab-size 64 ./qwen38_mm_tiny
 	$(PYTHON) tests/test_qwen38_vision_serve.py --binary ./qwen38$(EXE) --fixture ./qwen38_mm_tiny
 
+# Qwen4-35B-A3B with one image against transformers, token for token: interleaved
+# M-RoPE positions (a 1D engine fails ref.json, the generator checks that), the
+# tower from the checkpoint and the same tower from an mmproj (Q38_MMPROJ), with
+# expert caches of one and four per layer. Needs transformers with qwen4_moe (main).
+.PHONY: qwen4-vl-tiny-check
+qwen4-vl-tiny-check: qwen38$(EXE)
+	$(PYTHON) tools/make_qwen4_vl_tiny.py --out ./qwen4_vl_tiny --mmproj
+	SNAP=./qwen4_vl_tiny ./qwen38$(EXE) 1 8 ./qwen4_vl_tiny/ref.json
+	SNAP=./qwen4_vl_tiny ./qwen38$(EXE) 4 8 ./qwen4_vl_tiny/ref.json
+	SNAP=./qwen4_vl_tiny_nv Q38_MMPROJ=./qwen4_vl_tiny/mmproj-tiny-F32.gguf ./qwen38$(EXE) 4 8 ./qwen4_vl_tiny/ref.json
+
+tests/test_qwen38_qsa$(EXE): tests/test_qwen38_qsa.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
 tests/test_qwen38_prefix$(EXE): tests/test_qwen38_prefix.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+tests/test_qwen38_metal_kv_policy$(EXE): tests/test_qwen38_metal_kv_policy.c qwen38.c $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
 
 tests/test_qwen38_metrics$(EXE): tests/test_qwen38_metrics.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+# PLE rows of a chunk read once each, adjacent ones in one read (Q38_PLE_COALESCE): the bits and the read count
+tests/test_qwen38_ple_reads$(EXE): tests/test_qwen38_ple_reads.c qwen38.c $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
 
 tests/test_qwen38_native_weights$(EXE): tests/test_qwen38_native_weights.c qwen38.c tests/segment_runtime_nocuda.o $(VK_OBJ)
@@ -2172,10 +3186,19 @@ tests/test_st$(EXE): tests/test_st.c
 tests/test_st_mirror$(EXE): tests/test_st_mirror.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
+tests/test_st_mirror_gguf$(EXE): tests/test_st_mirror_gguf.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+tests/test_mirror_policy$(EXE): tests/test_mirror_policy.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
 tests/test_st_overlay$(EXE): tests/test_st_overlay.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 tests/test_compat_mem$(EXE): tests/test_compat_mem.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+tests/test_compat_rss$(EXE): tests/test_compat_rss.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 tests/test_compat_cgroup$(EXE): tests/test_compat_cgroup.c
@@ -2233,6 +3256,28 @@ tests/test_gq_dot$(EXE): tests/test_gq_dot.c
 # no-op on a build without AVX2. `tests/test_gq_r16 bench S` times them.
 tests/test_gq_r16$(EXE): tests/test_gq_r16.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+# The grid types' dot product with the signs on the activation against the one it replaced
+tests/test_gq_signs$(EXE): tests/test_gq_signs.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+# a speculative verify's rows (up to GQ_EXACT_ROWS) get each row's bits alone, every block type (#2874)
+tests/test_gq_rows_exact$(EXE): tests/test_gq_rows_exact.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+# Q2_K's fused row kernel against the unpack + gq_dot_i8 path it replaced, to the bit
+tests/test_gq_q2_k$(EXE): tests/test_gq_q2_k.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+# Grouped GQA attention in qwen36.c against the per-head loop, to the bit; `bench` times both.
+tests/test_qwen36_attn_grouped$(EXE): tests/test_qwen36_attn_grouped.c $(VK_OBJ)
+	$(CC) $(CFLAGS) $< $(VK_OBJ) -o $@ $(LDFLAGS)
+# Fused F32/F16/BF16 paths in gq_matmul_f32 and vectorized gq_dequant_row, to the bit
+tests/test_gq_f32_fused$(EXE): tests/test_gq_f32_fused.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+# Single-region gq_matmul2_act (R16, TILE16_BIAS, F8) against two gq_matmul_act calls, to the bit
+tests/test_gq_matmul2$(EXE): tests/test_gq_matmul2.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+# The grid types' and Q2_K's row kernels (AVX-512's on a VNNI build, AVX2's otherwise) against
+# the unpack + gq_dot_i8 path, to the bit, one to eight activation rows
+tests/test_gq_grid512$(EXE): tests/test_gq_grid512.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 # A matrix's file rows eight at a time (gq_rows_f8) against their scalar reference and the R16
 # forms' kernels, to the bit; a no-op on a build without AVX2. `tests/test_rows_f8 bench` times them.
 tests/test_rows_f8$(EXE): tests/test_rows_f8.c
@@ -2241,9 +3286,16 @@ tests/test_rows_f8$(EXE): tests/test_rows_f8.c
 # against their scalar reference to the bit and the row kernels; `tests/test_tile16 bench` times them.
 tests/test_tile16$(EXE): tests/test_tile16.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+# The host pool's IQ1_S / IQ1_M / IQ2_XXS rows against a Q8_K activation (gq_dot_iq_q8k) against the same sum in
+# double; a no-op on a build without AVX2.
+tests/test_iq_q8k$(EXE): tests/test_iq_q8k.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 # The trunk's int8 rows interleaved by 16 (idot.h) against matmul_q_idot, to the bit.
 tests/test_idot_r16$(EXE): tests/test_idot_r16.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+tests/test_glm_serve_framing$(EXE): tests/test_glm_serve_framing.c colibri.c $(VK_OBJ)
+	$(CC) $(CFLAGS) $< $(VK_OBJ) -o $@ $(LDFLAGS)
 
 tests/test_logprob_status$(EXE): tests/test_logprob_status.c colibri.c $(VK_OBJ)
 	$(CC) $(CFLAGS) $< $(VK_OBJ) -o $@ $(LDFLAGS)
@@ -2276,8 +3328,14 @@ tests/test_decode_batch$(EXE): tests/test_decode_batch.c
 tests/test_pin_pool$(EXE): tests/test_pin_pool.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
+tests/test_prefix_store$(EXE): tests/test_prefix_store.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
 tests/test_serve_codec$(EXE): tests/test_serve_codec.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+tests/test_seed_rng$(EXE): tests/test_seed_rng.c
+	$(CC) $(CFLAGS) -I. $< -o $@ $(LDFLAGS)
 
 tests/test_serve_budget$(EXE): tests/test_serve_budget.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
@@ -2301,8 +3359,16 @@ tests/segment_conformance_fixtures.o: tests/segment_conformance_fixtures.c .buil
 
 tests/test_inkling_serve_framing$(EXE): tests/test_inkling_serve_framing.c inkling.c $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ)
 	$(CC) $(CFLAGS) $< $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) -o $@ $(LDFLAGS)
+tests/test_inkling_stop_framing$(EXE): tests/test_inkling_stop_framing.c inkling.c $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ)
+	$(CC) $(CFLAGS) $< $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) -o $@ $(LDFLAGS)
+
+tests/test_inkling_sample$(EXE): tests/test_inkling_sample.c inkling.c $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ)
+	$(CC) $(CFLAGS) $< $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) -o $@ $(LDFLAGS)
 
 tests/test_inkling_shared_batch$(EXE): tests/test_inkling_shared_batch.c inkling.c $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ)
+	$(CC) $(CFLAGS) $< $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) -o $@ $(LDFLAGS)
+
+tests/test_inkling2_kernels$(EXE): tests/test_inkling2_kernels.c inkling.c $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ)
 	$(CC) $(CFLAGS) $< $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) -o $@ $(LDFLAGS)
 
 # Reproducible local A/B for the shared-expert prefill path.  This is timing
@@ -2335,6 +3401,12 @@ tests/test_olmoe_moe_by_expert$(EXE): tests/test_olmoe_moe_by_expert.c olmoe.c $
 tests/test_olmoe_serve_framing$(EXE): tests/test_olmoe_serve_framing.c olmoe.c $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
 
+tests/test_olmoe_expert_store$(EXE): tests/test_olmoe_expert_store.c olmoe.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+tests/test_olmoe_segment_lifecycle$(EXE): tests/test_olmoe_segment_lifecycle.c olmoe.c tests/segment_runtime_nocuda.o $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< tests/segment_runtime_nocuda.o $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
 tests/test_olmoe_cache_index$(EXE): tests/test_olmoe_cache_index.c olmoe.c $(VK_OBJ)
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
 
@@ -2342,6 +3414,16 @@ tests/test_olmoe_load_diagnostic$(EXE): tests/test_olmoe_load_diagnostic.c olmoe
 	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
 
 tests/test_qwen36_cache_index$(EXE): tests/test_qwen36_cache_index.c qwen36.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ)
+	$(CC) $(QWEN36_CFLAGS) $< $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) -o $@ $(QWEN36_LDFLAGS)
+
+# The GGUF CPU MoE against the PILOT worker's loads: it computes from held slots.
+tests/test_qwen36_gguf_hold$(EXE): tests/test_qwen36_gguf_hold.c qwen36.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ)
+	$(CC) $(QWEN36_CFLAGS) $< $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) -o $@ $(QWEN36_LDFLAGS)
+tests/test_gguf_packed_container$(EXE): tests/test_gguf_packed_container.c qwen36.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ)
+	$(CC) $(QWEN36_CFLAGS) $< $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) -o $@ $(QWEN36_LDFLAGS)
+
+# the dates a step taken by expert leaves on the layer cache's slots
+tests/test_qwen36_jobs_lru$(EXE): tests/test_qwen36_jobs_lru.c qwen36.c $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ)
 	$(CC) $(QWEN36_CFLAGS) $< $(QWEN36_TIER_OBJ) $(CUDA_OBJ) $(VK_OBJ) -o $@ $(QWEN36_LDFLAGS)
 
 # The qwen36 embedding read in place (qwen36_embedding.h): rows, errors and the
@@ -2359,6 +3441,8 @@ tests/test_qwen36_dense_file$(EXE): tests/test_qwen36_dense_file.c tools/qwen36_
 # canonical.qc: the INT8 dense weights of a Qwen3.6 model converted once; the
 # engine reads the file beside the model instead of converting them at every start.
 #   ./qwen36-canonical <model-dir>
+# experts.qc: the routed experts in the Metal graph's slot layout, written once.
+#   ./qwen36-canonical --experts <model-dir> [<output>]
 # The name has a dash, so the automatic dependencies below do not cover it: its
 # own .d (written by -MMD) is included here.
 qwen36-canonical$(EXE): tools/qwen36_canonical.c qwen36.c qwen36_dense_file.h $(VK_OBJ)
@@ -2368,11 +3452,31 @@ qwen36-canonical$(EXE): tools/qwen36_canonical.c qwen36.c qwen36_dense_file.h $(
 tests/test_idot$(EXE): tests/test_idot.c colibri.c $(VK_OBJ)
 	$(CC) $(CFLAGS) $< $(VK_OBJ) -o $@ $(LDFLAGS)
 
+# The int4 sets of 16 (idot.h matmul_i4p_gidot_r16) against the K1b kernel, with the build's
+# flags (a gate); i4r16-check also runs the AVX-512 VNNI and AVX-VNNI kernels, on a CPU that
+# has them (not gates: CI's runners may lack them, and a binary built for them stops there).
+tests/test_i4r16$(EXE): tests/test_i4r16.c colibri.c $(VK_OBJ)
+	$(CC) $(CFLAGS) $< $(VK_OBJ) -o $@ $(LDFLAGS)
+tests/i4r16_avx512$(EXE): tests/test_i4r16.c colibri.c $(VK_OBJ)
+	$(CC) $(CFLAGS) -mavx512f -mavx512bw -mavx512vl -mavx512vnni $< $(VK_OBJ) -o $@ $(LDFLAGS)
+tests/i4r16_avxvnni$(EXE): tests/test_i4r16.c colibri.c $(VK_OBJ)
+	$(CC) $(CFLAGS) -mavxvnni $< $(VK_OBJ) -o $@ $(LDFLAGS)
+i4r16-check: tests/test_i4r16$(EXE) tests/i4r16_avx512$(EXE) tests/i4r16_avxvnni$(EXE)
+	./tests/test_i4r16$(EXE)
+	@if grep -qw avx512_vnni /proc/cpuinfo 2>/dev/null; then ./tests/i4r16_avx512$(EXE); else echo "i4r16-check: no AVX-512 VNNI here"; fi
+	@if grep -qw avx_vnni /proc/cpuinfo 2>/dev/null; then ./tests/i4r16_avxvnni$(EXE); else echo "i4r16-check: no AVX-VNNI here"; fi
+
 # Force the idot integer-dot kernels onto the SSSE3 tier even on an AVX2 host
 # (mirrors the forced-SSE4.1 grouped-int4 gates): pre-AVX2 x86-64 CPUs take
 # this branch instead of scalar, so it must remain a gate, not dead code.
 tests/test_idot_ssse3$(EXE): tests/test_idot.c colibri.c $(VK_OBJ)
 	$(CC) $(CFLAGS) -mssse3 -mno-avx2 -mno-fma $< $(VK_OBJ) -o $@ $(LDFLAGS)
+
+# The integer kernels' SSSE3 arms against their pure-C references, as a pre-AVX2 build
+# (Sandy/Ivy Bridge) takes them: K1b's grouped planar IDOT among them, which such a build
+# runs under IDOT_GS=1. The native build of the same test runs in ci.yml's oracle job.
+tests/test_int_kernel_exact_ssse3$(EXE): tests/test_int_kernel_exact.c
+	$(CC) $(CFLAGS) -mssse3 -mno-avx2 -mno-fma $< -o $@ $(LDFLAGS)
 
 tests/test_i4_grouped$(EXE): tests/test_i4_grouped.c colibri.c $(VK_OBJ)
 	$(CC) $(CFLAGS) -DCOLI_HAVE_GROUPED_PAIR $< $(VK_OBJ) -o $@ $(LDFLAGS)
@@ -2465,11 +3569,54 @@ tests/test_stop_ids$(EXE): tests/test_stop_ids.c
 tests/test_sparse_attn$(EXE): tests/test_sparse_attn.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
+tests/test_index_topk$(EXE): tests/test_index_topk.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+tests/test_qwen36_expert_amx$(EXE): tests/test_qwen36_expert_amx.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+tests/test_qwen36_expert_upload$(EXE): tests/test_qwen36_expert_upload.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+tests/test_qwen36_int4_signed$(EXE): tests/test_qwen36_int4_signed.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+tests/test_qwen36_route$(EXE): tests/test_qwen36_route.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+tests/test_qwen36_route_policy$(EXE): tests/test_qwen36_route_policy.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+tests/test_qwen36_tier_batch$(EXE): tests/test_qwen36_tier_batch.c qwen36_tier.c
+	$(CC) $(CFLAGS) -DCOLI_CUDA -DCOLI_SYCL $< -o $@ $(LDFLAGS)
+
 tests/test_expert_ffn$(EXE): tests/test_expert_ffn.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+# a step's experts over the threads, each read once (expert_jobs.h), on a made-up cache
+tests/test_expert_jobs$(EXE): tests/test_expert_jobs.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 # int4-g64 rows interleaved by 16 (expert_ffn.h xf16_*) against their reference.
 tests/test_xf16$(EXE): tests/test_xf16.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+# the SSE2 i8 expert kernel (no AVX2+FMA) against xf_dot_i8_ref, bit for bit.
+tests/test_xf_sse2_int16$(EXE): tests/test_xf_sse2_int16.c
+	$(CC) $(if $(X86_64),$(filter-out -march=% -mavx% -mfma%,$(CFLAGS)) -march=x86-64 -mno-avx -mno-avx2 -mno-fma -ffp-contract=off,$(CFLAGS)) $< -o $@ $(LDFLAGS)
+# the same source built for Sandy Bridge: the AVX i8 expert kernel (AVX, no AVX2+FMA) against
+# xf_dot_i8_ref, and its fmaf emulation in four lanes and by the short way against fmaf (#2882).
+tests/test_xf_avx_i8$(EXE): tests/test_xf_sse2_int16.c
+	$(CC) $(if $(X86_64),$(filter-out -march=% -mavx% -mfma%,$(CFLAGS)) -march=sandybridge -mno-avx2 -mno-fma -ffp-contract=off,$(CFLAGS)) $< -o $@ $(LDFLAGS)
+# coli_fmaf_exact (fma_compat.h) against fmaf, bit for bit, built without FMA where it is the
+# emulation the kernels take there (#2882).
+tests/test_fmaf_exact$(EXE): tests/test_fmaf_exact.c
+	$(CC) $(if $(X86_64),$(filter-out -march=% -mavx% -mfma%,$(CFLAGS)) -march=x86-64 -mno-avx -mno-avx2 -mno-fma,$(CFLAGS)) $< -o $@ $(LDFLAGS)
+# the kernels a build without FMA takes (quant.h's FP8 rows in lanes, expert_ffn.h's int4-g64 f32 in
+# doubles, #2715) against the references they reproduce, bit for bit: one source built for the x86-64
+# baseline (SSE2) and for Sandy Bridge (AVX); on another architecture, what its dispatch gives.
+tests/test_nofma_sse2$(EXE): tests/test_nofma_kernels.c
+	$(CC) $(if $(X86_64),$(filter-out -march=% -mavx% -mfma%,$(CFLAGS)) -march=x86-64 -mno-avx -mno-avx2 -mno-fma,$(CFLAGS)) $< -o $@ $(LDFLAGS)
+tests/test_nofma_avx$(EXE): tests/test_nofma_kernels.c
+	$(CC) $(if $(X86_64),$(filter-out -march=% -mavx% -mfma%,$(CFLAGS)) -march=sandybridge -mno-avx2 -mno-fma,$(CFLAGS)) $< -o $@ $(LDFLAGS)
+
 tests/test_int2_g32$(EXE): tests/test_int2_g32.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 tests/test_lowbit_g16$(EXE): tests/test_lowbit_g16.c
@@ -2498,6 +3645,19 @@ tests/test_vk_alloc$(EXE): tests/test_vk_alloc.c
 tests/test_cu_tier$(EXE): tests/test_cu_tier.c $(CUDA_OBJ)
 	@case "$(CUDA_OBJ)" in *cu_tier.o*) ;; *) echo "tests/test_cu_tier needs CUDA=1 (or HIP=1)" >&2; exit 1 ;; esac
 	$(CC) $(CFLAGS) $< $(CUDA_OBJ) -o $@ $(LDFLAGS)
+# A second logical device exercises its own window probe (Lavapipe suffices).
+tests/test_vk_dev2_window$(EXE): tests/test_vk_dev2_window.c backend_vulkan.c shaders/qmatmul.spv shaders/qmatmul_gate_up.spv shaders/rmsnorm.spv shaders/attention_absorb.spv
+	@[ "$(VK)" = 1 ] || { echo "tests/test_vk_dev2_window needs VK=1" >&2; exit 1; }
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+# The pipelines' cache on disk (vk_pcache.h): written, read, refused when not the device's.
+tests/test_vk_pcache$(EXE): tests/test_vk_pcache.c backend_vulkan.c shaders/qmatmul.spv shaders/qmatmul_gate_up.spv shaders/rmsnorm.spv shaders/attention_absorb.spv
+	@[ "$(VK)" = 1 ] || { echo "tests/test_vk_pcache needs VK=1" >&2; exit 1; }
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+.PHONY: vk-pcache-check
+vk-pcache-check: tests/test_vk_pcache$(EXE)
+	./tests/test_vk_pcache$(EXE) shaders/qmatmul.spv
+
 tests/test_vk_tier$(EXE): tests/test_vk_tier.c $(VK_OBJ) $(VK_SPV)
 	@[ "$(VK)" = 1 ] || { echo "tests/test_vk_tier needs VK=1" >&2; exit 1; }
 	$(CC) $(CFLAGS) $< $(VK_OBJ) -o $@ $(LDFLAGS)
@@ -2506,7 +3666,8 @@ tests/bench_host_pairs$(EXE): tests/bench_host_pairs.c $(VK_OBJ)
 	@[ "$(VK)" = 1 ] || { echo "tests/bench_host_pairs needs VK=1" >&2; exit 1; }
 	$(CC) $(CFLAGS) $< $(VK_OBJ) -o $@ $(LDFLAGS)
 .PHONY: vk-tier-check
-vk-tier-check: tests/test_vk_tier$(EXE)
+vk-tier-check: tests/test_vk_tier$(EXE) tests/test_vk_dev2_window$(EXE)
+	./tests/test_vk_dev2_window$(EXE) shaders/qmatmul.spv
 	./tests/test_vk_tier$(EXE) shaders/qmatmul.spv
 	./tests/test_vk_tier$(EXE) shaders/qmatmul.spv host-pairs
 
@@ -2519,6 +3680,25 @@ tests/test_vk_chain$(EXE): tests/test_vk_chain.c $(VK_OBJ) $(VK_SPV)
 .PHONY: vk-chain-check
 vk-chain-check: tests/test_vk_chain$(EXE)
 	./tests/test_vk_chain$(EXE) shaders/qmatmul.spv
+
+# The chain on Metal (vk_metal.c, metal/chain.metal): each op it runs against a CPU reference. At -O1: Apple's
+# clang at -O2 computes test_dnrec_rows's CPU reference otherwise once fvec is inlined (the device's inputs and
+# outputs traced bit for bit the same at -O0 to -O3; -fno-inline, or fvec alone not inlined, passes).
+vk_metal.o: vk_metal.c vk_metal_int.h vk_mla_layer.h vk_chain.h backend_vulkan.h qwen36_gpu.h .build-config
+	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) -c vk_metal.c -o $@
+vk_metal_tier.o: vk_metal_tier.c vk_metal_int.h vk_chain.h backend_vulkan.h qwen36_gpu.h .build-config
+	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) -c vk_metal_tier.c -o $@
+# vk_tier.c for Metal: its give-back answers the Vulkan chain's memory, which Metal's chain does not ask
+vk_tier_metal.o: vk_tier.c vk_tier.h backend_vulkan.h tier.h .build-config
+	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) -DVKT_NO_GIVE_BACK=1 -c vk_tier.c -o $@
+vk_metal_stubs.o: vk_metal_stubs.c backend_vulkan.h vk_chain.h vk_tier.h .build-config
+	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) -std=gnu2x -c vk_metal_stubs.c -o $@
+tests/test_metal_chain$(EXE): tests/test_metal_chain.c $(CHAIN_METAL_OBJ) $(VK_OBJ)
+	@[ "$(METAL)" = 1 ] && [ "$(VK)" != 1 ] || { echo "tests/test_metal_chain needs METAL=1 (and no VK=1)" >&2; exit 1; }
+	$(CC) $(CFLAGS) -O1 -DCOLI_VULKAN $< $(CHAIN_METAL_OBJ) $(VK_OBJ) -o $@ $(LDFLAGS)
+.PHONY: metal-chain-check
+metal-chain-check: tests/test_metal_chain$(EXE)
+	./tests/test_metal_chain$(EXE)
 
 # Checks the choice of memory type and the size, budget and room of the device memory
 # (vk_memtype.h) on memory-property tables written by the test. It needs the Vulkan headers
@@ -2586,6 +3766,10 @@ tests/test_cuda_fmt_guard$(EXE): tests/test_cuda_fmt_guard.c
 tests/test_cuda_lut_gate$(EXE): tests/test_cuda_lut_gate.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
+# ledger_map.h is C++ (the CUDA backends include it): its test is too
+tests/test_ledger_map$(EXE): tests/test_ledger_map.cpp
+	$(CXX) -std=c++17 -O2 -Wall -Wextra -MMD -MP $< -o $@
+
 tests/test_fp8_load$(EXE): tests/test_fp8_load.c colibri.c $(VK_OBJ)
 	$(CC) $(CFLAGS) $< $(VK_OBJ) -o $@ $(LDFLAGS)
 
@@ -2605,6 +3789,20 @@ tests/test_i4_acc512$(EXE): tests/test_i4_acc512.c
 tests/test_glm53_live_prefix$(EXE): tests/test_glm53_live_prefix.c glm53.c
 	$(CC) $(NOCUDA_CFLAGS) -UCOLI_METAL -UCOLI_VULKAN $< -o $@ $(NOCUDA_LDFLAGS)
 
+# glm53's serve request framing, frozen on synthetic frames (no model)
+tests/test_glm53_serve_framing$(EXE): tests/test_glm53_serve_framing.c glm53.c
+	$(CC) $(NOCUDA_CFLAGS) -UCOLI_METAL -UCOLI_VULKAN $< -o $@ $(NOCUDA_LDFLAGS)
+
+# glm53 native FP8 e4m3 load dequant + tiny end-to-end exactness (CPU-only, self-contained)
+tests/test_glm53_fp8_load$(EXE): tests/test_glm53_fp8_load.c glm53.c
+	$(CC) $(NOCUDA_CFLAGS) -UCOLI_METAL -UCOLI_VULKAN $< -o $@ $(NOCUDA_LDFLAGS)
+
+# Exact sampler order, cumulative mass, selected token and RNG-use regression.
+tests/glm53_nucleus_reference.o: tests/glm53_nucleus_reference.c
+	$(CC) $(NOCUDA_CFLAGS) -c $< -o $@
+tests/test_glm53_nucleus$(EXE): tests/test_glm53_nucleus.c tests/glm53_nucleus_reference.o $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< tests/glm53_nucleus_reference.o $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
 tests/test_compat_direct$(EXE): tests/test_compat_direct.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
@@ -2613,6 +3811,13 @@ tests/test_compat_overlapped$(EXE): tests/test_compat_overlapped.c
 
 tests/test_st_shared_read$(EXE): tests/test_st_shared_read.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+# omp_spin.c linked ahead of the platform's OpenMP runtime: its calls are omp_spin.c's
+tests/omp_spin.o: omp_spin.c
+	$(CC) $(CFLAGS) -c omp_spin.c -o $@
+
+tests/test_omp_spin$(EXE): tests/test_omp_spin.c tests/omp_spin.o
+	$(CC) $(CFLAGS) $< tests/omp_spin.o -o $@ $(LDFLAGS)
 
 tests/test_compat_prefetch$(EXE): tests/test_compat_prefetch.c $(if $(IS_WIN),tests/compat_prefetch_module.dll)
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
@@ -2635,12 +3840,19 @@ tests/deepseek_v4_native_quant.o: deepseek_v4.c .build-config
 tests/test_affine_quant$(EXE): tests/test_affine_quant.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
+# quant.h's CPU MXFP4 matmuls (float and int8 activations) against a double reference: AVX2, NEON or the scalar loop
+tests/test_mxfp4_cpu$(EXE): tests/test_mxfp4_cpu.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
 tests/test_qpack$(EXE): tests/test_qpack.c tests/qpack.o
 	$(CC) $(CFLAGS) tests/test_qpack.c tests/qpack.o -o $@ $(LDFLAGS)
 # qpack.c as its own object, compiled with the flags this test gave it on the
 # same command line before (#1741): one unit per command keeps each .d whole.
 tests/qpack.o: qpack.c .build-config
 	$(CC) $(CFLAGS) -c qpack.c -o $@
+# qpack.c included, not linked: the test fails its callocs one at a time.
+tests/test_qpack_layout_oom$(EXE): tests/test_qpack_layout_oom.c qpack.c .build-config
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 # Loader-side expansion oracle for the same MLX affine contract: nibble/byte
 # order, scalar decodings, parity against coli_affine_matmul_ref, refusals.
@@ -2738,6 +3950,12 @@ tests/test_segment_adapters_real$(EXE): tests/test_segment_adapters_real.c \
 	$(CC) $(SEGMENT_CPU_CFLAGS) tests/test_segment_adapters_real.c \
 		segment_runtime.c edge_runtime.c $(SEGMENT_ALL_OBJS) -o $@ $(NOCUDA_LDFLAGS)
 
+# Focused public-runtime gate: the same production adapter suite, without
+# requiring unrelated families' objects or their checkpoint dependencies.
+tests/test_olmoe_segment_real$(EXE): tests/test_segment_adapters_real.c $(SEGMENT_BUILD_DIR)/olmoe.o $(SEGMENT_RUNTIME_OBJS)
+	$(CC) $(SEGMENT_CPU_CFLAGS) -DCOLI_SEGMENT_TEST_REGISTER=coli_olmoe_segment_adapter_register \
+		tests/test_segment_adapters_real.c $(SEGMENT_BUILD_DIR)/olmoe.o $(SEGMENT_RUNTIME_OBJS) -o $@ $(NOCUDA_LDFLAGS)
+
 tests/test_edge_adapters_registration$(EXE): \
 		tests/test_edge_adapters_registration.c edge_runtime.c segment_runtime.c \
 		edge_runtime.h segment_runtime.h edge_adapters.h $(SEGMENT_ALL_OBJS)
@@ -2813,6 +4031,8 @@ V4_TEST_LINK_OBJS = \
 	COLI_V4_UNIT_MATH.o \
 	COLI_V4_UNIT_ROUTE_BF16.o \
 	COLI_V4_UNIT_SPARSE_ATTENTION.o \
+	COLI_V4_UNIT_COMPRESSOR.o \
+	COLI_V4_UNIT_INDEXER.o \
 	COLI_V4_UNIT_RESOURCE_PLAN.o \
 	COLI_V4_UNIT_PROMPT.o \
 	$(filter-out COLI_V4_UNIT_EXPERT_STORE.o COLI_V4_UNIT_EXPERT.o,$(addsuffix .o,$(V4_TEST_UNITS))) \
@@ -2835,7 +4055,7 @@ tests/test_deepseek_v4$(EXE): tests/test_deepseek_v4.c sse41_kernels.h deepseek_
 		Makefile.deepseek-v4.units Makefile.deepseek-v4
 	$(MAKE) -f Makefile.deepseek-v4 ARCH=$(ARCH) deepseek-v4-test-objs \
 		COLI_V4_UNIT_ST.o COLI_V4_UNIT_CONFIG.o COLI_V4_UNIT_MATH.o COLI_V4_UNIT_SPARSE_ATTENTION.o \
-		COLI_V4_UNIT_ROUTE_BF16.o \
+		COLI_V4_UNIT_ROUTE_BF16.o COLI_V4_UNIT_COMPRESSOR.o COLI_V4_UNIT_INDEXER.o \
 		COLI_V4_UNIT_RESOURCE_PLAN.o COLI_V4_UNIT_PROMPT.o COLI_V4_UNIT_NATIVE_QUANT.o \
 		COLI_V4_UNIT_NATIVE_QUANT_DUAL.o COLI_V4_UNIT_NATIVE_QUANT_ROWS16.o \
 		COLI_V4_UNIT_EXPERT_ROWS16.o \
@@ -2844,6 +4064,27 @@ tests/test_deepseek_v4$(EXE): tests/test_deepseek_v4.c sse41_kernels.h deepseek_
 		$(V4_TEST_EXTRA_TARGETS)
 	$(CC) $(CFLAGS) -DCOLI_V4_TEST_HOOKS $< $(V4_TEST_LINK_OBJS) \
 		-o $@ -pthread $(LDFLAGS)
+
+# Real-DLL gate for the GPU router's retained input buffer (V4_GPU_ROUTE_REUSE=1):
+# bit-exact against the per-call path. Windows only: it needs a GPU and the
+# coli_cuda_dsv4.dll of this tree beside the binary (make cuda-dsv4-dll first), so it
+# is a named target, not a tests/test_* rule that `check` would pick up. The GPU unit
+# with the test hooks, COLI_V4_UNIT_GPU_HOOK.o (Makefile.deepseek-v4), replaces
+# COLI_V4_UNIT_GPU.o for this binary only.
+ifneq ($(IS_WIN),)
+.PHONY: dsv4-route-scratch-test
+dsv4-route-scratch-test: tests/test_v4_route_scratch_cuda.c Makefile.deepseek-v4.units Makefile.deepseek-v4
+	$(MAKE) -f Makefile.deepseek-v4 ARCH=$(ARCH) deepseek-v4-test-objs \
+		COLI_V4_UNIT_ST.o COLI_V4_UNIT_CONFIG.o COLI_V4_UNIT_MATH.o COLI_V4_UNIT_SPARSE_ATTENTION.o \
+		COLI_V4_UNIT_ROUTE_BF16.o COLI_V4_UNIT_RESOURCE_PLAN.o COLI_V4_UNIT_PROMPT.o \
+		COLI_V4_UNIT_NATIVE_QUANT.o COLI_V4_UNIT_NATIVE_QUANT_DUAL.o COLI_V4_UNIT_NATIVE_QUANT_ROWS16.o \
+		COLI_V4_UNIT_EXPERT_ROWS16.o $(V4_HOT_TEST_OBJ) $(V4_BATCH_TEST_OBJ) \
+		backend_loader_dsv4.o COLI_V4_UNIT_GPU_HOOK.o
+	$(CC) $(CFLAGS) -DCOLI_V4_TEST_HOOKS $< $(filter-out COLI_V4_UNIT_GPU.o,$(V4_TEST_LINK_OBJS)) \
+		COLI_V4_UNIT_GPU_HOOK.o -o dsv4_route_scratch_cuda_test$(EXE) -pthread $(LDFLAGS)
+	./dsv4_route_scratch_cuda_test$(EXE) 0
+	./dsv4_route_scratch_cuda_test$(EXE) 1
+endif
 
 V4_OWN_DIR = build/ownership
 V4_OWN_CFLAGS = $(CFLAGS) -DCOLI_V4_TEST_HOOKS
@@ -2909,6 +4150,10 @@ tests/test_qwen36_tier_int8$(EXE): tests/test_qwen36_tier_int8.c qwen36_tier.c
 tests/test_qwen36_tier_gguf$(EXE): tests/test_qwen36_tier_gguf.c qwen36_tier.c
 	$(CC) $(CFLAGS) -DCOLI_CUDA $< -o $@ $(LDFLAGS)
 
+# int4 experts with group scales in the tier's arena (coli_cuda_tensor_upload_g_at), and without it
+tests/test_qwen36_tier_int4_arena$(EXE): tests/test_qwen36_tier_int4_arena.c qwen36_tier.c
+	$(CC) $(CFLAGS) -DCOLI_CUDA $< -o $@ $(LDFLAGS)
+
 # Same fake backend (tests/qwen36_fake_cuda.h), two devices: proves the tier's
 # per-device input-replica block (G.is_x) is sized and strided so device 1's
 # block cannot run past the end of the buffer or into device 0's (#1339).
@@ -2948,11 +4193,29 @@ tests/test_qwen36_tier_invariants$(EXE): tests/test_qwen36_tier_invariants.c qwe
 tests/test_qwen36_tier_take_error$(EXE): tests/test_qwen36_tier_take_error.c qwen36_tier.c
 	$(CC) $(CFLAGS) -DCOLI_CUDA $< -o $@ $(LDFLAGS)
 
+# Raw ranked collection preserves caller ownership and rejects partial rows.
+tests/test_qwen36_tier_take_rows$(EXE): tests/test_qwen36_tier_take_rows.c qwen36_tier.c
+	$(CC) $(CFLAGS) -DCOLI_CUDA $< -o $@ $(LDFLAGS)
+
 # Same fake backend, with uploads that take time: qt_fill_wait must not return
 # until the last enqueued expert is RESIDENT, not merely dequeued -- the engine
 # frees the RAM int8 copies right after it (#1360 saw the gap one run in
 # fifteen; here the slow upload hook makes it every run without the fix).
 tests/test_qwen36_tier_fill_wait$(EXE): tests/test_qwen36_tier_fill_wait.c qwen36_tier.c
+	$(CC) $(CFLAGS) -DCOLI_CUDA $< -o $@ $(LDFLAGS)
+
+# Same fake backend: the native int4 format's slot arena (COLI_CUDA_EXPERT_ARENA=1) -- an expert one copy
+# of its matrices and one of its scales into a slot, where an upload a matrix allocated twice each.
+# (test_qwen36_tier_int4_arena above is the arena of a backend with coli_cuda_tensor_upload_g_at.)
+tests/test_qwen36_tier_slot_arena$(EXE): tests/test_qwen36_tier_slot_arena.c qwen36_tier.c
+	$(CC) $(CFLAGS) -DCOLI_CUDA $< -o $@ $(LDFLAGS)
+
+tests/test_qwen36_tier_adaptive$(EXE): tests/test_qwen36_tier_adaptive.c qwen36_tier.c tests/test_qwen36_tier_slot_arena.c
+	$(CC) $(CFLAGS) -DCOLI_CUDA -DCOLI_SYCL $< -o $@ $(LDFLAGS)
+
+# Same fake backend: the fp8 experts' arena (COLI_CUDA_EXPERT_ARENA=1|2 in the tier's copy mode, Qwen3.8) --
+# an expert ONE copy of its slot (gate | up | down | scales) and three views, a swap into the victim's slot.
+tests/test_qwen36_tier_fp8_arena$(EXE): tests/test_qwen36_tier_fp8_arena.c qwen36_tier.c
 	$(CC) $(CFLAGS) -DCOLI_CUDA $< -o $@ $(LDFLAGS)
 
 # Same fake backend: the automatic placement (COLI_PLACE unset/"auto") puts
@@ -2962,6 +4225,12 @@ tests/test_qwen36_tier_fill_wait$(EXE): tests/test_qwen36_tier_fill_wait.c qwen3
 # the expert budget -- on one and on two devices.
 tests/test_qwen36_tier_autoplace$(EXE): tests/test_qwen36_tier_autoplace.c qwen36_tier.c
 	$(CC) $(CFLAGS) -DCOLI_CUDA $< -o $@ $(LDFLAGS)
+
+tests/test_qwen36_sycl_budget$(EXE): tests/test_qwen36_sycl_budget.c qwen36.c qwen36_tier.c $(VK_OBJ)
+	$(CC) $(CFLAGS) -DCOLI_CUDA -DCOLI_SYCL $< $(VK_OBJ) -o $@ $(LDFLAGS)
+
+tests/test_qwen36_b60_place$(EXE): tests/test_qwen36_b60_place.c qwen36_tier.c
+	$(CC) $(CFLAGS) -DCOLI_CUDA -DCOLI_SYCL $< -o $@ $(LDFLAGS)
 
 # Failed tier startup must release host storage and initialized synchronization.
 tests/test_qwen36_tier_init_failure$(EXE): tests/test_qwen36_tier_init_failure.c qwen36_tier.c
@@ -3013,7 +4282,15 @@ tests/test_qwen36_tier_replan$(EXE): tests/test_qwen36_tier_replan.c qwen36_tier
 tests/test_qwen36_tier_promote$(EXE): tests/test_qwen36_tier_promote.c qwen36_tier.c
 	$(CC) $(CFLAGS) -DCOLI_CUDA $< -o $@ $(LDFLAGS)
 
-# qt_chain_host_follow: after the promotions the host pool is the non-residents again (fake backend).
+# the int4 arena's slots under the chain's promotions, a failed qt_init, a staging buffer out at shutdown (fake backend).
+tests/test_qwen36_tier_arena_promote$(EXE): tests/test_qwen36_tier_arena_promote.c qwen36_tier.c
+	$(CC) $(CFLAGS) -DCOLI_CUDA $< -o $@ $(LDFLAGS)
+
+# platform_defaults.h: an engine's measured configuration for the variables left unset (qwen38's SYCL table).
+tests/test_platform_defaults$(EXE): tests/test_platform_defaults.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+# qt_chain_host_follow: after the promotions the host pool is the non-residents again, or every expert when the warm start pooled them all (qt_chain_host_all; fake backend).
 tests/test_qwen36_tier_host_pool$(EXE): tests/test_qwen36_tier_host_pool.c qwen36_tier.c
 	$(CC) $(CFLAGS) -DCOLI_CUDA $< -o $@ $(LDFLAGS)
 
@@ -3028,6 +4305,12 @@ tests/test_qwen36_tier_int8_engine$(EXE): tests/test_qwen36_tier_int8_engine.c q
 tests/test_qwen36_dn_gpu$(EXE): tests/test_qwen36_dn_gpu.c qwen36.c qwen36_tier.c $(VK_OBJ)
 	$(CC) $(CFLAGS) -DCOLI_CUDA $< $(VK_OBJ) -o $@ $(LDFLAGS)
 
+tests/test_qwen36_cuda_profile$(EXE): tests/test_qwen36_cuda_profile.c
+	$(CC) $(NOCUDA_CFLAGS) $< -o $@ $(NOCUDA_LDFLAGS)
+
+tests/test_qwen36_ckpt_same_file_win$(EXE): tests/test_qwen36_ckpt_same_file_win.c
+	$(CC) $(NOCUDA_CFLAGS) $< -o $@ $(NOCUDA_LDFLAGS)
+
 # The CUDA dense chain (COLI_CUDA_CHAIN=1, qwen36_cuda_chain.h): logits, state, verify
 # rollback and a lost device against the CPU path, on the fake backend's host-side table.
 tests/test_qwen36_cuda_chain$(EXE): tests/test_qwen36_cuda_chain.c qwen36.c qwen36_tier.c $(VK_OBJ)
@@ -3037,14 +4320,60 @@ tests/test_qwen36_cuda_chain$(EXE): tests/test_qwen36_cuda_chain.c qwen36.c qwen
 tests/test_qwen36_trunk_dense$(EXE): tests/test_qwen36_trunk_dense.c qwen36.c qwen36_tier.c $(VK_OBJ)
 	$(CC) $(CFLAGS) -DCOLI_CUDA $< $(VK_OBJ) -o $@ $(LDFLAGS)
 
+# A GGUF's placed matrices give their host rows back and the CPU reads them back exactly
+# (the whole engine on the fake backend; tests/test_qwen36_gguf_hostdrop.py drives it).
+tests/test_qwen36_gguf_hostdrop$(EXE): tests/test_qwen36_gguf_hostdrop.c qwen36.c qwen36_tier.c $(VK_OBJ)
+	$(CC) $(CFLAGS) -DCOLI_CUDA $< $(VK_OBJ) -o $@ $(LDFLAGS)
+
 # #1391: il decode path deve offrire gli esperti int8 al tier, non solo il warmstart
 tests/test_qwen36_tier_int8_decode$(EXE): tests/test_qwen36_tier_int8_decode.c qwen36.c qwen36_tier.c $(VK_OBJ)
 	$(CC) $(CFLAGS) -DCOLI_CUDA $< $(VK_OBJ) -o $@ $(LDFLAGS)
+
+# The expert cache of the qwen36 Metal engine and its loaders, without a model:
+# eviction policies, leases, cancellation, the selected-expert loader thread,
+# the prompt layer's reader threads and the read-ahead advice schedule.
+tests/test_qwen36_cache_policy$(EXE): tests/test_qwen36_cache_policy.c
+	$(CC) $(NOCUDA_CFLAGS) $< -o $@ $(NOCUDA_LDFLAGS)
+
+tests/test_qwen36_global_cache$(EXE): tests/test_qwen36_global_cache.c
+	$(CC) $(NOCUDA_CFLAGS) $< -o $@ $(NOCUDA_LDFLAGS)
+
+tests/test_qwen36_selected_loader$(EXE): tests/test_qwen36_selected_loader.c
+	$(CC) $(NOCUDA_CFLAGS) $< -o $@ $(NOCUDA_LDFLAGS)
+
+tests/test_qwen36_layer_loader$(EXE): tests/test_qwen36_layer_loader.c
+	$(CC) $(NOCUDA_CFLAGS) $< -o $@ $(NOCUDA_LDFLAGS)
+
+tests/test_qwen36_advice_schedule$(EXE): tests/test_qwen36_advice_schedule.c
+	$(CC) $(NOCUDA_CFLAGS) $< -o $@ $(NOCUDA_LDFLAGS)
+
+# The Metal graph's fast experts without a model: which choices of a token stay.
+tests/test_qwen36_fast_experts$(EXE): tests/test_qwen36_fast_experts.c
+	$(CC) $(NOCUDA_CFLAGS) $< -o $@ $(NOCUDA_LDFLAGS)
+
+# The slots of QWEN36_PREFETCH's copies without a model: which entry a copy
+# takes, a copy lent before its load, and a load that takes a copy, or waits
+# for one still reading.
+tests/test_qwen36_prefetch_ring$(EXE): tests/test_qwen36_prefetch_ring.c
+	$(CC) $(NOCUDA_CFLAGS) $< -o $@ $(NOCUDA_LDFLAGS)
+
+# experts.qc without a model: the record format and its checked reads, and the
+# writer (qwen36-canonical --experts) against the checkpoint it repacks.
+tests/test_qwen36_expert_file$(EXE): tests/test_qwen36_expert_file.c
+	$(CC) $(NOCUDA_CFLAGS) $< -o $@ $(NOCUDA_LDFLAGS)
+
+tests/test_qwen36_expert_convert$(EXE): tests/test_qwen36_expert_convert.c
+	$(CC) $(NOCUDA_CFLAGS) $< -o $@ $(NOCUDA_LDFLAGS)
 
 # The qwen38 engine through its own main() on the fake backend: tier start
 # from the FP8 fixture, reduced CPU list, qt_note on recycled slots, oracle
 # tokens unchanged. Needs the fixture (qwen38-tiny-fp8-generate).
 tests/test_qwen38_tier_engine$(EXE): tests/test_qwen38_tier_engine.c qwen38.c qwen36_tier.c $(VK_OBJ)
+	$(CC) $(CFLAGS) -DCOLI_CUDA $< $(VK_OBJ) -o $@ $(LDFLAGS)
+
+# The FP8 scale bank from the release's layout and from the others (fake backend): runs from
+# qwen38-fp8-scale-layout-check, which writes their fixtures.
+tests/test_qwen38_fp8_scale_layout$(EXE): tests/test_qwen38_fp8_scale_layout.c qwen38.c qwen36_tier.c $(VK_OBJ)
 	$(CC) $(CFLAGS) -DCOLI_CUDA $< $(VK_OBJ) -o $@ $(LDFLAGS)
 
 # Q38_DN_GPU=1 on the tiny FP8 fixture (fake backend, oracle): runs from qwen38-dn-gpu-check.
@@ -3091,7 +4420,14 @@ tests/test_v4_hybrid_policy$(EXE): tests/test_v4_hybrid_policy.c
 tests/test_k3_fill_budget$(EXE): tests/test_k3_fill_budget.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
+tests/test_v4_gpu_devices$(EXE): tests/test_v4_gpu_devices.c
+	$(CC) $(NOCUDA_CFLAGS) $< -o $@ $(NOCUDA_LDFLAGS)
+
 tests/test_v4_bank_pair$(EXE): tests/test_v4_bank_pair.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+# v4_topk_desc (indexer top-k, V4_IDX_FAST) against the qsort ranking. Pure CPU.
+tests/test_v4_topk$(EXE): tests/test_v4_topk.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
 tests/test_ram_clamp$(EXE): tests/test_ram_clamp.c colibri.c $(VK_OBJ)
@@ -3175,6 +4511,13 @@ tests/test_moe_gs_guard$(EXE): tests/test_moe_gs_guard.c colibri.c $(VK_OBJ)
 
 tests/test_omp_tune$(EXE): tests/test_omp_tune.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
+tests/test_env_registry$(EXE): tests/test_env_registry.c
+	$(CC) $(NOCUDA_CFLAGS) $< -o $@ $(NOCUDA_LDFLAGS)
+
+# the SYCL build's COLI_SYCL<x> names (coli_env_sycl_aliases): the header alone with -DCOLI_SYCL
+tests/test_env_sycl_alias$(EXE): tests/test_env_sycl_alias.c
+	$(CC) $(NOCUDA_CFLAGS) -DCOLI_SYCL $< -o $@ $(NOCUDA_LDFLAGS)
 
 tests/test_compat_env$(EXE): tests/test_compat_env.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
@@ -3261,7 +4604,7 @@ test-c: $(TEST_BINS)
 # itself (the test ALSO skips loudly if the library is somehow still absent,
 # e.g. when invoked via unittest directly — but a green `make test` must mean
 # the pin was actually checked).
-test-python: $(RANSLIB) tests/test_ggml_quants$(EXE) tests/test_gguf_c$(EXE) tests/test_gq_dot$(EXE)
+test-python: $(RANSLIB) tests/test_ggml_quants$(EXE) tests/test_gguf_c$(EXE) tests/test_gq_dot$(EXE) tests/test_qwen36_gguf_hostdrop$(EXE)
 	$(PYTHON) -m unittest discover -s tests -p 'test_*.py'
 
 # One after the other, also under -j: the C binaries build in parallel, then run, and only
@@ -3336,13 +4679,23 @@ test-asan:
 	@$(ASAN_ENV) $(MAKE) test-c EXTRA_CFLAGS="$(ASAN_CFLAGS)" EXTRA_LDFLAGS="$(ASAN_LDFLAGS)"
 	@echo "test-asan: suite clean under ASan + UBSan"
 
+# --- environment-variable registry --------------------------------------
+# c/coli_env.h is the single list of every variable the engines read. This
+# target asserts it still matches the sources: a getenv() with no row, a row
+# nothing reads, an unsorted table (coli_env_find binary-searches it) or a
+# duplicate name all fail here. Needs no build, no model and no GPU.
+check-env:
+	@$(PYTHON) tools/check_env_registry.py
+.PHONY: check-env
+
 # Local validation: one portable CPU build and dependency-free tests.
 check:
+	$(MAKE) check-env
 	$(MAKE) clean
 	$(MAKE) portable
 	$(MAKE) test
 
-install: colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE) olmoe$(EXE) qwen36$(EXE) qwen38$(EXE) deepseek_v41$(EXE) mimo$(EXE) qwenimage$(EXE) laya$(EXE) gliner_decide$(EXE) \
+install: colibri-tui$(EXE) colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE) olmoe$(EXE) qwen36$(EXE) qwen38$(EXE) deepseek_v41$(EXE) hy4_flash$(EXE) ergo$(EXE) mimo$(EXE) nemochonk$(EXE) qwenimage$(EXE) laya$(EXE) gliner_decide$(EXE) qwen3_asr$(EXE) \
 	$(if $(filter 1,$(COLI_V4_SUPPORTED)),deepseek-v4,)
 	$(INSTALL) -d $(DESTDIR)$(BINDIR)
 	$(INSTALL) -d $(DESTDIR)$(LIBEXECDIR)
@@ -3358,25 +4711,24 @@ install: colibri$(EXE) glm53$(EXE) inkling$(EXE) kimi_k3$(EXE) olmoe$(EXE) qwen3
 	$(INSTALL) -m 755 qwenimage$(EXE) $(DESTDIR)$(LIBEXECDIR)/qwenimage$(EXE)
 	$(INSTALL) -m 755 laya$(EXE) $(DESTDIR)$(LIBEXECDIR)/laya$(EXE)
 	$(INSTALL) -m 755 gliner_decide$(EXE) $(DESTDIR)$(LIBEXECDIR)/gliner_decide$(EXE)
+	$(INSTALL) -m 755 qwen3_asr$(EXE) $(DESTDIR)$(LIBEXECDIR)/qwen3_asr$(EXE)
 	$(INSTALL) -m 755 deepseek_v41$(EXE) $(DESTDIR)$(LIBEXECDIR)/deepseek_v41$(EXE)
+	$(INSTALL) -m 755 hy4_flash$(EXE) $(DESTDIR)$(LIBEXECDIR)/hy4_flash$(EXE)
+	$(INSTALL) -m 755 ergo$(EXE) $(DESTDIR)$(LIBEXECDIR)/ergo$(EXE)
 	$(INSTALL) -m 755 mimo$(EXE) $(DESTDIR)$(LIBEXECDIR)/mimo$(EXE)
+	$(INSTALL) -m 755 nemochonk$(EXE) $(DESTDIR)$(LIBEXECDIR)/nemochonk$(EXE)
+	$(INSTALL) -m 755 colibri-tui$(EXE) $(DESTDIR)$(LIBEXECDIR)/colibri-tui$(EXE)
 	@if [ -f deepseek_v4$(EXE) ]; then \
 	  $(INSTALL) -m 755 deepseek_v4$(EXE) $(DESTDIR)$(LIBEXECDIR)/deepseek_v4$(EXE); \
 	fi
 	$(INSTALL) -m 644 family_registry.py resource_plan.py doctor.py autotune.py \
-		openai_server.py owner_control.py cluster.py v4_dsml.py v41_dsml.py version.py \
-		image_engine.py term_image.py setup_flow.py setup_hw.py setup_catalog.py \
-		setup_download.py mcp_server.py $(DESTDIR)$(LIBEXECDIR)/
-	$(INSTALL) -m 644 tools/*.py $(DESTDIR)$(LIBEXECDIR)/tools/
-	@# The dashboard is an optional build artifact (cd web && npm run build), so install
-	@# it only when it exists. It goes NEXT TO openai_server.py, which probes ./web/dist.
-	@if [ -f ../web/dist/index.html ]; then \
-	  $(INSTALL) -d $(DESTDIR)$(LIBEXECDIR)/web/dist; \
-	  cp -R ../web/dist/. $(DESTDIR)$(LIBEXECDIR)/web/dist/; \
-	  echo "installed the web dashboard"; \
-	else \
-	  echo "web/dist absent -- skipping the dashboard (build it with: cd web && npm run build)"; \
-	fi
+		openai_server.py owner_control.py ollama_gateway.py cluster.py v4_dsml.py v41_dsml.py version.py \
+		image_engine.py audio_dmel.py compaction.py term_image.py setup_flow.py setup_hw.py setup_catalog.py \
+		setup_download.py setup_sycl.py mcp_server.py power.py model_fit.py setup_components.py sig_ed25519.py \
+		launch.py launch_models.py screens.py connect.py commands.py monitor.py speedtest.py $(DESTDIR)$(LIBEXECDIR)/
+	$(INSTALL) -m 644 tools/*.py tools/iq3xxs_grid.json $(DESTDIR)$(LIBEXECDIR)/tools/
+	$(INSTALL) -d $(DESTDIR)$(LIBEXECDIR)/ui
+	$(INSTALL) -m 644 ../ui/*.py ../ui/index.html $(DESTDIR)$(LIBEXECDIR)/ui/
 
 uninstall:
 	rm -f $(DESTDIR)$(BINDIR)/coli
@@ -3391,6 +4743,7 @@ bench: iobench$(EXE)
 	deepseek-v4-tiny-generate deepseek-v4-tiny-check \
 	qwen38-tiny-generate qwen38-tiny-check \
 	iq3 rans fuzz-rans cuda-test hip-test gpu-compile cuda-bench fp8-bench cuda-dll hip-dll portable \
+	sycl-compile sycl-test sycl-profile-test sycl-host-sync-test sycl-chain-check \
 	test-c test-python test check clean install uninstall bench
 
 # Own line: see the TEST_RULES note above on shared .PHONY lines.
@@ -3451,7 +4804,7 @@ AUTODEP_OWN_FLAGS = bench_cuda_resident_batch bench_load_tq_peak_rss \
 ENGINE_RULES := $(foreach n,$(RULE_NAMES),$(if $(findstring /,$(n)),,$(if $(wildcard $(n).c),$(n))))
 AUTODEP_TESTS := $(patsubst tests/%,%,$(filter tests/%,$(RULE_NAMES)))
 AUTODEP_OBJS      = backend_vulkan.o vk_tier.o vk_chain.o backend_loader.o backend_xdna.o qwen36_tier.o \
-	tests/backend_xdna_lane.o tests/edge_runtime.o tests/edge_runtime_nocuda.o \
+	tests/backend_xdna_lane.o tests/backend_npu_lane.o backend_npu.o tests/edge_runtime.o tests/edge_runtime_nocuda.o \
 	tests/segment_runtime.o tests/segment_runtime_nocuda.o \
 	tests/segment_conformance_fixtures.o tests/deepseek_v4_native_quant.o \
 	qwen36_qpack.o qpack.o tests/qwen36_qpack.o tests/qpack_qwen36.o tests/qpack.o \
@@ -3464,3 +4817,30 @@ AUTODEP_DEPS      = $(addsuffix .d,$(basename $(AUTODEP_BINS)))
 $(foreach b,$(AUTODEP_BINS),$(eval $(b): $(basename $(b)).d))
 $(AUTODEP_DEPS): ;
 -include $(wildcard $(AUTODEP_DEPS))
+
+# Read side of the same class: buffer sized from the tensor, read with config dims.
+tests/test_colibri_read_trust$(EXE): tests/test_colibri_read_trust.c colibri.c $(VK_OBJ)
+	$(CC) $(CFLAGS) $< $(VK_OBJ) -o $@ $(LDFLAGS)
+tests/test_inkling_read_trust$(EXE): tests/test_inkling_read_trust.c inkling.c $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ)
+	$(CC) $(CFLAGS) $< $(INK_CUDA_OBJ) $(METAL_OBJ) $(VK_OBJ) -o $@ $(LDFLAGS)
+tests/test_olmoe_read_trust$(EXE): tests/test_olmoe_read_trust.c olmoe.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+# Generated official Qwen4Moe fixture; excluded from the dependency-free check.
+.PHONY: qwen4-moe-oracle-check
+qwen4-moe-oracle-check: qwen38$(EXE) tests/qwen4_moe_layers$(EXE)
+	$(PYTHON) tests/qwen4_moe_oracle.py --fixture $(QWEN4_FIXTURE)
+tests/qwen4_moe_layers$(EXE): tests/qwen4_moe_layers.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+tests/test_qwen4_fused_rows$(EXE): tests/test_qwen4_fused_rows.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+.PHONY: qwen38-router-check
+qwen38-router-check: tests/test_qwen38_router$(EXE)
+	OMP_NUM_THREADS=4 ./tests/test_qwen38_router$(EXE) --all
+tests/test_qwen38_router$(EXE): tests/test_qwen38_router.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)
+
+# Optional generated-fixture PLE cache A/B (not part of make check).
+tests/qwen38_ple_cache_bench$(EXE): tests/qwen38_ple_cache_bench.c qwen38.c $(VK_OBJ)
+	$(CC) $(NOCUDA_CFLAGS) $< $(VK_OBJ) -o $@ $(NOCUDA_LDFLAGS)

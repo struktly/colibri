@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
@@ -122,6 +123,14 @@ class GatewayTest(unittest.TestCase):
         with urlopen(Request(self.base + path, headers={"Authorization": "Bearer secret"}), timeout=5) as r:
             return json.load(r)
 
+    def test_power_needs_the_key(self):
+        with urlopen(self.base + "/power", timeout=5) as r:
+            self.assertEqual(json.load(r), {"available": False, "reason": "unauthorized"})
+
+    def test_power_from_joules(self):
+        with mock.patch.object(gw.power, "reading", return_value={"available": True, "watts": 12.5}):
+            self.assertEqual(self.get("/power"), {"available": True, "watts": 12.5})
+
     def test_health_carries_live_and_system(self):
         body = self.get("/health")
         self.assertEqual(body["live"], [])
@@ -197,8 +206,10 @@ class ModelsServiceTest(unittest.TestCase):
         t = self.m.tiers_for(self.geo(dense=4, experts=40), 0, have=True, family="qwen36")
         self.assertFalse(t["ram"]["fits"])          # 44 GB, 26.8 GB of usable RAM
         self.assertTrue(t["gpu"]["fits"])           # with 24 GB of VRAM
-        self.assertIsNone(t["gpu"]["est"])          # measured on first use, never guessed
-        self.assertIn("primo uso", t["gpu"]["est_note"])
+        # coli setup's estimate (model_fit, fitted to measured runs): the dense part and part of
+        # the experts on the card, the rest from RAM; a card the page cannot size says so instead
+        self.assertGreater(t["gpu"]["est"], 0)
+        self.assertIsNone(t["gpu"]["est_note"])
 
     def test_an_integrated_gpu_claims_only_what_was_measured(self):
         g, fam = self.geo(), "qwen36"
@@ -256,6 +267,18 @@ class ModelsServiceTest(unittest.TestCase):
         self.m.st_local(path, sz2)
         self.assertEqual(sz2, sz)
 
+    def test_a_folder_read_while_it_downloads_is_read_again(self):
+        d = os.path.join(self.tmp.name, "half")
+        os.makedirs(d)
+        with open(os.path.join(d, "config.json"), "w") as f:
+            json.dump({"num_experts": 128, "num_experts_per_tok": 8}, f)
+        self.assertEqual(self.m.local_geometry(d)["experts"], 0)   # no shard yet
+        raw = json.dumps({"model.layers.0.mlp.experts.0.down_proj.weight":
+                          {"dtype": "U8", "data_offsets": [0, 100]}}).encode()
+        with open(os.path.join(d, "model-00000.safetensors"), "wb") as f:
+            f.write(struct.pack("<Q", len(raw)) + raw)
+        self.assertEqual(self.m.local_geometry(d)["experts"], 100)
+
     def test_a_linked_gguf_that_is_gone(self):
         d = os.path.join(self.tmp.name, "gone.colibri")
         os.makedirs(d, exist_ok=True)
@@ -266,6 +289,44 @@ class ModelsServiceTest(unittest.TestCase):
         self.assertIn("manca il GGUF", str(caught.exception))
         self.assertEqual([os.path.basename(p) for p in self.m.gguf_parts("/a/m-00001-of-00002.gguf")],
                          ["m-00001-of-00002.gguf", "m-00002-of-00002.gguf"])
+
+    def test_apple_silicon_runs_metal_for_qwen38_only(self):
+        """an Apple GPU (unified memory): qwen38 has a Metal path, the other engines stay on the CPU; the
+        tier a gateway runs in follows COLI_METAL"""
+        self.machine([{"name": "Apple M2 Max GPU", "kind": "integrated", "vendor": "Apple", "vram_gb": 0}], ram_gb=34)
+        q38 = self.m.tiers_for(self.geo(dense=2, experts=14), 0, have=True, family="qwen38")["gpu"]
+        self.assertTrue(q38["fits"])
+        self.assertIn("Metal", q38["why"])
+        # the speeds measured on an M2 Max (APPLE_MEASURED), not the RAM's bandwidth alone: a K-quant model
+        # reading what UD-Q4_K_XL reads a token gets its 29.8 tok/s on Metal at the same bandwidth
+        self.m.MACHINE["bench"]["ram_bw_gbs"] = self.m.APPLE_MEASURED["bw_gbs"]
+        g = self.geo(dense=0, experts=self.m.APPLE_MEASURED["gpu"]["k"][1] / self.GB * 8, k=32, E=256)   # 25 GB
+        t = self.m.tiers_for(g, 0, have=True, family="qwen38")
+        self.assertAlmostEqual(t["gpu"]["est"], 29.8, delta=0.2)
+        self.assertLess(t["ram"]["est"], 10)   # the CPU alone, compute-bound
+        g["sizes"]["experts_iq"] = g["experts"]   # every expert an i-quant: Metal's codebook decode costs more
+        self.assertLess(self.m.tiers_for(g, 0, have=True, family="qwen38")["gpu"]["est"], t["gpu"]["est"])
+        q36 = self.m.tiers_for(self.geo(dense=2, experts=14), 0, have=True, family="qwen36")["gpu"]
+        self.assertFalse(q36["fits"])
+        big = self.m.tiers_for(self.geo(dense=2, experts=60), 0, have=True, family="qwen38")["gpu"]
+        self.assertNotIn("VRAM", big["why"])
+        self.assertEqual(self.m.tier_of(["coli", "serve"], {}), "gpu")
+        self.assertEqual(self.m.tier_of(["coli", "serve"], {"COLI_METAL": "0"}), "ram")
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS: sysctl KERN_PROCARGS2 and lsof")
+    def test_darwin_reads_a_process(self):
+        """without /proc: a process's argv, environment and folder, and who listens on a port"""
+        import socket
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        self.addCleanup(srv.close)
+        self.assertEqual(self.m._darwin_listening_pid(srv.getsockname()[1]), os.getpid())
+        argv, env, cwd = self.m._darwin_proc(os.getpid())
+        self.assertEqual(argv[-len(sys.argv[1:]):] if sys.argv[1:] else argv[1:], sys.argv[1:])   # past -m x
+        self.assertEqual(env.get("HOME"), os.environ.get("HOME"))
+        self.assertEqual(os.path.realpath(cwd), os.path.realpath(os.getcwd()))
+        self.assertTrue(self.m.pid_exists(os.getpid()))
 
     def test_the_gateway_command_with_another_model(self):
         argv = ["python3", "./coli", "serve", "--model", "/m/a", "--port", "8000", "--gpu=none", "--ctx", "65536"]
@@ -344,6 +405,10 @@ class UiServerTest(unittest.TestCase):
         with urlopen(self.base + "/health", timeout=5) as r:
             self.assertEqual(json.load(r), {"status": "ok", "path": "/health"})
 
+    def test_power_goes_to_the_gateway(self):
+        with urlopen(self.base + "/power", timeout=5) as r:
+            self.assertEqual(json.load(r), {"status": "ok", "path": "/power"})
+
     def test_no_models_service_is_a_404(self):
         with self.assertRaises(HTTPError) as caught:
             urlopen(self.base + "/models/list", timeout=5)
@@ -370,6 +435,92 @@ class UiServerTest(unittest.TestCase):
             urlopen(req, timeout=5)
         self.addCleanup(caught.exception.close)
         self.assertEqual(caught.exception.code, 403)
+
+
+class FakeJoules:
+    """the bit of joules ui/power.py uses: Session(), its devices and snapshot(), NoMeters"""
+    class NoMeters(RuntimeError):
+        pass
+
+    def __init__(self, watts=None, fail=None):
+        self.watts, self.fail = watts or {}, fail
+        fake = self
+
+        class Session:
+            def __init__(self, interval=0.1):
+                if fake.fail:
+                    raise fake.fail
+                self.devices = [{"name": n, "kind": "gpu" if n.startswith("GPU") else "cpu", "method": "fake"} for n in fake.watts]
+                self.discovery = type("D", (), {"simulated": False})()
+                self.t0 = time.monotonic()
+
+            def snapshot(self):
+                dt = time.monotonic() - self.t0
+                j = {n: w * dt for n, w in fake.watts.items()}
+                return {"at": time.time(), "devices_j": j, "total_j": sum(j.values())}
+        self.Session = Session
+
+
+class PowerTest(unittest.TestCase):
+    def setUp(self):
+        import power
+        self.p = power
+        self.addCleanup(self.reset)
+        self.reset()
+        self.saved = (sys.modules.get("joules"), power.INTERVAL)
+        power.INTERVAL = 0.05
+
+    def reset(self):
+        with self.p._lock:
+            self.p._state = self.p._session = None
+            self.p._history.clear()
+        if hasattr(self, "saved"):
+            joules, self.p.INTERVAL = self.saved
+            if joules is None:
+                sys.modules.pop("joules", None)
+            else:
+                sys.modules["joules"] = joules
+
+    def test_without_joules_the_page_is_told_why(self):
+        sys.modules["joules"] = None   # import joules raises ImportError
+        r = self.p.reading()
+        self.assertFalse(r["available"])
+        self.assertIn("pip install landauer-gap", r["reason"])
+
+    def test_no_counters(self):
+        fj = FakeJoules()
+        fj.fail = fj.NoMeters("RAPL needs root")
+        sys.modules["joules"] = fj
+        r = self.p.reading()
+        self.assertEqual((r["available"], r["reason"]), (False, "no power counters on this machine (RAPL needs root)"))
+
+    def test_watts_per_device_and_in_all(self):
+        sys.modules["joules"] = FakeJoules({"GPU 0 NVIDIA H200": 400.0, "CPU package 0": 60.0})
+        first = self.p.reading()
+        self.assertTrue(first["available"])
+        self.assertIsNone(first["watts"])   # no second reading yet
+        deadline = time.time() + 3
+        while self.p.reading()["watts"] is None and time.time() < deadline:
+            time.sleep(0.02)
+        r = self.p.reading()
+        self.assertEqual([(d["name"], d["kind"]) for d in r["devices"]], [("GPU 0 NVIDIA H200", "gpu"), ("CPU package 0", "cpu")])
+        self.assertAlmostEqual(r["devices"][0]["watts"], 400.0, delta=8)
+        self.assertAlmostEqual(r["devices"][1]["watts"], 60.0, delta=2)
+        self.assertAlmostEqual(r["watts"], 460.0, delta=10)
+        self.assertGreater(r["energy_j"], 0)
+        r["devices"][0]["watts"] = -1   # the caller gets a copy
+        self.assertNotEqual(self.p.reading()["devices"][0]["watts"], -1)
+
+    def test_a_turns_energy(self):
+        self.assertIsNone(self.p.energy_since(5.0))   # nothing asked for /power: no meters run
+        sys.modules["joules"] = FakeJoules({"GPU 0 NVIDIA H200": 400.0})
+        self.p.reading()
+        deadline = time.time() + 3
+        while len(self.p._history) < 4 and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertAlmostEqual(self.p.energy_since(0.1), 40.0, delta=4)    # 400 W for 0.1 s, between two readings
+        self.assertAlmostEqual(self.p.energy_since(0.0), 0.0, delta=0.5)
+        self.assertIsNone(self.p.energy_since(60.0))  # began before the meters started: not known
 
 
 if __name__ == "__main__":

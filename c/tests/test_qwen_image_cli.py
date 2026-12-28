@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from qwen_image_fixture import (STUB, TENSORS, elements, expected_resident,  # noqa: E402
                                 make_fake_pipeline, stub_env, write_safetensors)
 
+from tests.cli_memory_fixture import cli_with_memory  # noqa: E402
 import image_engine  # noqa: E402
 from family_registry import (FamilyConfigError, UnknownFamilyError,  # noqa: E402
                              family_by_id, family_for_config, resolve_model)
@@ -139,8 +140,10 @@ class LauncherTest(unittest.TestCase):
 
 
 def run_coli(args, env, stdin=None, timeout=60):
-    return subprocess.run([sys.executable, str(CLI), *args], env=env, input=stdin,
-                          capture_output=True, text=True, timeout=timeout, cwd=str(C_DIR))
+    # The plan and doctor assertions exercise image tensors and schedules, not the runner's RAM.
+    cmd = cli_with_memory(*args) if args[0] in ("plan", "doctor") else [sys.executable, str(CLI), *args]
+    return subprocess.run(cmd, env=env, input=stdin, capture_output=True, text=True,
+                          timeout=timeout, cwd=str(C_DIR))
 
 
 class CommandsTest(unittest.TestCase):
@@ -246,6 +249,27 @@ class CommandsTest(unittest.TestCase):
         refused = run_coli(["run", "--model", self.model, "--size", "768x432", "x"], self.env)
         self.assertNotEqual(refused.returncode, 0)
         self.assertIn("multiple of 32", refused.stderr + refused.stdout)
+
+    @unittest.skipUnless(importlib.util.find_spec("PIL"), "image editing requires Pillow")
+    def test_run_with_one_reference_checks_capability_and_forwards_pixels(self):
+        reference = Path(self.tmp.name) / "source.png"
+        output = Path(self.tmp.name) / "result.png"
+        args = ["run", "--model", self.model, "--image", str(reference), "--size", "256x256",
+                "--steps", "2", "--seed", "1", "--out", str(output), "change the fur color"]
+        reference.write_bytes(image_engine.encode_png(2, 2, b"\x01\x00\x00\xff" * 4, 4))
+        refused = run_coli(args, self.env)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("does not support reference-image edits", refused.stderr)
+        self.assertFalse(output.exists())
+        env = dict(self.env, QWENIMAGE_STUB_EDITS="1")
+        passed = run_coli(args, env)
+        self.assertEqual(passed.returncode, 0, passed.stderr)
+        self.assertEqual(image_engine.decode_png(output.read_bytes())[:2], (256, 256))
+        first = output.read_bytes()
+        reference.write_bytes(image_engine.encode_png(2, 2, b"\x02\x00\x00\xff" * 4, 4))
+        passed = run_coli(args, env)
+        self.assertEqual(passed.returncode, 0, passed.stderr)
+        self.assertNotEqual(output.read_bytes(), first)
 
     def test_chat_private_mode(self):
         script = "/size 256x256\n/steps 2\n/seed 7\n/bogus\na lighthouse at dusk\n/size\n:q\n"

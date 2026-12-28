@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """The image engine from Python: its serve protocol, PNG, sizes, and the plan.
 
-Shared by the gateway (openai_server.py, POST /v1/images/generations) and the
-TUI (coli chat / coli run), so the two cannot disagree about what a valid
-request is or how a picture is framed on the wire. Stdlib only.
+Shared by the gateway (openai_server.py, POST /v1/images/generations or
+/v1/images/edits) and the TUI (coli chat / coli run), so they agree on
+request validation and wire framing. Reference decoding uses optional Pillow.
 
 The engine (c/qwenimage, `--model DIR --serve`) speaks one line per control
 message, a keyword, one space and a JSON object, and two of those messages are
@@ -17,7 +17,10 @@ followed by raw pixels:
     ERROR {...}                      the engine stays alive for the next GEN
     CANCEL {...}                     client; answered with ERROR "cancelled"
 """
+import base64
+import io
 import json
+import math
 import os
 import queue
 import random
@@ -26,6 +29,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import zlib
@@ -52,6 +56,9 @@ MAX_SEED = 2**32 - 1
 # a picture: 2048 x 2048 x 4 is 16 MiB, so anything past 64 MiB is refused
 # before a single byte of it is allocated.
 MAX_FRAME_BYTES = 64 << 20
+REFERENCE_MAX_SIDE = 2048
+REFERENCE_MAX_AREA = 1024 * 1088
+REFERENCE_MAX_PIXELS = 16 << 20
 # The prompt, in UTF-8 bytes. The engine caps the tokens too (1024 with the
 # template); this refuses early, before a multi-megabyte GEN line is written.
 MAX_PROMPT_BYTES = 8192
@@ -63,6 +70,14 @@ _FRAMES = ("READY", "PROGRESS", "PREVIEW", "IMAGE", "ERROR")
 
 class ImageEngineError(RuntimeError):
     """The engine refused or failed a request, or is not running."""
+
+
+class ImagePromptError(ImageEngineError):
+    """The engine refused the request's prompt (too many tokens, none): the client's to fix (#3480)."""
+
+    def __init__(self, message, param="prompt"):
+        super().__init__(message)
+        self.param = param
 
 
 class ImageCancelled(Exception):
@@ -108,6 +123,86 @@ def _prompt_byte_length(prompt):
         return len(prompt.encode("utf-8"))
     except UnicodeEncodeError as error:
         raise ImageRequestError("`prompt` must contain valid Unicode text.", "prompt") from error
+
+
+def supports_image_edits(info):
+    return info.get("supports_image_edits") is True
+
+
+EDIT_DECODER_REQUIRED = "Image editing requires Pillow (pip install pillow)."
+
+
+def _edit_decoder():
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+    return Image
+
+
+def edit_decoder_available():
+    return _edit_decoder() is not None
+
+
+def edit_image_bytes(body):
+    """Read one inline image. This route never resolves paths or URLs."""
+    for param in ("mask", "strength"):
+        if param in body:
+            raise ImageRequestError(f"`{param}` is not supported for reference-image edits.", param)
+    value = body.get("image")
+    if not isinstance(value, str) or not value:
+        raise ImageRequestError("Provide one `image` as base64 or an image data URL.", "image")
+    if value.startswith("data:"):
+        header, _, value = value.partition(",")
+        if header not in ("data:image/png;base64", "data:image/jpeg;base64", "data:image/webp;base64"):
+            raise ImageRequestError("`image` must use a PNG, JPEG, or WebP base64 data URL.", "image")
+    try:
+        data = base64.b64decode(value, validate=True)
+    except ValueError as error:
+        raise ImageRequestError("`image` must contain valid base64 image data.", "image") from error
+    if not data:
+        raise ImageRequestError("`image` must contain valid base64 image data.", "image")
+    return data
+
+
+def prepare_edit_reference(data):
+    """Return (width, height, RGBA bytes) for both Qwen-Image-2.1 encoders."""
+    image_decoder = _edit_decoder()
+    if image_decoder is None:
+        raise ImageRequestError(EDIT_DECODER_REQUIRED, "image")
+    try:
+        with image_decoder.open(io.BytesIO(data), formats=("PNG", "JPEG", "WEBP")) as image:
+            width, height = image.size
+            if width * height > REFERENCE_MAX_PIXELS:
+                raise ImageRequestError("The reference image has more than 16,777,216 pixels.", "image")
+            if getattr(image, "n_frames", 1) != 1:
+                raise ImageRequestError("The reference image must have one frame.", "image")
+            from PIL import ImageOps
+            try:   # a phone's upright photo is stored sideways with an Orientation tag (#3433)
+                image = ImageOps.exif_transpose(image) or image
+            except Exception:   # noqa: BLE001 - a broken tag: the stored pixels
+                pass
+            width, height = image.size
+            # Diffusers QwenImage21Pipeline.calculate_dimensions: target area
+            # 1024², aspect ratio preserved before rounding to the 32-pixel grid.
+            ratio = width / height
+            target_width = math.sqrt(1024 * 1024 * ratio)
+            width = round(target_width / 32) * 32
+            height = round(target_width / ratio / 32) * 32
+            if not (32 <= width <= REFERENCE_MAX_SIDE and 32 <= height <= REFERENCE_MAX_SIDE):
+                raise ImageRequestError("The reference aspect ratio is outside the supported range.", "image")
+            filters = getattr(image_decoder, "Resampling", image_decoder)
+            rgba = image.convert("RGBA").resize((width, height), filters.LANCZOS).tobytes()
+    except ImageRequestError:
+        raise
+    except MemoryError:
+        raise
+    except Exception as error:   # noqa: BLE001
+        # Pillow does not refuse every undecodable upload with OSError: a zTXt chunk past its
+        # text limit is a ValueError ("Decompressed data too large"), and #3479 reports
+        # SyntaxError ("broken PNG file") too. Whatever the type, the upload's fault: 400
+        raise ImageRequestError("`image` must contain a readable PNG, JPEG, or WebP image.", "image") from error
+    return width, height, rgba
 
 
 class ImageEngine:
@@ -163,6 +258,7 @@ class ImageEngine:
         self.dead = None                      # why the engine is gone, once it is
         self._seq = 0
         self._abandoned = None                # id of a request left without its final frame
+        self._reference_dir = None            # kept alive until that request ends
         try:
             self.info = self._await_ready(load_timeout)
         except BaseException:
@@ -286,9 +382,29 @@ class ImageEngine:
     def alive(self):
         return self.dead is None and self.process.poll() is None
 
+    def _write_reference(self, request, reference):
+        width, height, pixels = reference
+        if (not (32 <= width <= REFERENCE_MAX_SIDE and 32 <= height <= REFERENCE_MAX_SIDE)
+                or width % 32 or height % 32 or width * height > REFERENCE_MAX_AREA
+                or len(pixels) != width * height * 4):
+            raise ImageRequestError("Invalid prepared RGBA reference image.", "image")
+        try:
+            self._reference_dir = tempfile.TemporaryDirectory(prefix="coli-image-")
+            path = Path(self._reference_dir.name) / "reference.rgba"
+            path.write_bytes(pixels)
+        except OSError as error:
+            self._clear_reference()
+            raise ImageEngineError("cannot stage the reference image") from error
+        request.update(reference_path=str(path), reference_width=width, reference_height=height)
+
+    def _clear_reference(self):
+        folder, self._reference_dir = self._reference_dir, None
+        if folder is not None:
+            folder.cleanup()
+
     def generate(self, prompt, width, height, steps, seed, preview=False, on_progress=None,
                  on_preview=None, cancelled=None, on_idle=None, interruptible=False,
-                 on_interrupt=None):
+                 on_interrupt=None, *, reference=None):
         """Run one GEN to its final frame and return the image.
 
         Returns {"width","height","channels","seed","steps","timings","rgba"}.
@@ -296,17 +412,27 @@ class ImageEngine:
         for anything the engine refuses or a process that dies. `cancelled` is
         polled between frames and on every idle tick; with `interruptible` the
         first Ctrl-C sends CANCEL and keeps waiting (the engine is still busy
-        until it answers), the second one propagates."""
+        until it answers), the second one propagates. A reference is the
+        (width, height, RGBA bytes) tuple from prepare_edit_reference()."""
         if _prompt_byte_length(prompt) > MAX_PROMPT_BYTES:
             raise ImageRequestError(f"`prompt` is longer than {MAX_PROMPT_BYTES} bytes.", "prompt")
         with self.lock:
             if self.dead:
                 raise ImageEngineError(self.dead)
+            if reference is not None and not supports_image_edits(self.info):
+                raise ImageEngineError("the image engine does not support reference-image edits")
             self._finish_abandoned()
             self._seq += 1
             rid = f"r{self._seq}"
-            self._send("GEN", {"id": rid, "prompt": prompt, "width": width, "height": height,
-                               "steps": steps, "seed": seed, "preview": 1 if preview else 0})
+            request = {"id": rid, "prompt": prompt, "width": width, "height": height,
+                       "steps": steps, "seed": seed, "preview": 1 if preview else 0}
+            if reference is not None:
+                self._write_reference(request, reference)
+            try:
+                self._send("GEN", request)
+            except BaseException:
+                self._clear_reference()
+                raise
             cancel_sent = False
 
             def cancel():
@@ -372,6 +498,8 @@ class ImageEngine:
                             # A cancel is an outcome, not a failure, whoever asked
                             # for it: shown and reported as such.
                             raise ImageCancelled()
+                        if isinstance(body.get("param"), str) and body["param"]:
+                            raise ImagePromptError(message, body["param"])
                         raise ImageEngineError(message)
                     if cancelled is not None and cancelled():
                         cancel()
@@ -387,10 +515,12 @@ class ImageEngine:
                     except ImageEngineError:
                         pass
                     self._abandoned = rid
+                else:
+                    self._clear_reference()
 
     def _finish_abandoned(self):
         """Drain the frames of an abandoned request up to its final one."""
-        rid, self._abandoned = self._abandoned, None
+        rid = self._abandoned
         if rid is None:
             return
         deadline = time.monotonic() + ABANDONED_TIMEOUT
@@ -399,6 +529,7 @@ class ImageEngine:
             if left <= 0:
                 self.dead = "the image engine did not finish an abandoned request"
                 self._kill_quietly()
+                self._clear_reference()
                 raise ImageEngineError(self.dead)
             try:
                 kind, body, _payload = self.events.get(timeout=min(left, 1.0))
@@ -406,9 +537,11 @@ class ImageEngine:
                 continue
             if kind in ("_error", "_eof"):
                 self.events.put((kind, body, None))   # the request that follows sees it
-                return
+                break
             if kind in ("IMAGE", "ERROR") and body.get("id") == rid:
-                return
+                break
+        self._abandoned = None
+        self._clear_reference()
 
     def close(self, timeout=10):
         """stdin EOF is the engine's clean exit; escalate only if it ignores it."""
@@ -434,6 +567,7 @@ class ImageEngine:
         if dispatcher is not None and dispatcher is not threading.current_thread():
             dispatcher.join(timeout=5)
         if self.process.poll() is not None:
+            self._clear_reference()
             for stream in (self.process.stdin, self.process.stdout, self.process.stderr):
                 try:
                     if stream is not None:
@@ -817,6 +951,61 @@ def _component_files(directory):
         return []
 
 
+def _part_dir(root, index, name):
+    """A part's folder: model_index.json's "colibri_parts" may name it elsewhere (a GGUF import
+    reading an official checkpoint's text encoder or VAE where it is), else root/name."""
+    parts = index.get("colibri_parts")
+    where = parts.get(name) if isinstance(parts, dict) else None
+    if isinstance(where, str) and where:
+        path = Path(where).expanduser()
+        return path if path.is_absolute() else root / path
+    return root / name
+
+
+def image_tokenizer_path(model_dir, index):
+    """The tokenizer that the image pipeline's processor loads."""
+    return _part_dir(Path(model_dir), index, "processor") / "tokenizer.json"
+
+
+def _gguf_reader():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("gguf_reader", Path(__file__).resolve().parent / "tools" / "gguf_reader.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _gguf_component(directory, name):
+    """A part tools/gguf_import.py points at a GGUF (gguf.json): its file, parameters, types and
+    what the engine holds of it. A matrix of a type under 8 bits a weight with whole 256-column
+    panels stays in the file's blocks (plus a scale a row); any other matrix becomes int8 rows;
+    a vector f32. The text encoder's output head is never loaded and its embedding rows are read
+    from the file per token."""
+    link = json.loads((directory / "gguf.json").read_text(encoding="utf-8"))
+    path = Path(link["gguf"]).expanduser()
+    if not path.is_absolute():
+        path = directory / path
+    reader = _gguf_reader().GGUFReader(str(path), header_only=bool(os.environ.get("GGUF_CHECK")))
+    params = resident = 0
+    types = set()
+    try:
+        for tensor in reader.tensors:
+            dims, numel = tensor["dims"], tensor["numel"]
+            params += numel
+            types.add(tensor["type_name"])
+            if name == "text_encoder" and tensor["name"] in ("output.weight", "token_embd.weight"):
+                continue
+            if len(dims) == 2:
+                cols, rows = dims[0], dims[1]
+                native = tensor["nbytes"] < numel and cols % 256 == 0 and tensor["type_name"] not in ("F32", "F16", "BF16")
+                resident += (tensor["nbytes"] if native else numel) + rows * 4
+            else:
+                resident += numel * 4
+    finally:
+        reader.close()
+    return path, params, sorted(types), resident
+
+
 def inspect_image_model(model_dir):
     """What is on disk, per component, and what each will weigh in RAM.
 
@@ -832,7 +1021,7 @@ def inspect_image_model(model_dir):
         raise ValueError(f"{INDEX_FILE} is not a JSON object")
     components = {}
     for name in COMPONENTS:
-        directory = root / name
+        directory = _part_dir(root, index, name)
         declared = index.get(name)
         files = _component_files(directory)
         weights = [p for p in files if p.suffix == ".safetensors"]
@@ -841,6 +1030,13 @@ def inspect_image_model(model_dir):
                  "disk_bytes": sum(p.stat().st_size for p in files),
                  "weight_files": len(weights), "params": 0, "dtypes": [],
                  "resident_bytes": 0, "precision": None}
+        if name in ("text_encoder", "transformer") and (directory / "gguf.json").is_file():
+            gguf, params, types, resident = _gguf_component(directory, name)
+            entry.update(weight_files=1, params=params, dtypes=types, resident_bytes=resident, gguf=str(gguf),
+                         disk_bytes=entry["disk_bytes"] + gguf.stat().st_size,
+                         precision="gguf" if any(t not in ("F32", "F16", "BF16", "Q8_0") for t in types) else "int8")
+            components[name] = entry
+            continue
         dtypes = set()
         params = 0
         resident = 0
@@ -870,15 +1066,17 @@ def inspect_image_model(model_dir):
         elif name == "vae":
             entry["precision"] = "f32" if dtypes else None
         components[name] = entry
-    tokenizer = root / TOKENIZER_FILE
+    tokenizer = image_tokenizer_path(root, index)
     license_text = ""
     try:
         license_text = (root / "LICENSE").read_text(encoding="utf-8", errors="replace")[:400]
     except OSError:
         pass
+    imported = index.get("colibri_gguf") if isinstance(index.get("colibri_gguf"), dict) else {}
     return {"path": str(root), "class": index.get("_class_name"), "components": components,
             "tokenizer": tokenizer.is_file(),
-            "research_license": "RESEARCH LICENSE" in license_text.upper(),
+            "research_license": "RESEARCH LICENSE" in license_text.upper() or
+                                "research license" in str(imported.get("license", "")).lower(),
             "disk_bytes": sum(c["disk_bytes"] for c in components.values())}
 
 
@@ -946,7 +1144,7 @@ def format_image_plan(plan):
     for comp in plan["components"]:
         if comp["name"] not in ("text_encoder", "transformer", "vae"):
             continue
-        disk_dtype = "/".join(d.lower() for d in comp["dtypes"]) or "?"
+        disk_dtype = "gguf" if comp.get("gguf") else "/".join(d.lower() for d in comp["dtypes"]) or "?"
         disk = f"{_gb(comp['disk_bytes'])} {disk_dtype}"
         ram = f"{_gb(comp['resident_bytes'])} {comp['precision'] or '?'}"
         lines.append(f"{names[comp['name']]:15}{disk:>18}{ram:>18}")

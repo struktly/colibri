@@ -61,6 +61,8 @@
 #include <netdb.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
 #include <unistd.h>
 #endif
 #if defined(COLI_VULKAN) && !defined(_WIN32)
@@ -78,14 +80,18 @@
 #define ST_GGUF   /* a gguf_import folder reads as the checkpoint (st_gguf.h) */
 #include "st.h"
 #include "ggml_view.h"
+#include "coli_env.h"
 #include "quant.h"
 #include "sparse_attn.h"
+#include "index_topk.h"
 #include "omp_tune.h"
 #include "kv_prefix.h"
 #include "park.h"   /* a short request keeps the conversation aside (COLI_PARK) */
 #include "prompt_break.h"   /* a served prompt that a STOP or CANCEL stops between two layers */
 #include "pin_pool.h"   /* riuso del prefisso tra turni (shared) */
 #include "spec_draft.h" /* the verify depth from DSpark's confidence (SpecGate) */
+#include "expert_ledger.h" /* which experts to read ahead, by measured precision (V41_LEDGER) */
+static ExpertLedger g_v41_el;   /* the look-ahead's ledger (v41_ledger), off until a decode step asks */
 #include <pthread.h>   /* ehit_mark publishes the lazy HITS table under a lock */
 #if defined(__AVX2__)
 #include <immintrin.h>
@@ -264,6 +270,17 @@ static void cfg_load(Cfg *c, const char *snap) {
         c->index_head_dim < 0 || (c->index_head_dim > 0 && c->rope_dim > c->index_head_dim)) {
         fprintf(stderr, "[cfg] rope_head_dim %d does not fit head_dim %d and index_head_dim %d\n",
                 c->rope_dim, c->head_dim, c->index_head_dim); exit(1); }
+    /* The candidate blocks' width: a row of ids is `candidate_topk_blocks` int32 slots, a
+     * number the host clamps to one and the chain hands the shader unclamped, so a value
+     * below one would make the host's stride and the device's topk disagree about the same
+     * forward. Above 1,048,576 (the family's registered maximum context,
+     * `family_registry.py`) a row cannot keep more blocks than it has positions, so refusing
+     * it loses nothing, and the allocation is rows x topk x 4 B: a config field is not the
+     * place to ask for more than that. */
+    if (c->candidate_source >= 0 &&
+        (c->candidate_topk_blocks < 1 || c->candidate_topk_blocks > (1 << 20))) {
+        fprintf(stderr, "[cfg] candidate_topk_blocks %d out of range (1..%d)\n",
+                c->candidate_topk_blocks, 1 << 20); exit(1); }
     int ratios[V41_MAX_LAYERS] = {0};
     int nr = jints(t, "compress_ratios", ratios, V41_MAX_LAYERS);
     if (nr < c->n_layers) {
@@ -359,20 +376,9 @@ static void trace(const char *name, int layer, const float *v, int n) {
             name, layer, n, sum, v[0], n > 1 ? v[1] : 0.0f, n > 2 ? v[2] : 0.0f);
 }
 
-static double rss_gb(void) {
-    struct rusage usage;
-    getrusage(RUSAGE_SELF, &usage);
-#ifdef __APPLE__
-    return usage.ru_maxrss / 1e9;
-#else
-    return usage.ru_maxrss / 1e6;
-#endif
-}
+static double rss_gb(void) { return compat_rss_gb(); }
 
-static double now_s(void) {
-    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
-    return t.tv_sec + t.tv_nsec * 1e-9;
-}
+static double now_s(void) { return compat_now_s(); }
 
 static void *xmalloc(size_t bytes, const char *what) {
     void *p = malloc(bytes ? bytes : 1);
@@ -936,6 +942,7 @@ typedef struct {
     uint64_t *used;
     float *value;      /* cap x head_dim */
     uint64_t clock, hits, misses;
+    uint64_t staged;   /* rows engram_stage_rows read into the cache (V41_ENGRAM_STAGE) */
 } EngramTable;
 
 typedef struct {
@@ -1101,13 +1108,53 @@ cache:;
     t->used = xmalloc((size_t)cap * sizeof(uint64_t), "engram row clocks");
     t->value = xmalloc((size_t)cap * head_dim * sizeof(float), "engram row cache");
     for (int i = 0; i < cap; i++) { t->key[i] = -1; t->used[i] = 0; }
-    t->clock = t->hits = t->misses = 0;
+    t->clock = t->hits = t->misses = t->staged = 0;
+}
+
+/* The slot holding `id`, or -1 with *victim the slot a fill takes (the probe's first empty
+ * one, else its least recently used). Moves no counter. */
+static int engram_find(const EngramTable *t, int64_t id, int *victim) {
+    int slot = (int)((uint64_t)(id * 0x9E3779B97F4A7C15ull) >> 40) & t->mask;
+    *victim = slot;
+    for (int probe = 0; probe < 4; probe++) {
+        int at = (slot + probe) & t->mask;
+        if (t->key[at] == id) return at;
+        if (t->key[at] == -1) { *victim = at; return -1; }
+        if (t->used[at] < t->used[*victim]) *victim = at;
+    }
+    return -1;
+}
+
+/* Row `id` read from the shard and dequantized into `out`: the row and its scales one pread
+ * each, 264 bytes for the released table. It touches no cache state, so engram_stage_rows'
+ * readers run it side by side. */
+static void engram_fetch(const EngramTable *t, int64_t id, int head_dim, float *out) {
+    int groups = head_dim / 32;
+    uint8_t row[2048 + 128], *bytes = row, *scales = row + 512;
+    if (head_dim > 512 || groups > 64) {
+        fprintf(stderr, "[engram] head_dim %d exceeds the row buffer\n", head_dim); exit(1); }
+    if (t->gt >= 0) {   /* a ggml row (the open checked rb against the buffer) */
+        st_pread_full(t->fd_w, row, (size_t)t->rb, t->off_w + id * t->rb, "engram row");
+        if (gq_dequant_row(t->gt, row, out, head_dim)) {
+            fprintf(stderr, "[engram] no row reader for ggml type %s\n", gq_type_name(t->gt)); exit(1); }
+        return;
+    }
+    if (t->inline_scales) {
+        st_pread_full(t->fd_w, row, head_dim + groups, t->off_w + id * (head_dim + groups), "engram row");
+        scales = row + head_dim;
+    } else {
+        st_pread_full(t->fd_w, bytes, head_dim, t->off_w + id * head_dim, "engram row");
+        st_pread_full(t->fd_s, scales, groups, t->off_s + id * groups, "engram scale");
+    }
+    for (int g = 0; g < groups; g++) {
+        float scale = ue8m0(scales[g]);
+        for (int i = 0; i < 32; i++) out[g * 32 + i] = e4m3_decode(bytes[g * 32 + i]) * scale;
+    }
 }
 
 /* The row for `id`, dequantized. Reads through a direct-mapped-with-probe cache: on a
- * miss the row and its scales are one pread each, 264 bytes for the released table. */
+ * miss the row and its scales are one pread each (engram_fetch). */
 static const float *engram_row(EngramTable *t, int64_t id, int head_dim) {
-    int groups = head_dim / 32;
     /* SEC: `id` is a hash bucket plus an offset, both from the sidecar; the row count
      * is the shard's. An id past either end read whatever the file holds there, and
      * -1 -- the empty-slot key -- "hit" an empty slot and returned a row never read.
@@ -1118,44 +1165,14 @@ static const float *engram_row(EngramTable *t, int64_t id, int head_dim) {
                 (long long)id, (long long)t->rows);
         exit(1);
     }
-    int slot = (int)((uint64_t)(id * 0x9E3779B97F4A7C15ull) >> 40) & t->mask;
-    int victim = slot;
-    for (int probe = 0; probe < 4; probe++) {
-        int at = (slot + probe) & t->mask;
-        if (t->key[at] == id) { t->used[at] = ++t->clock; t->hits++;
-                                return t->value + (size_t)at * head_dim; }
-        if (t->key[at] == -1) { victim = at; goto fill; }
-        if (t->used[at] < t->used[victim]) victim = at;
-    }
-fill:
+    int victim, at = engram_find(t, id, &victim);
+    if (at >= 0) { t->used[at] = ++t->clock; t->hits++;
+                   return t->value + (size_t)at * head_dim; }
     t->misses++;
-    {
-        uint8_t row[2048 + 128], *bytes = row, *scales = row + 512;
-        if (head_dim > 512 || groups > 64) {
-            fprintf(stderr, "[engram] head_dim %d exceeds the row buffer\n", head_dim); exit(1); }
-        if (t->gt >= 0) {   /* a ggml row (the open checked rb against the buffer) */
-            float *out = t->value + (size_t)victim * head_dim;
-            st_pread_full(t->fd_w, row, (size_t)t->rb, t->off_w + id * t->rb, "engram row");
-            if (gq_dequant_row(t->gt, row, out, head_dim)) {
-                fprintf(stderr, "[engram] no row reader for ggml type %s\n", gq_type_name(t->gt)); exit(1); }
-            t->key[victim] = id; t->used[victim] = ++t->clock;
-            return out;
-        }
-        if (t->inline_scales) {
-            st_pread_full(t->fd_w, row, head_dim + groups, t->off_w + id * (head_dim + groups), "engram row");
-            scales = row + head_dim;
-        } else {
-            st_pread_full(t->fd_w, bytes, head_dim, t->off_w + id * head_dim, "engram row");
-            st_pread_full(t->fd_s, scales, groups, t->off_s + id * groups, "engram scale");
-        }
-        float *out = t->value + (size_t)victim * head_dim;
-        for (int g = 0; g < groups; g++) {
-            float scale = ue8m0(scales[g]);
-            for (int i = 0; i < 32; i++) out[g * 32 + i] = e4m3_decode(bytes[g * 32 + i]) * scale;
-        }
-        t->key[victim] = id; t->used[victim] = ++t->clock;
-        return out;
-    }
+    float *out = t->value + (size_t)victim * head_dim;
+    engram_fetch(t, id, head_dim, out);
+    t->key[victim] = id; t->used[victim] = ++t->clock;
+    return out;
 }
 
 /* engram.py NgramHashState: the ids of the n-grams ending at `pos`, for one table.
@@ -1231,7 +1248,8 @@ typedef struct {
      * checkpoint's FP4 and scales (an MXFP4 GGUF's are laid out so); and while the Vulkan
      * tier reads one held interleaved, its file rows (vk_slot_src, dropped after). */
     int gt[3];
-    uint8_t *vk_rows;
+    uint8_t *vk_rows; size_t vk_rows_n;
+    int pin;   /* the tier's uploader reads its bytes in place (vkt_note_ref): not a victim until released */
 } Slot;
 
 /* The six buffers of a slot, in the order expert_read_list emits them. */
@@ -1346,9 +1364,13 @@ typedef struct {
     /* rope tables: [max_pos, rope_dim/2] cos/sin pairs, one per theta in use */
     float *rope_window, *rope_compress;
     int pos;                    /* positions consumed so far */
-    /* candidate mask published by the candidate source layer, one row per query */
-    uint8_t *candidates;
-    int candidate_width, candidate_rows;
+    /* candidate blocks published by the candidate source layer, one row of block ids per
+     * query: `candidate_topk` int32 slots, -1 past the blocks that row keeps (P1), in the
+     * source's coordinates (DI's block_candidate_idxs, P5). `candidate_width` is no size
+     * any more -- it is the source's reach, the bound its row was painted to (P2/P3), and
+     * every source-layer row set refreshes it. */
+    int32_t *candidates;
+    int candidate_topk, candidate_width, candidate_rows;
     /* What an index source publishes for the layers after it (model.py's
      * shared_attn.topk_idxs): the compressed positions each query keeps, already
      * shifted by the window offset. A layer that compresses but does not index reads
@@ -1425,7 +1447,7 @@ typedef struct {
     int32_t *history; int history_len, history_cap;
     const float *published_index_k; int published_index_layer;
     int *shared_topk; int shared_topk_rows, shared_topk_width;
-    uint8_t *candidates; int candidate_width, candidate_rows;
+    int32_t *candidates; int candidate_topk, candidate_width, candidate_rows;
 } V41Seq;
 static int g_v41_mux_slots = 1;   /* KV_SLOTS: the conversations a serve decodes at once */
 
@@ -1885,6 +1907,47 @@ static int expert_direct(void) {
     return on != 0;
 }
 
+/* Scratch for a GGUF expert matrix the slot holds in another form. A `static __thread` buffer
+ * here leaked once per retired OpenMP worker (docs/experiments/dsv41-read-team-2026-11-03.md);
+ * this capped shared pool reuses buffers whatever the threads do. Over the cap, a returned
+ * buffer is freed. */
+#define V41_SCRATCH_POOL 64
+static pthread_mutex_t g_scratch_mx = PTHREAD_MUTEX_INITIALIZER;
+static struct { uint8_t *p; int64_t n; } g_scratch[V41_SCRATCH_POOL];
+static int g_scratch_cnt;
+
+static uint8_t *scratch_get(int64_t need, int64_t *got) {
+    uint8_t *recycled = NULL, *traded = NULL;
+    pthread_mutex_lock(&g_scratch_mx);
+    for (int i = 0; i < g_scratch_cnt; i++)
+        if (g_scratch[i].n >= need) {   /* first fit */
+            recycled = g_scratch[i].p; *got = g_scratch[i].n;
+            g_scratch[i] = g_scratch[--g_scratch_cnt];
+            break;
+        }
+    if (!recycled && g_scratch_cnt > 0) {   /* all too small: trade one in rather than keep both */
+        traded = g_scratch[--g_scratch_cnt].p;
+    }
+    pthread_mutex_unlock(&g_scratch_mx);
+    if (traded) compat_aligned_free(traded);    /* the unmap stays out of the lock */
+    if (recycled) return recycled;
+    uint8_t *p = NULL;
+    if (posix_memalign((void **)&p, ST_DIRECT_ALIGN, (size_t)need)) {
+        fprintf(stderr, "OOM reading a GGUF expert\n"); exit(1); }
+    *got = need;
+    return p;
+}
+
+static void scratch_put(uint8_t *p, int64_t n) {
+    pthread_mutex_lock(&g_scratch_mx);
+    if (g_scratch_cnt < V41_SCRATCH_POOL) {
+        g_scratch[g_scratch_cnt].p = p; g_scratch[g_scratch_cnt].n = n; g_scratch_cnt++;
+        p = NULL;
+    }
+    pthread_mutex_unlock(&g_scratch_mx);
+    if (p) compat_aligned_free(p);
+}
+
 /* Read `n` reserved experts at once. The slot ids are stamped only after every
  * read has landed, so a slot never advertises an expert it does not yet hold. */
 static void expert_fetch(Model *m, const char *kind, int layer,
@@ -1911,26 +1974,33 @@ static void expert_fetch(Model *m, const char *kind, int layer,
         }
     }
     double started = now_s();
-    int threads = expert_read_depth();
-    if (threads > total) threads = total;
+    const int depth = expert_read_depth();
+    const int threads = depth < total ? depth : total;
     uint64_t bytes = 0;
+    int next_read = 0;
 #if defined(_OPENMP)
-    #pragma omp parallel for schedule(dynamic, 1) num_threads(threads) reduction(+:bytes)
+    /* Run at the default team width: a narrower region makes libgomp retire and respawn pool
+     * threads on every call. Only `threads` of the team read; the counter hands out the work. */
+    const int team = depth > omp_get_max_threads() ? depth : omp_get_max_threads();
+    #pragma omp parallel num_threads(team) reduction(+:bytes)
 #endif
-    for (int i = 0; i < total; i++) {
+    {
+#if defined(_OPENMP)
+    const int tid = omp_get_thread_num();
+#else
+    const int tid = 0;
+#endif
+    if (tid < threads)
+    for (;;) {
+        const int i = __atomic_fetch_add(&next_read, 1, __ATOMIC_RELAXED);
+        if (i >= total) break;
         const ExpertRead *r = &list[i];
         int64_t pad = r->t->off % ST_DIRECT_ALIGN;
         if (r->gx_layer >= 0 && v41_gx_conv(m, r->gx_layer, r->part / 2)) {
-            /* A GGUF matrix the slot holds in another form: read into a buffer of this
-             * thread's, then interleaved by 16 rows or laid out as FP4 and scales. */
-            static __thread uint8_t *raw; static __thread int64_t raw_n;
-            const int64_t need = r->t->nbytes + 2 * ST_DIRECT_ALIGN;
-            if (raw_n < need) {
-                compat_aligned_free(raw); raw = NULL; raw_n = 0;
-                if (posix_memalign((void **)&raw, ST_DIRECT_ALIGN, (size_t)need)) {
-                    fprintf(stderr, "OOM reading a GGUF expert\n"); exit(1); }
-                raw_n = need;
-            }
+            /* A GGUF matrix the slot holds in another form: read into a pooled scratch
+             * buffer, then interleaved by 16 rows or laid out as FP4 and scales. */
+            int64_t raw_n = 0;
+            uint8_t *raw = scratch_get(r->t->nbytes + 2 * ST_DIRECT_ALIGN, &raw_n);
             st_read_range_rep(&m->S, r->t->fd, r->rep, r->t->off, r->t->nbytes, raw + pad,
                               r->t->nbytes, 1, expert_direct(), "pread expert");
             const int k = r->part / 2, held = m->gx_h[3 * r->gx_layer + k];
@@ -1939,6 +2009,7 @@ static void expert_fetch(Model *m, const char *kind, int layer,
             if (held < 0) coli_mxfp4_unblock(r->slot->base[r->part + 1], r->slot->base[r->part], raw + pad,
                                              shape[0] * shape[1] / 32);
             else gq_r16_pack(held, r->slot->base[r->part], raw + pad, (int)shape[0], (int)shape[1]);
+            scratch_put(raw, raw_n);
         } else
         /* The payload pointer carries the slack st_read_range_rep needs to read
          * from the enclosing block boundary, so an O_DIRECT transfer lands the
@@ -1953,6 +2024,7 @@ static void expert_fetch(Model *m, const char *kind, int layer,
         __atomic_fetch_add(&g_mir_bytes[rep], (uint64_t)r->t->nbytes, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_mir_nread[rep], 1, __ATOMIC_RELAXED);
         bytes += (uint64_t)r->t->nbytes;
+    }
     }
     /* Publish the payload pointers only now. A slot that advertises an expert has
      * to address that expert, and until the read landed the window base was the
@@ -2017,14 +2089,31 @@ static int v41_tier_layer(const Model *m, const char *kind, int layer) {
 /* The slot a full cache gives up: the least recently used, and before it the least
  * recently used of those whose expert the Vulkan tier holds (vkt_ram_first). */
 static int v41_victim(const Model *m, const LCache *cache, const char *kind, int layer) {
-    int oldest = 0, dev = -1, tl = v41_tier_layer(m, kind, layer);
-    for (int i = 1; i < cache->n; i++)
-        if (cache->slot[i].used < cache->slot[oldest].used) oldest = i;
-    for (int i = 0; i < cache->n; i++)
-        if (cache->slot[i].eid >= 0 && XT(ram_first)(tl, cache->slot[i].eid) &&
-            (dev < 0 || cache->slot[i].used < cache->slot[dev].used)) dev = i;
-    if (dev >= 0) { XT(ram_gave)(); return dev; }
-    return oldest;
+    const int tl = v41_tier_layer(m, kind, layer);
+    for (;;) {   /* a slot the tier's uploader reads (pin) is skipped; all of them so: one is released when its copy lands */
+        int oldest = -1, dev = -1;
+        for (int i = 0; i < cache->n; i++) {
+            if (__atomic_load_n(&cache->slot[i].pin, __ATOMIC_ACQUIRE)) continue;
+            if (oldest < 0 || cache->slot[i].used < cache->slot[oldest].used) oldest = i;
+            if (cache->slot[i].eid >= 0 && XT(ram_first)(tl, cache->slot[i].eid) &&
+                (dev < 0 || cache->slot[i].used < cache->slot[dev].used)) dev = i;
+        }
+        if (dev >= 0) { XT(ram_gave)(); return dev; }
+        if (oldest >= 0) return oldest;
+        sched_yield();
+    }
+}
+/* the tier's uploader done with a slot's bytes (vkt_note_ref) */
+static void slot_unpin(void *p) { __atomic_fetch_sub(&((Slot *)p)->pin, 1, __ATOMIC_RELEASE); }
+/* V41_NOTE_REF=1: the tier's note reads a cache slot's expert in place, the slot held back until it is up
+ * (its staging copy is on the engine's thread, 2 ms a token of a decode). Off: the tier's upload returns
+ * before the device has the bytes (the copy engine on CUDA, imported host pages on Vulkan), the slot is
+ * released then and the cache refills it under the copy: partial-dsk's cold experts streamed answered
+ * 0 to 2 of 6 tokens right on both tiers, every run another, against 6 of 6 with the copy. */
+static int note_ref_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("V41_NOTE_REF"); on = e && *e == '1'; }
+    return on;
 }
 static Slot *expert_slot_at(Model *m, LCache *cache, const char *kind, int layer, int eid) {
     if (!strcmp(kind, "layers")) ehit_mark(m, layer, eid);
@@ -2119,13 +2208,13 @@ static void cache_init(Model *m, LCache *cache, int ecap, int stage) {
     cache->slot = xmalloc((size_t)ecap * sizeof(Slot), "expert slots");
     for (int k = 0; k < ecap; k++) {
         Slot *s = &cache->slot[k];
-        s->eid = -1; s->used = 0;
+        s->eid = -1; s->used = 0; s->pin = 0;
         /* One window per tensor, page-aligned and with ST_DIRECT_ALIGN of slack
          * past its payload. The slack is not padding for its own sake: it is what
          * lets st_read_range_rep turn an unaligned safetensors range into one
          * aligned O_DIRECT pread, instead of bouncing every expert through a
          * scratch buffer and copying it again (see the expert reader). */
-        s->gt[0] = s->gt[1] = s->gt[2] = -1; s->vk_rows = NULL;
+        s->gt[0] = s->gt[1] = s->gt[2] = -1; s->vk_rows = NULL; s->vk_rows_n = 0;
         for (int part = 0; part < V41_EXPERT_TENSORS; part++) {
             size_t bytes = (size_t)(stage ? stage_part_bytes(m, part) : slot_part_bytes(m, part)) + ST_DIRECT_ALIGN;
             void *window = NULL;
@@ -2189,6 +2278,12 @@ static void v41_dho_open(Model *m) {
     if (!on || !atoi(on) || (keep && *keep && atoi(keep) != 0)) return;
     g_vk_opened = 1;
     g_vk_thread = pthread_self();
+    /* The trunk goes up before the mapped-weights window is asked: the fit below reads the
+     * device's real free memory (a 9/10-of-the-heap probe first left it a few hundred MiB on
+     * this box), and the ask — main, once v41c_start has placed the trunk — sizes the window
+     * around it (the heap less the trunk and COLI_VK_FREE_RESERVE_GB) instead of taking
+     * 9/10 of the heap the tier then has to fit inside. */
+    coli_vk_window_trunk_first();
     g_vk_ready = coli_vk_init_env_tier("deepseek_v41", vkt_wanted() && m->c.n_routed > 0);
     if (!g_vk_ready) return;
     int chain = v41c_decide(m);
@@ -2623,7 +2718,9 @@ static int compressor_run(Model *m, int layer, const float *x, int n, int start_
     return produced;
 }
 
-/* model.py select_candidate_blocks, one query row. `keep` is `width` bytes. */
+/* model.py select_candidate_blocks, one query row. `keep` is `width` bytes, and it is
+ * also the source of the block ids the layers after the source read (candidate_row_ids):
+ * the selection stays here, in one place, and the ids are its re-encoding. */
 static void candidate_blocks(const Cfg *c, const float *score, int width, int lens, uint8_t *keep) {
     int block = c->candidate_block_size;
     int blocks = (width + block - 1) / block;
@@ -2647,6 +2744,61 @@ static void candidate_blocks(const Cfg *c, const float *score, int width, int le
         best[chosen] = -INFINITY;
     }
     free(best);
+}
+
+/* The blocks `row` keeps -- block b kept iff any of its positions is set -- in block order,
+ * and -1 in every slot from there to `topk`: the source's selection in the source's
+ * coordinates (DI's block_candidate_idxs). Every slot is written, so a reader scans all
+ * `topk` and skips -1 rather than trusting the count; -1 never names a block. Both writers
+ * paint at most `candidate_topk_blocks` blocks, so nothing is dropped here. */
+static int candidate_row_ids(const uint8_t *row, int block, int scan, int topk, int32_t *ids) {
+    int blocks = (scan + block - 1) / block, n = 0;
+    for (int b = 0; b < blocks; b++) {
+        int hit = 0;
+        for (int i = b * block; i < (b + 1) * block && i < scan; i++) hit |= row[i] != 0;
+        if (hit && n < topk) ids[n++] = b;
+    }
+    for (int k = n; k < topk; k++) ids[k] = -1;
+    return n;
+}
+
+/* Those ids back into one row's mask. `w` = candidate_paint_width(this layer's compress_len,
+ * the mask's candidate_width). A paint can set a position the published row held 0: a row the
+ * chain converted was clipped at the chunk's reach `wc`, so the block straddling `wc` is
+ * repainted out to `(b+1)*block`, up to a block past it. No reader consults those positions --
+ * a reader's reach `lens` is at most `wc` (v41c_unsupported refuses a consumer of another
+ * ratio) and indexer_run has set score[j] = -INFINITY past its own reach before the mask
+ * runs -- so the bits a reader masks on are the ones the source kept. Positions past `w` are
+ * left untouched. */
+static void candidate_keep_row(const int32_t *ids, int nids, int block, int w, uint8_t *keep) {
+    memset(keep, 0, (size_t)w);
+    for (int k = 0; k < nids; k++) {
+        int b = ids[k];
+        /* -1 is the padding, and a block that starts at or past `w` paints nothing. The bound
+         * is on the id, not on its product: `b * block` would wrap on a 32-bit long (Windows)
+         * and let a poisoned id through. `block < 1` names no blocks and would divide by
+         * zero here; candidate_blocks divides by it first, but the guard keeps this line
+         * defined on its own. */
+        if (block < 1 || b < 0 || b > (w - 1) / block) continue;
+        for (int i = b * block; i < (b + 1) * block && i < w; i++) keep[i] = 1;
+    }
+}
+
+/* The bound the reader paints its row to: this layer's reach, clipped to the source's (the
+ * width the source painted its row to). Extracted so the gate can assert the min where it is
+ * computed, not only where it is used. */
+static int candidate_paint_width(int compress_len, int candidate_width) {
+    return compress_len < candidate_width ? compress_len : candidate_width;
+}
+
+/* The candidate blocks' allocation: rows x topk int32 whatever the reach, and so independent
+ * of the prompt's length (it was rows x reach bytes). The ids are the source's blocks, so no
+ * width enters here; a topk of 0 keeps one slot a row, never a zero-byte one. `topk` is the
+ * caller's, never the config's: an allocation and the copy of it size the same slots, so a
+ * stored topk that differed from the config's can only be the difference between a copy that
+ * fits and one that does not. */
+static size_t v41_candidate_bytes(int topk, int rows) {
+    return (size_t)(rows > 0 ? rows : 1) * (size_t)(topk > 0 ? topk : 1) * sizeof(int32_t);
 }
 
 /* Does this layer complete a compression group at `pos`, and so republish its index
@@ -2688,6 +2840,10 @@ static void indexer_run(Model *m, int layer, const float *x, const float *qr, in
     float *qblk = xmalloc((size_t)block * nh * ihd * sizeof(float), "indexer queries");
     float *wblk = xmalloc((size_t)block * nh * sizeof(float), "indexer weights");
     float *score = xmalloc((size_t)compress_len * sizeof(float), "indexer scores");
+    uint64_t *work = xmalloc((size_t)(compress_len > 0 ? compress_len : 1) * 2 * sizeof(uint64_t), "indexer order");
+    /* one row of the mask, this layer's reach long: the source paints there and a reader
+     * of the source's blocks reconstructs there (candidate_blocks, candidate_keep_row) */
+    uint8_t *maskrow = NULL;
     float scale = (1.0f / sqrtf((float)ihd)) * (1.0f / sqrtf((float)nh));
 
     for (int t = 0; t < n; t++) {
@@ -2717,8 +2873,12 @@ static void indexer_run(Model *m, int layer, const float *x, const float *qr, in
          * before its own position, which is one expression for prefill and decode
          * alike -- and, for a speculative step, per row rather than per step */
         int lens = (start_pos + t + 1) / ratio;
-        for (int j = 0; j < compress_len; j++) {
-            if (j >= lens) { score[j] = -INFINITY; continue; }
+        /* each position's score is its own sum over the heads, in head order, so splitting
+         * the reachable positions across threads gives the same bits */
+        const int reach = lens < compress_len ? lens : compress_len;
+        for (int j = reach; j < compress_len; j++) score[j] = -INFINITY;
+        #pragma omp parallel for schedule(static) if (reach >= 256)
+        for (int j = 0; j < reach; j++) {
             float total = 0.0f;
             for (int h = 0; h < nh; h++) {
                 const float *qh = q + (size_t)h * ihd;
@@ -2730,43 +2890,47 @@ static void indexer_run(Model *m, int layer, const float *x, const float *qr, in
             score[j] = total;
         }
         if (layer == c->candidate_source) {
-            if (m->candidate_width != compress_len || m->candidate_rows != n) {
+            int topk = c->candidate_topk_blocks > 0 ? c->candidate_topk_blocks : 1;
+            if (m->candidate_topk != topk || m->candidate_rows != n) {
                 free(m->candidates);
-                m->candidates = xmalloc((size_t)n * compress_len, "candidate mask");
-                m->candidate_width = compress_len;
+                m->candidates = xmalloc(v41_candidate_bytes(topk, n), "candidate blocks");
+                m->candidate_topk = topk;
                 m->candidate_rows = n;
             }
-            candidate_blocks(c, score, compress_len, lens, m->candidates + (size_t)t * compress_len);
+            /* The ids' reach, and the bound the row is painted to -- refreshed on every row
+             * set, never a realloc trigger: a stale one would paint a different width. */
+            m->candidate_width = compress_len;
+            if (!maskrow) maskrow = xmalloc((size_t)(compress_len > 0 ? compress_len : 1), "candidate row");
+            candidate_blocks(c, score, compress_len, lens, maskrow);
+            candidate_row_ids(maskrow, c->candidate_block_size, compress_len, m->candidate_topk,
+                              m->candidates + (size_t)t * m->candidate_topk);
         } else if (c->candidate_source >= 0 && c->candidate_source < layer && m->candidates) {
-            const uint8_t *keep = m->candidates + (size_t)t * m->candidate_width;
-            for (int j = 0; j < compress_len && j < m->candidate_width; j++)
-                if (!keep[j]) score[j] = -INFINITY;
+            /* The ids carry no reach of their own: candidate_width is the source layer's, set
+             * from its compress_len on every row set and carried with the ids by v41_unpark,
+             * so it is there before any layer after the source reads. w = 0 would drop every
+             * position silently, so the order is checked rather than assumed -- a tripwire:
+             * the producers above make it unreachable, which is why it has no test. */
+            if (compress_len > 0 && m->candidate_width <= 0) {
+                fprintf(stderr, "[v41] candidate blocks at layer %d with no source reach "
+                                "(candidate_width %d)\n", layer, m->candidate_width);
+                exit(1);
+            }
+            int w = candidate_paint_width(compress_len, m->candidate_width);
+            if (!maskrow) maskrow = xmalloc((size_t)(compress_len > 0 ? compress_len : 1), "candidate row");
+            candidate_keep_row(m->candidates + (size_t)t * m->candidate_topk, m->candidate_topk,
+                               c->candidate_block_size, w, maskrow);
+            for (int j = 0; j < w; j++)
+                if (!maskrow[j]) score[j] = -INFINITY;
         }
         /* top-k, then back into position order: the attention kernel treats every slot
          * independently, but keeping them sorted makes the concatenated index list
          * readable and matches the reference's `.sort()`. */
         int *row = out + (size_t)t * stride;   /* the compressed half of this query's list */
-        for (int k = 0; k < topk; k++) row[k] = -1;
-        int taken = 0;
-        for (int k = 0; k < topk; k++) {
-            int best = -1;
-            for (int j = 0; j < compress_len; j++) {
-                if (score[j] == -INFINITY) continue;
-                int already = 0;
-                for (int u = 0; u < taken; u++) if (row[u] == j) { already = 1; break; }
-                if (already) continue;
-                if (best < 0 || score[j] > score[best]) best = j;
-            }
-            if (best < 0) break;
-            row[taken++] = best;
-        }
-        for (int a = 0; a < taken; a++)          /* insertion sort: taken <= index_topk */
-            for (int b = a + 1; b < taken; b++)
-                if (row[b] < row[a]) { int swap = row[a]; row[a] = row[b]; row[b] = swap; }
+        int taken = coli_index_topk(score, compress_len, topk, row, work);   /* index_topk.h */
         for (int k = 0; k < topk; k++)
             row[k] = (k < taken && row[k] < lens) ? row[k] + offset : -1;
     }
-    free(qblk); free(wblk); free(score);
+    free(qblk); free(wblk); free(score); free(work); free(maskrow);
 }
 
 /* wo_a is block diagonal over o_groups: each group projects only its own heads, and
@@ -3121,11 +3285,81 @@ static void moe_gate(Model *m, Layer *l, int E, int topk, float *scores,
     for (int k = 0; k < topk; k++) weights[k] *= c->route_scale;
 }
 
+/* V41_PHASES=1: a probe, each served turn's decode time by phase on stderr, in ms a token
+ * (ph_report); off, a mark costs one load. */
+enum { PH_ENGRAM, PH_HC, PH_ATTN, PH_GATE, PH_ISSUE, PH_CPUEXP, PH_SHARED, PH_JOIN, PH_SUM, PH_HEAD, PH_CENQ, PH_CWAIT, PH_OTHER, PH_N };
+static const char *const g_ph_name[PH_N] = {"engram", "hc", "attention", "gate", "issue", "cpu experts", "shared", "join", "sum", "head",
+                                            "chain enqueue", "chain wait", "other"};
+static unsigned long long g_fa_loads, g_fa_bloads, g_fa_bused;   /* the fetch thread's reads, look-ahead's, those used */
+static double g_ph[PH_N], g_ph_note, g_ph_slots, g_ph_fawait, g_ph_pairs, g_ph_lawait, g_ph_note_ilv;
+static unsigned long long g_ph_nnote, g_ph_nilv;   /* inside "cpu experts": the tier's notes, the cache's
+                                                                              * lookups, the fetch thread's wait, the pairs' kernel */
+static int g_ph_on = -1, g_ph_live;   /* live: this forward is a decode step's (one row) */
+static double g_php[PH_N]; static int g_php_live;   /* the same marks over a prompt's forward, in seconds (ph_prompt_report) */
+static inline int ph_on(void) {
+    if (g_ph_on < 0) { const char *e = getenv("V41_PHASES"); g_ph_on = e && *e == '1'; }
+    return g_ph_on;
+}
+#define PH_START double ph_t0_ = g_ph_live || g_php_live ? now_s() : 0
+#define PH_MARK(i) do { if (g_ph_live || g_php_live) { const double t_ = now_s(); \
+                            if (g_ph_live) g_ph[i] += t_ - ph_t0_; else g_php[i] += t_ - ph_t0_; ph_t0_ = t_; } } while (0)
+static void ph_prompt_report(int n) {   /* V41_PHASES=1: a prompt's forward by phase, once it is done */
+    if (!g_php_live) return;
+    fprintf(stderr, "[deepseek_v41] prompt of %d rows by phase (s):", n);
+    for (int i = 0; i < PH_N; i++) if (g_php[i] >= 0.005) fprintf(stderr, " %s %.2f", g_ph_name[i], g_php[i]);
+    fprintf(stderr, "\n");
+    memset(g_php, 0, sizeof g_php);
+}
+static void ph_report(int tokens) {
+    if (ph_on() <= 0 || tokens < 1) return;
+    double total = 0; for (int i = 0; i < PH_N; i++) total += g_ph[i];
+    fprintf(stderr, "[v41] phases, ms a token over %d:", tokens);
+    for (int i = 0; i < PH_N; i++) fprintf(stderr, " %s %.2f", g_ph_name[i], 1e3 * g_ph[i] / tokens);
+    fprintf(stderr, " | sum %.2f (of cpu experts: notes %.2f (%.2f a token, of them interleaved %.2f in %.2f ms), cache lookups %.2f, fetch wait %.2f, pairs %.2f)",
+            1e3 * total / tokens, 1e3 * g_ph_note / tokens, (double)g_ph_nnote / tokens, (double)g_ph_nilv / tokens, 1e3 * g_ph_note_ilv / tokens,
+            1e3 * g_ph_slots / tokens, 1e3 * g_ph_fawait / tokens, 1e3 * g_ph_pairs / tokens);
+    g_ph_note_ilv = 0; g_ph_nnote = g_ph_nilv = 0;
+    fprintf(stderr, " | fetched %.2f a token, looked ahead %.2f of them used %.2f, its wait %.2f ms\n", (double)g_fa_loads / tokens,
+            (double)g_fa_bloads / tokens, (double)g_fa_bused / tokens, 1e3 * g_ph_lawait / tokens);
+    g_ph_lawait = 0;
+    if (g_v41_el.on && g_v41_el.scored) {   /* the interest ledger: its precision by source and rank */
+        fprintf(stderr, "[v41] ledger: %llu predictions scored, %.1f%% chosen, %.2f reads planned a token | router",
+                g_v41_el.scored, 100.0 * (double)g_v41_el.hits / (double)g_v41_el.scored, (double)g_v41_el.planned / tokens);
+        for (int r = 0; r < g_v41_el.topk; r++) fprintf(stderr, " %.2f", el_p(&g_v41_el, EL_ROUTER, r));
+        fprintf(stderr, " | repeat");
+        for (int r = 0; r < g_v41_el.topk; r++) fprintf(stderr, " %.2f", el_p(&g_v41_el, EL_REPEAT, r));
+        fprintf(stderr, "\n");
+        g_v41_el.scored = g_v41_el.hits = g_v41_el.planned = 0;
+    }
+    g_fa_loads = g_fa_bloads = g_fa_bused = 0;
+    memset(g_ph, 0, sizeof g_ph); g_ph_note = g_ph_slots = g_ph_fawait = g_ph_pairs = 0;
+}
+
 #define MOE_TOPK_MAX 64
 /* Positions routed together. Bounded so the per-chunk scratch stays a few
  * megabytes however long the prompt is, and so the experts one chunk asks for
  * stay a plausible working set for the cache. */
 #define MOE_ROW_CHUNK 32
+
+/* Positions of a prompt routed together on the CPU path (V41_MOE_BLOCK). The experts a block
+ * asks for are read once for all of its rows, so a bigger block re-reads fewer experts across a
+ * prompt: on unsloth's V4.1-Flash UD-Q2_K_XL, in a build without a GPU backend, a 650-token
+ * prompt read 885 GB from the NVMe in blocks of 32 and 164 GB in one block, and prefilled in
+ * 82 s instead of 250 s. The CUDA and Vulkan tiers take a streamed prompt's whole step at once
+ * already (XT(step_rows) below). The scratch is (n_activated + 2) x dim floats a row: about
+ * 170 MB at 1024 rows on V4.1. */
+#define MOE_BLOCK_DEFAULT 1024
+#define MOE_BLOCK_MAX 16384
+static int moe_block_rows(void) {
+    static int rows = 0;
+    if (!rows) {
+        const char *e = getenv("V41_MOE_BLOCK");
+        long v = e && *e ? strtol(e, NULL, 10) : MOE_BLOCK_DEFAULT;
+        rows = v < 1 ? 1 : v > MOE_BLOCK_MAX ? MOE_BLOCK_MAX : (int)v;
+    }
+    return rows;
+}
+static void prefetch_after_reads(Model *m, const char *kind, int layer, const float *xc, int rows);
 
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
 /* ---- the Vulkan routed-expert tier (vk_tier.c) ---------------------------------
@@ -3150,6 +3384,24 @@ static int vk_slot_ilv(const Slot *s) {
     for (int k = 0; k < 3; k++) if (s->gt[k] >= 0 && gq_r16_base(s->gt[k]) >= 0) return 1;
     return 0;
 }
+/* one buffer of the file's rows kept for the next (a fresh malloc of an expert's matrix came from mmap,
+ * its pages zeroed while the engine waited; a note's rows are dropped right after the note) */
+static pthread_mutex_t g_vkr_mx = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t *g_vkr_spare; static size_t g_vkr_spare_n;
+static uint8_t *vkr_get(size_t n) {
+    uint8_t *p = NULL;
+    pthread_mutex_lock(&g_vkr_mx);
+    if (g_vkr_spare && g_vkr_spare_n >= n) { p = g_vkr_spare; g_vkr_spare = NULL; }
+    pthread_mutex_unlock(&g_vkr_mx);
+    return p ? p : malloc(n);
+}
+static void vkr_put(uint8_t *p, size_t n) {
+    if (!p) return;
+    pthread_mutex_lock(&g_vkr_mx);
+    if (!g_vkr_spare || g_vkr_spare_n < n) { uint8_t *o = g_vkr_spare; g_vkr_spare = p; g_vkr_spare_n = n; p = o; }
+    pthread_mutex_unlock(&g_vkr_mx);
+    free(p);
+}
 static VktExpertSrc vk_slot_src(const Model *m, Slot *s) {
     if (!vk_slot_ilv(s)) return (VktExpertSrc){s->w1, s->w3, s->w2, s->s1, s->s3, s->s2};
     const uint8_t *w[3] = {s->w1, s->w3, s->w2}, *out[3];
@@ -3160,7 +3412,7 @@ static VktExpertSrc vk_slot_src(const Model *m, Slot *s) {
         b[k] = base >= 0 ? gq_row_bytes(base, shape[k][1]) * shape[k][0] : 0;
         total += b[k];
     }
-    if (!s->vk_rows && !(s->vk_rows = malloc((size_t)total))) {
+    if (!s->vk_rows && (s->vk_rows_n = (size_t)total, !(s->vk_rows = vkr_get((size_t)total)))) {
         fprintf(stderr, "OOM: a GGUF expert's rows for the Vulkan tier\n"); exit(1); }
     uint8_t *at = s->vk_rows;
     for (int k = 0; k < 3; k++) {
@@ -3170,7 +3422,54 @@ static VktExpertSrc vk_slot_src(const Model *m, Slot *s) {
     }
     return (VktExpertSrc){out[0], out[1], out[2], s->s1, s->s3, s->s2};
 }
-static void vk_drop_rows(Slot *s) { free(s->vk_rows); s->vk_rows = NULL; }
+static void vk_drop_rows(Slot *s) { vkr_put(s->vk_rows, s->vk_rows_n); s->vk_rows = NULL; s->vk_rows_n = 0; }
+
+/* V41_CPU_PAIRS (on): a decode step's or a verify's experts from the cache (up to GQ_EXACT_ROWS rows)
+ * through the tier's host pool kernel, XT(host_pairs_w): every expert of the step in one parallel
+ * region, the file's rows by eight (gq_rows_f8) and DeepSeek V4's activation with the route weight in
+ * it, as the host pool's and the device's experts are computed. The row kernels one expert at a
+ * time (expert_ffn_rows) were a quarter of a decode's CPU time for a tenth of its experts. Slots
+ * the tier's kernel cannot read (rows interleaved by 16, a type without gq_rows_f8, gate and up of
+ * two types) and GQ_EXACT=1 keep expert_ffn_rows. 1 = done. */
+static int v41_cpu_pairs_env(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("V41_CPU_PAIRS"); on = !(e && *e == '0'); }
+    return on;
+}
+static int moe_cpu_pairs(Model *m, Slot *const *slot, const int *head, const int *next, int ne,
+                         int topk, const float *xc, const float *weights, float *contrib) {
+    Cfg *c = &m->c;
+    const int dim = c->dim, inter = c->moe_inter;
+    if (ne < 1 || ne > MOE_ROW_CHUNK || !v41_cpu_pairs_env() || gq_exact_mode() || !XT(ready)()) return 0;
+    VktHostExpert hx[MOE_ROW_CHUNK];
+    int np = 0;
+    for (int u = 0; u < ne; u++) {
+        const Slot *s = slot[u];
+        if (!s || s->gt[0] < 0 || s->gt[1] != s->gt[0] || s->gt[2] < 0 || vk_slot_ilv(s) ||
+            !gq_f8_ok(s->gt[0], dim) || !gq_f8_ok(s->gt[2], inter)) return 0;
+        hx[u] = (VktHostExpert){s->w1, s->w3, s->w2, s->gt[0], s->gt[2], (size_t)gq_row_bytes(s->gt[0], dim),
+                                (size_t)gq_row_bytes(s->gt[2], inter), NULL, NULL, NULL, 0, 0};
+        for (int d = head[u]; d >= 0; d = next[d]) np++;
+    }
+    const VktHostExpert **hp = malloc((size_t)np * sizeof(*hp));
+    const float **xr = malloc((size_t)np * sizeof(*xr));
+    float *w = malloc((size_t)np * sizeof(float)), *gu = malloc((size_t)np * 3 * inter * sizeof(float));
+    float *dn = malloc((size_t)np * dim * sizeof(float));
+    int *dd = malloc((size_t)np * sizeof(int)), ok = hp && xr && w && gu && dn && dd;
+    if (ok) {
+        int p = 0;
+        for (int u = 0; u < ne; u++)
+            for (int d = head[u]; d >= 0; d = next[d], p++) {
+                hp[p] = &hx[u]; xr[p] = xc + (size_t)(d / topk) * dim; w[p] = weights[d]; dd[p] = d;
+            }
+        const double started = now_s();
+        ok = XT(host_pairs_w)(hp, xr, np, dim, inter, c->swiglu_limit, 0, gu, gu + (size_t)np * 2 * inter, dn, w);
+        m->t_expert += now_s() - started;
+        for (int q = 0; ok && q < np; q++) memcpy(contrib + (size_t)dd[q] * dim, dn + (size_t)q * dim, (size_t)dim * sizeof(float));
+    }
+    free(hp); free(xr); free(w); free(gu); free(dn); free(dd);
+    return ok;
+}
 
 /* The draws want[d] of a block on the CPU into contrib[d] = w x expert(x): moe_run_at's
  * expert-major union over those draws only. */
@@ -3192,36 +3491,244 @@ static void moe_vk_cpu(Model *m, LCache *cache, const char *kind, int layer, int
         tail[at] = d;
         count[at]++;
     }
-    if (!n_uniq) { free(uniq); return; }
+    if (!n_uniq) { free(uniq); prefetch_after_reads(m, kind, layer, xc, rows); return; }
     float *gathered = xmalloc((size_t)rows * dim * sizeof(float), "expert inputs");
     float *down = xmalloc((size_t)rows * dim * sizeof(float), "expert outputs");
     int step = cache->cap < MOE_ROW_CHUNK ? cache->cap : MOE_ROW_CHUNK;
     for (int u0 = 0; u0 < n_uniq; u0 += step) {
         int ne = n_uniq - u0 < step ? n_uniq - u0 : step;
         Slot *slot[MOE_ROW_CHUNK];
+        const double ts = g_ph_live ? now_s() : 0;
         expert_slots_at(m, cache, kind, layer, uniq + u0, ne, slot);
+        if (g_ph_live) g_ph_slots += now_s() - ts;
+        if (u0 + ne >= n_uniq) prefetch_after_reads(m, kind, layer, xc, rows);
+        const double tc = g_ph_live ? now_s() : 0;
+        const int paired = rows <= GQ_EXACT_ROWS &&
+                           moe_cpu_pairs(m, slot, head + u0, next, ne, topk, xc, weights, contrib);
+        if (g_ph_live && paired) g_ph_pairs += now_s() - tc;
         for (int u = 0; u < ne; u++) {
             int cnt = count[u0 + u], at = 0;
-            for (int d = head[u0 + u]; d >= 0; d = next[d], at++)
-                memcpy(gathered + (size_t)at * dim, xc + (size_t)(d / topk) * dim, (size_t)dim * sizeof(float));
-            expert_ffn_rows(m, slot[u], gathered, cnt, down);
-            at = 0;
-            for (int d = head[u0 + u]; d >= 0; d = next[d], at++) {
-                float w = weights[d];
-                float *dst = contrib + (size_t)d * dim;
-                const float *src = down + (size_t)at * dim;
-                for (int i = 0; i < dim; i++) dst[i] = w * src[i];
+            if (!paired) {
+                for (int d = head[u0 + u]; d >= 0; d = next[d], at++)
+                    memcpy(gathered + (size_t)at * dim, xc + (size_t)(d / topk) * dim, (size_t)dim * sizeof(float));
+                expert_ffn_rows(m, slot[u], gathered, cnt, down);
+                at = 0;
+                for (int d = head[u0 + u]; d >= 0; d = next[d], at++) {
+                    float w = weights[d];
+                    float *dst = contrib + (size_t)d * dim;
+                    const float *src = down + (size_t)at * dim;
+                    for (int i = 0; i < dim; i++) dst[i] = w * src[i];
+                }
             }
             m->hits += (uint64_t)(cnt - 1);
             const int tl = v41_tier_layer(m, kind, layer);
+            const double tn = g_ph_live ? now_s() : 0;
             if (!vk_slot_ilv(slot[u]) || XT(wants)(tl, uniq[u0 + u])) {   /* converted only for the tier to take */
                 VktExpertSrc src = vk_slot_src(m, slot[u]);
-                XT(note)(tl, uniq[u0 + u], &src);
+                if (!vk_slot_ilv(slot[u]) && note_ref_on()) {   /* the slot's own bytes: read in place, the slot held */
+                    __atomic_fetch_add(&slot[u]->pin, 1, __ATOMIC_ACQ_REL);
+                    if (!XT(note_ref)(tl, uniq[u0 + u], &src, slot_unpin, slot[u])) slot_unpin(slot[u]);
+                } else XT(note)(tl, uniq[u0 + u], &src);
                 vk_drop_rows(slot[u]);
+            }
+            if (g_ph_live) {
+                const double dt = now_s() - tn;
+                g_ph_note += dt; g_ph_nnote++;
+                if (vk_slot_ilv(slot[u])) { g_ph_note_ilv += dt; g_ph_nilv++; }
             }
         }
     }
     free(down); free(gathered); free(uniq);
+}
+
+/* V41_FETCH_AHEAD (on): a step's experts the CPU computes from its cache, read from the disk by a
+ * thread of their own while the tier's join runs (the host pool's pairs on the CPU, the device's
+ * batch), so the reads overlap that work instead of coming before it; moe_vk_cpu then finds them
+ * in the cache. One persistent thread, so its OpenMP team (expert_fetch's readers) stays. */
+static struct {
+    pthread_mutex_t mx; pthread_cond_t cv, done;
+    int started, have, busy, n, layer;
+    Model *m; LCache *cache; const char *kind;
+    int eid[64];
+    unsigned long long jobs, loads;
+    /* the look-ahead (V41_LOOKAHEAD): the next layer's predicted experts, read after this layer's */
+    int bn, blayer, busy2, stop2, rn, rlayer, wlayer;   /* wlayer: the cache the worker reads into now, -1 none */
+    LCache *bcache;
+    int beid[8], reid[8];   /* reid: what it read, for the next layer to count as used */
+    int pn, player, peid[8];   /* the look-ahead before (its reads, once a new one starts) */
+    unsigned long long bjobs;
+} g_fa = {PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER, 0, 0, 0, 0, 0, NULL, NULL, NULL, {0}, 0, 0};
+/* V41_LOOKAHEAD (on): in a decode step the CUDA chain's frame also computes the next layer's router logits
+ * on this layer's FFN input (g_v41_next_scores); that layer's top experts which neither the tier nor its
+ * cache holds are read by the fetch thread after this layer's misses, while this layer's join runs, and
+ * the next layer finds them in its cache. The prediction only chooses what to read: the next layer routes
+ * on its own logits, and what was read wrong is a cache entry (the reads stop at the next layer). */
+static const float *g_v41_next_scores;
+static volatile const uint32_t *g_v41_next_mark;   /* NULL: the logits are there; else they are once *mark == seq */
+static uint32_t g_v41_next_seq;
+/* the late frame's mark seen (the next layer's logits landed), within about 300 us; 0: the look-ahead skips the layer */
+static int la_ready(void) {
+    if (!g_v41_next_mark) return 1;
+    const double t0 = now_s();
+    while (*g_v41_next_mark != g_v41_next_seq) { if (now_s() - t0 > 3e-4) return 0; }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    return 1;
+}
+static int la_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("V41_LOOKAHEAD"); on = !(e && *e == '0'); }
+    return on;
+}
+static int fa_on(void) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("V41_FETCH_AHEAD"); on = !(e && *e == '0'); }
+    return on;
+}
+/* V41_LEDGER (on): the look-ahead's reads chosen by the interest ledger (expert_ledger.h): the next
+ * layer's router ranks and the experts the token before chose there, each source and rank with
+ * its measured precision; the likeliest the tier and cache lack read first, up to 8, none under
+ * V41_LEDGER_FLOOR (0.3). 0: the fixed rule (V41_LOOKAHEAD_K ranks, V41_LOOKAHEAD_N reads). */
+static int g_v41_el_tried;
+static ExpertLedger *v41_ledger(const Model *m) {
+    if (!g_v41_el_tried) {
+        g_v41_el_tried = 1;
+        const char *e = getenv("V41_LEDGER");
+        if (e && *e == '1') {   /* off by default: t98/t102 measured it no faster than the fixed rule here */
+            const char *f = getenv("V41_LEDGER_FLOOR");
+            const float floor = f && *f ? (float)atof(f) : 0.3f;
+            if (el_init(&g_v41_el, m->c.n_layers, m->c.n_activated, 1024, floor))
+                fprintf(stderr, "[v41] look-ahead by the interest ledger: router ranks and the token before's experts, "
+                                "read likeliest first, none under %.2f (unset: the first %s ranks)\n", floor, "V41_LOOKAHEAD_K");
+        }
+    }
+    return g_v41_el.on ? &g_v41_el : NULL;
+}
+typedef struct { int tln; const LCache *nc; } V41Have;
+static int v41_have(void *ctx, int eid) {
+    const V41Have *h = ctx;
+    if (XT(resident)(h->tln, eid)) return 1;
+    for (int i = 0; i < h->nc->n; i++) if (h->nc->slot[i].eid == eid) return 1;
+    return 0;
+}
+/* the misses among eid[0..n) read into this layer's cache, as expert_slots_at reads them, without
+ * its counts and marks (moe_vk_cpu's own call makes them) */
+static int fa_prefetch(Model *m, LCache *cache, const char *kind, int layer, const int *eid, int n) {
+    int miss_eid[64]; Slot *miss_slot[64]; int misses = 0;
+    for (int k = 0; k < n && misses < cache->cap; k++) {
+        int found = 0;
+        for (int i = 0; i < cache->n && !found; i++) found = cache->slot[i].eid == eid[k];
+        for (int i = 0; i < misses && !found; i++) found = miss_eid[i] == eid[k];
+        if (found) continue;
+        Slot *victim = cache->n < cache->cap ? &cache->slot[cache->n++] : &cache->slot[v41_victim(m, cache, kind, layer)];
+        victim->used = ++m->clock;
+        victim->eid = -1;
+        miss_slot[misses] = victim; miss_eid[misses] = eid[k]; misses++;
+    }
+    if (misses) expert_fetch(m, kind, layer, miss_slot, miss_eid, misses);
+    return misses;
+}
+static void *fa_main(void *arg) {
+    (void)arg;
+#if defined(_OPENMP)
+    omp_set_num_threads(expert_read_depth());   /* the readers, not a second team of the CPU's width */
+#endif
+    pthread_mutex_lock(&g_fa.mx);
+    for (;;) {
+        while (!g_fa.have) pthread_cond_wait(&g_fa.cv, &g_fa.mx);
+        g_fa.have = 0;
+        /* the job, taken whole: the next may be handed in while this one's look-ahead runs */
+        const int na = g_fa.n, al = g_fa.layer, nb = g_fa.bn, bl = g_fa.blayer;
+        int aeid[64], beid[8];
+        memcpy(aeid, g_fa.eid, (size_t)na * sizeof(int));
+        memcpy(beid, g_fa.beid, (size_t)nb * sizeof(int));
+        LCache *ac = g_fa.cache, *bc = g_fa.bcache;
+        Model *m = g_fa.m; const char *kind = g_fa.kind;
+        g_fa.wlayer = na ? al : -1;
+        pthread_mutex_unlock(&g_fa.mx);
+        const int got = na ? fa_prefetch(m, ac, kind, al, aeid, na) : 0;
+        pthread_mutex_lock(&g_fa.mx);
+        g_fa.loads += (unsigned long long)got; g_fa_loads += (unsigned long long)got;
+        g_fa.busy = 0; g_fa.wlayer = -1;
+        pthread_cond_broadcast(&g_fa.done);
+        if (g_fa.rn) { g_fa.pn = g_fa.rn; g_fa.player = g_fa.rlayer; memcpy(g_fa.peid, g_fa.reid, (size_t)g_fa.rn * sizeof(int)); }
+        g_fa.rn = 0; g_fa.rlayer = bl;
+        /* the look-ahead, one expert at a time, until the next job comes (it is about the layer after) */
+        for (int k = 0; k < nb && !g_fa.stop2 && !g_fa.have; k++) {
+            g_fa.wlayer = bl;
+            pthread_mutex_unlock(&g_fa.mx);
+            const int r = fa_prefetch(m, bc, kind, bl, &beid[k], 1);
+            pthread_mutex_lock(&g_fa.mx);
+            g_fa.wlayer = -1;
+            if (r) { g_fa.reid[g_fa.rn++] = beid[k]; g_fa_bloads++; }
+            pthread_cond_broadcast(&g_fa.done);
+        }
+        g_fa.busy2 = 0;
+        pthread_cond_broadcast(&g_fa.done);
+    }
+    return NULL;
+}
+/* hand the step's wanted experts (want[d], their ids chosen[d]) to the reader; 1 when it took them */
+static int fa_start(Model *m, LCache *cache, const char *kind, int layer, const int *chosen, const uint8_t *want, int draws,
+                    LCache *bcache, int blayer, const int *bids, int bn) {
+    if (!fa_on()) return 0;
+    int n = 0, ids[64];
+    for (int d = 0; d < draws && n < 64; d++) {
+        if (!want[d]) continue;
+        int seen = 0;
+        for (int i = 0; i < n && !seen; i++) seen = ids[i] == chosen[d];
+        if (!seen) ids[n++] = chosen[d];
+    }
+    int quick = 1;   /* every one already in the cache: nothing to read ahead */
+    for (int k = 0; k < n && quick; k++) {
+        int found = 0;
+        for (int i = 0; i < cache->n && !found; i++) found = cache->slot[i].eid == ids[k];
+        quick = found;
+    }
+    if (quick) n = 0;
+    if (!n && bn < 1) return 0;
+    pthread_mutex_lock(&g_fa.mx);
+    if (!g_fa.started) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, fa_main, NULL) != 0) { pthread_mutex_unlock(&g_fa.mx); return 0; }
+        pthread_detach(th);
+        g_fa.started = 1;
+    }
+    g_fa.m = m; g_fa.cache = cache; g_fa.kind = kind; g_fa.layer = layer; g_fa.n = n;
+    memcpy(g_fa.eid, ids, (size_t)n * sizeof(int));
+    g_fa.bn = bn > 8 ? 8 : bn; g_fa.bcache = bcache; g_fa.blayer = blayer;
+    if (g_fa.bn) memcpy(g_fa.beid, bids, (size_t)g_fa.bn * sizeof(int));
+    g_fa.have = 1; g_fa.busy = n > 0; g_fa.busy2 = 1; g_fa.stop2 = 0; g_fa.jobs += n > 0; g_fa.bjobs += g_fa.bn > 0;
+    pthread_cond_signal(&g_fa.cv);
+    pthread_mutex_unlock(&g_fa.mx);
+    return n > 0;
+}
+/* the look-ahead stopped after the read in flight and waited for: before a layer touches its cache. How
+ * many of the experts it read into `layer`'s cache are among ids[0..n) (counted as used) */
+/* a layer about to be computed: the look-ahead into its cache reads no more (the one in flight ends) */
+static void fa_stop_ahead(int layer) {
+    if (!g_fa.started) return;
+    pthread_mutex_lock(&g_fa.mx);
+    if (g_fa.busy2 && g_fa.rlayer == layer) g_fa.stop2 = 1;
+    pthread_mutex_unlock(&g_fa.mx);
+}
+static void fa_wait_ahead(int layer, const int *ids, const uint8_t *want, int n) {
+    if (!g_fa.started) return;
+    pthread_mutex_lock(&g_fa.mx);
+    if (g_fa.busy2 && g_fa.rlayer == layer) g_fa.stop2 = 1;
+    while (g_fa.wlayer == layer || (g_fa.busy2 && g_fa.rlayer == layer)) pthread_cond_wait(&g_fa.done, &g_fa.mx);   /* the reads into this cache done */
+    for (int w = 0; w < 2 && ids; w++) {   /* what the look-ahead read into this layer's cache, used here */
+        int *rn = w ? &g_fa.pn : &g_fa.rn; const int *re = w ? g_fa.peid : g_fa.reid;
+        if ((w ? g_fa.player : g_fa.rlayer) != layer) continue;
+        for (int k = 0; k < *rn; k++)
+            for (int d = 0; d < n; d++) if (want[d] && ids[d] == re[k]) { g_fa_bused++; break; }
+        *rn = 0;
+    }
+    pthread_mutex_unlock(&g_fa.mx);
+}
+static void fa_wait(void) {
+    pthread_mutex_lock(&g_fa.mx);
+    while (g_fa.busy) pthread_cond_wait(&g_fa.done, &g_fa.mx);
+    pthread_mutex_unlock(&g_fa.mx);
 }
 
 /* kind "layers" (the backbone) or "mtp" (a DSpark stage, the tier's extra layer: no
@@ -3231,14 +3738,82 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
     int dim = m->c.dim, draws = rows * topk, backbone = !strcmp(kind, "layers");
     uint8_t *taken = xmalloc((size_t)draws * 2, "device draws"), *want = taken + draws;
     const float **dev = xmalloc((size_t)draws * sizeof(*dev), "device rows");
+    /* V41_SHARED_FIRST=1: the shared expert before the routed batch. Its matrices on the device
+     * (cu_dense.h), the CPU waits for them either way, but after the issue they also wait for
+     * the batch, which reads the host pool's share over PCIe (COLI_VK_HYBRID_PCIE) for as long
+     * as the CPU would have computed its own pairs. The sum's order is the same. */
+    static int shared_first = -1;
+    if (shared_first < 0) { const char *e = getenv("V41_SHARED_FIRST"); shared_first = e && *e == '1'; }
+    float *shared = xmalloc((size_t)rows * dim * sizeof(float), "shared expert");
+    PH_START;
+    if (with_shared && shared_first) shared_ffn_down(m, l, xc, rows, shared);
+    PH_MARK(PH_SHARED);
     for (int r = 0; backbone && r < rows; r++) rt_count(layer, chosen + r * topk, topk);
+    if (backbone && rows == 1 && g_v41_el.on) el_resolve(&g_v41_el, layer, chosen, topk);   /* the ledger's predictions for it scored */
+    if (backbone && rt_tracing()) {   /* ROUTE_TRACE: every row's choice, a line each */
+        for (int r = 0; r < rows; r++) rt_trace(layer, r, chosen + r * topk, weights + r * topk, topk);
+        rt_trace_end();
+    }
     int ndev = XT(issue)(v41_tier_layer(m, kind, layer), xc, rows, topk, chosen, taken);
+    PH_MARK(PH_ISSUE);
     for (int d = 0; d < draws; d++) { want[d] = !taken[d]; if (taken[d] && backbone) ehit_mark(m, layer, chosen[d]); }
     float *contrib = xmalloc((size_t)draws * dim * sizeof(float), "expert contributions");
-    float *shared = xmalloc((size_t)rows * dim * sizeof(float), "shared expert");
-    moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, want, contrib);
-    if (with_shared) shared_ffn_down(m, l, xc, rows, shared);
-    if (ndev && !XT(join)(dev)) {   /* the batch failed (the tier stops): those draws here */
+    /* the cache's misses read during the join (V41_FETCH_AHEAD), then computed after it; the sum
+     * below takes every contribution in the same order either way */
+    /* the look-ahead into this layer's cache done before it is read; then the next layer's predicted
+     * experts that neither the tier nor its cache holds (a decode row, the chain's logits) */
+    fa_stop_ahead(layer);   /* waited for only before this layer's cache is read (fa_wait_ahead) */
+    int bids[8], bn = 0;
+    const int nl = layer + 1;
+    if (ndev && backbone && rows == 1 && g_v41_next_scores && la_on() && nl < m->c.n_layers && topk <= MOE_TOPK_MAX && la_ready()) {
+        const int E = m->c.n_routed;
+        float *sc = xmalloc((size_t)E * sizeof(float), "look-ahead scores");
+        int pch[MOE_TOPK_MAX]; float pw[MOE_TOPK_MAX];
+        memcpy(sc, g_v41_next_scores, (size_t)E * sizeof(float));
+        moe_gate(m, &m->L[nl], E, topk, sc, pch, pw);
+        free(sc);
+        LCache *nc = &m->cache[nl];
+        const int tln = v41_tier_layer(m, kind, nl);
+        static int la_k = -1, la_n = -1;   /* V41_LOOKAHEAD_K: the predicted ranks looked at; V41_LOOKAHEAD_N: reads at most */
+        if (la_k < 0) {
+            const char *e = getenv("V41_LOOKAHEAD_K"), *f = getenv("V41_LOOKAHEAD_N");
+            la_k = e && atoi(e) > 0 ? atoi(e) : 4; la_n = f && atoi(f) > 0 ? atoi(f) : 3;   /* 4 and 3: as fast as 6 and 4, a third of the reads */
+            if (la_n > 8) la_n = 8;
+        }
+        ExpertLedger *el = v41_ledger(m);
+        if (el) {   /* the likeliest the tier and the cache lack, by measured precision (V41_LEDGER) */
+            V41Have have = {tln, nc};
+            static int most = -1;   /* V41_LEDGER_MAX: reads a layer at most (the RAM cache holds --cap a layer) */
+            if (most < 0) { const char *e = getenv("V41_LEDGER_MAX"); most = e && atoi(e) > 0 ? atoi(e) : 8; if (most > 8) most = 8; }
+            bn = el_plan(el, nl, pch, topk, v41_have, &have, bids, most);
+        } else
+        for (int k = 0; k < topk && k < la_k && bn < la_n; k++) {
+            int have = XT(resident)(tln, pch[k]);
+            for (int i = 0; i < nc->n && !have; i++) have = nc->slot[i].eid == pch[k];
+            if (!have) bids[bn++] = pch[k];
+        }
+    }
+    const int ahead = ndev && fa_start(m, cache, kind, layer, chosen, want, draws, bn ? &m->cache[nl] : NULL, nl, bids, bn);
+    if (!ahead) {
+        const double tl = g_ph_live ? now_s() : 0;
+        fa_wait_ahead(layer, chosen, want, draws);
+        if (g_ph_live) g_ph_lawait += now_s() - tl;
+        moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, want, contrib);
+    }
+    PH_MARK(PH_CPUEXP);
+    if (with_shared && !shared_first) shared_ffn_down(m, l, xc, rows, shared);
+    PH_MARK(PH_SHARED);
+    const int joined = !ndev || XT(join)(dev);
+    PH_MARK(PH_JOIN);
+    if (ahead) {
+        const double tw = now_s();
+        fa_wait();
+        fa_wait_ahead(layer, chosen, want, draws);
+        if (g_ph_live) g_ph_fawait += now_s() - tw;
+        moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, want, contrib); PH_MARK(PH_CPUEXP);
+        if (ndev && rows > 1) XT(cpu_late)((now_s() - tw) * 1e3);   /* the tier's CPU row time is these pairs' */
+    }
+    if (!joined) {   /* the batch failed (the tier stops): those draws here */
         moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, taken, contrib);
         memset(taken, 0, (size_t)draws);
     }
@@ -3259,6 +3834,7 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
         const float *sh = shared + (size_t)r * dim;
         if (with_shared) for (int i = 0; i < dim; i++) o[i] += sh[i];
     }
+    PH_MARK(PH_SUM);
     free(shared); free(contrib); free(taken); free(dev);
 }
 /* The tier's streaming (a big prompt chunk's cold experts on the device): a group of a
@@ -3302,6 +3878,48 @@ typedef struct { int fd; char host[128]; int port; } ClusterWorker;
 static ClusterWorker g_cluster_workers[V41_CLUSTER_MAX_WORKERS];
 static int g_cluster_n;
 
+/* CLUSTER_TIMEOUT: the seconds one of the cluster's messages may stall before that is an error (default 120, as
+ * colibri.c's); a peer gone without closing is found by TCP keepalive. A worker waits between two requests of its
+ * coordinator as long as it likes (#3571). */
+static int cluster_timeout_s(void) {
+    static int seconds = 0;
+    if (!seconds) { const char *e = getenv("CLUSTER_TIMEOUT"); const int g = e && *e ? atoi(e) : 0; seconds = g > 0 ? g : 120; }
+    return seconds;
+}
+static void cluster_socket_opts(int fd) {
+    int yes = 1; const int idle = cluster_timeout_s(), every = idle / 4 > 0 ? idle / 4 : 1, count = 3;
+    struct timeval tv = { idle, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &yes, sizeof(yes));
+#ifdef TCP_KEEPIDLE
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+#elif defined(TCP_KEEPALIVE)
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof(idle));   /* macOS */
+#endif
+#ifdef TCP_KEEPINTVL
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &every, sizeof(every));
+#endif
+#ifdef TCP_KEEPCNT
+    setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &count, sizeof(count));
+#endif
+    (void)every; (void)count;
+}
+/* The worker between two requests: a connection that has sent nothing yet gives way to the next one waiting to be
+ * accepted (a client that connected and said nothing held the worker from the coordinator); one that has waits for
+ * its next request. 1: something to read; 0: drop the connection. */
+static int cluster_worker_wait(int listener, int cfd, int established) {
+    for (;;) {
+        struct pollfd pf[2] = { { cfd, POLLIN, 0 }, { listener, POLLIN, 0 } };
+        const int r = poll(pf, established ? 1 : 2, -1);
+        if (r < 0) { if (errno == EINTR) continue; return 0; }
+        if (pf[0].revents) return 1;
+        if (!established && (pf[1].revents & POLLIN)) {
+            fprintf(stderr, "[CLUSTER] dropping a client that sent nothing: another one is connecting\n");
+            return 0;
+        }
+    }
+}
 static int cluster_io(int fd, void *buf, size_t n, int write_mode) {
     int send_flags = 0;
 #ifdef MSG_NOSIGNAL
@@ -3341,6 +3959,7 @@ static int cluster_connect_one(const char *spec, ClusterWorker *out) {
         close(fd); fd = -1;
     }
     freeaddrinfo(ai); if (fd < 0) return -1;
+    cluster_socket_opts(fd);
     out->fd = fd;
     size_t hostlen = strlen(copy); if (hostlen >= sizeof(out->host)) hostlen = sizeof(out->host) - 1;
     memcpy(out->host, copy, hostlen); out->host[hostlen] = 0;
@@ -3467,27 +4086,36 @@ static int cluster_worker_run(const char *snap, int port) {
     m.ecap = ecap;
     m.cache = xmalloc((size_t)nr_layers * sizeof(LCache), "expert caches");
     for (int i = 0; i < nr_layers; i++) cache_init(&m, &m.cache[i], ecap, 0);
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) { perror("cluster worker socket"); return 1; }
+    /* CLUSTER_WORKER_BIND: the address to listen on (a private network's, say); every interface by default */
+    const char *bind_host = getenv("CLUSTER_WORKER_BIND"); if (bind_host && !*bind_host) bind_host = NULL;
+    char service[16]; snprintf(service, sizeof(service), "%d", port);
+    struct addrinfo hint, *found = NULL; memset(&hint, 0, sizeof(hint));
+    hint.ai_family = bind_host ? AF_UNSPEC : AF_INET; hint.ai_socktype = SOCK_STREAM; hint.ai_flags = AI_PASSIVE;
+    if (getaddrinfo(bind_host, service, &hint, &found) || !found) {
+        fprintf(stderr, "[CLUSTER] cannot resolve bind address %s\n", bind_host ? bind_host : "*"); return 1; }
+    int fd = socket(found->ai_family, found->ai_socktype, found->ai_protocol);
+    if (fd < 0) { perror("cluster worker socket"); freeaddrinfo(found); return 1; }
     int yes = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    struct sockaddr_in addr; memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET; addr.sin_addr.s_addr = htonl(INADDR_ANY); addr.sin_port = htons((uint16_t)port);
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) || listen(fd, 4)) {
-        perror("cluster worker bind/listen"); return 1; }
-    fprintf(stderr, "[CLUSTER] expert worker listening on 0.0.0.0:%d (disk-backed, cache=%d/layer, "
-                    "%d layers x %d experts)\n", port, ecap, nr_layers, m.c.n_routed);
+    if (bind(fd, found->ai_addr, found->ai_addrlen) || listen(fd, 4)) {
+        perror("cluster worker bind/listen"); freeaddrinfo(found); return 1; }
+    freeaddrinfo(found);
+    fprintf(stderr, "[CLUSTER] expert worker listening on %s:%d (disk-backed, cache=%d/layer, "
+                    "%d layers x %d experts)\n", bind_host ? bind_host : "0.0.0.0", port, ecap, nr_layers, m.c.n_routed);
     for (;;) {
         int cfd = accept(fd, NULL, NULL);
         if (cfd < 0) { if (errno == EINTR) continue; break; }
+        cluster_socket_opts(cfd);
+        int established = 0;   /* a request came on this connection */
         for (;;) {
             char magic[8]; uint32_t v, layer, D, I, n;
-            if (cluster_io(cfd, magic, 8, 0)) break;
+            if (!cluster_worker_wait(fd, cfd, established) || cluster_io(cfd, magic, 8, 0)) break;
             if (memcmp(magic, COLI_CLUSTER_MAGIC, 8) || cluster_u32(cfd, &v, 0) || v != COLI_CLUSTER_VERSION ||
                 cluster_u32(cfd, &layer, 0) || cluster_u32(cfd, &D, 0) || cluster_u32(cfd, &I, 0) ||
                 cluster_u32(cfd, &n, 0) || D != (uint32_t)m.c.dim || I != (uint32_t)m.c.moe_inter ||
                 layer >= (uint32_t)nr_layers || n < 1 || n > V41_CLUSTER_MAX_ITEMS) {
                 close(cfd); cfd = -1; break;
             }
+            established = 1;
             ClusterRequestItem *items = xcalloc(n, sizeof(*items), "worker request"); int bad = 0;
             for (uint32_t j = 0; j < n; j++) {
                 uint32_t eid, nr;
@@ -3549,10 +4177,154 @@ static int cluster_worker_run(const char *snap, int port) {
  * slots genuinely cannot all be live at once. */
 /* with_shared 0: the routed experts only (the dense chain runs the shared expert on the
  * device and adds it there, in the same place of the sum). */
+/* V41_PREFETCH (on by default, 0 turns it off): during a decode step, read the experts layer
+ * L+1 will probably route to on a worker thread, so the reads overlap layer L's matmuls and
+ * layer L+1's attention. The guess runs layer L's FFN input through layer L+1's ffn_norm and
+ * gate once layer L's own reads are done; a guess the cache or the device already holds is
+ * not read. A rank of the guess is read only while its running hit rate is at least
+ * V41_PREFETCH_MIN percent (default 40): on unsloth's V4.1-Flash GGUF the ranks hit about
+ * 91/81/68/55/41/28%, and a rank under ~40% wastes more reads than it hides.
+ *
+ * The slots are reserved here, on the main thread, as expert_slots_at reserves them; the
+ * worker only reads into them. The main thread waits for the worker before any expert cache
+ * is used again (moe_run_at, the end of forward_full), so a cache is never shared. The bytes
+ * land in ordinary slots and the routing and the matmuls are the ones that would have run,
+ * so the output does not move. */
+#define V41_PREFETCH_MIN_DEFAULT 40
+#define V41_PREFETCH_WINDOW 1024   /* a rank's tally is halved every this many guesses */
+typedef struct {
+    pthread_mutex_t mx; pthread_cond_t cv;
+    pthread_t th; int started, busy;
+    Model *m; int layer, n; int eid[MOE_TOPK_MAX]; Slot *slot[MOE_TOPK_MAX];
+    uint64_t read, used, guessed;
+    int have[V41_MAX_LAYERS], guess[V41_MAX_LAYERS][MOE_TOPK_MAX];
+    uint8_t held[V41_MAX_LAYERS][MOE_TOPK_MAX];
+    int fetched[V41_MAX_LAYERS][MOE_TOPK_MAX], n_fetched[V41_MAX_LAYERS];
+    uint32_t hit[MOE_TOPK_MAX], tried[MOE_TOPK_MAX];
+} Prefetch;
+static Prefetch g_pf = { .mx = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
+static int g_pf_on = -1, g_pf_min;
+static int prefetch_on(void) {
+    if (g_pf_on < 0) {
+        const char *e = getenv("V41_PREFETCH"), *mn = getenv("V41_PREFETCH_MIN");
+        g_pf_on = !e || !*e || *e != '0';
+        g_pf_min = mn && *mn ? atoi(mn) : V41_PREFETCH_MIN_DEFAULT;
+    }
+    return g_pf_on;
+}
+static void *prefetch_main(void *arg) {
+    (void)arg;
+    pthread_mutex_lock(&g_pf.mx);
+    for (;;) {
+        while (!g_pf.busy) pthread_cond_wait(&g_pf.cv, &g_pf.mx);
+        pthread_mutex_unlock(&g_pf.mx);
+        expert_fetch(g_pf.m, "layers", g_pf.layer, g_pf.slot, g_pf.eid, g_pf.n);
+        pthread_mutex_lock(&g_pf.mx);
+        g_pf.busy = 0;
+        pthread_cond_broadcast(&g_pf.cv);
+    }
+    return NULL;
+}
+static void prefetch_wait(void) {
+    if (g_pf_on != 1) return;
+    pthread_mutex_lock(&g_pf.mx);
+    while (g_pf.busy) pthread_cond_wait(&g_pf.cv, &g_pf.mx);
+    pthread_mutex_unlock(&g_pf.mx);
+}
+static int prefetch_held(Model *m, int layer, int e) {
+    LCache *cache = &m->cache[layer];
+    for (int i = 0; i < cache->n; i++) if (cache->slot[i].eid == e) return 1;
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+    if (XT(ready)() && XT(resident)(v41_tier_layer(m, "layers", layer), e)) return 1;
+#endif
+    return 0;
+}
+/* Until a rank has a few dozen guesses behind it, it is read. */
+static int prefetch_rank_ok(int r) {
+    if (g_pf_min <= 0 || g_pf.tried[r] < 64) return 1;
+    return (uint64_t)g_pf.hit[r] * 100 >= (uint64_t)g_pf_min * g_pf.tried[r];
+}
+/* inside a decode step's MoE, once its own reads are done: guess layer L+1 and start reading */
+static void prefetch_after_reads(Model *m, const char *kind, int layer, const float *xc, int rows) {
+    Cfg *c = &m->c;
+    int next = layer + 1;
+    if (rows != 1 || strcmp(kind, "layers") || next >= c->n_layers || next >= V41_MAX_LAYERS) return;
+    if (!prefetch_on() || c->n_activated > MOE_TOPK_MAX) return;
+    /* the CUDA chain's decode computed this step's next router (V41_LOOKAHEAD): its look-ahead reads that
+     * layer, and two threads must not fill one cache */
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+    if (g_v41_next_scores) return;
+#endif
+    static float *in, *scores, *w;
+    if (!in) {
+        in = xmalloc((size_t)c->dim * sizeof(float), "prefetch input");
+        scores = xmalloc((size_t)c->n_routed * sizeof(float), "prefetch scores");
+        w = xmalloc((size_t)MOE_TOPK_MAX * sizeof(float), "prefetch weights");
+    }
+    Layer *l = &m->L[next];
+    rms_into(in, xc, l->ffn_norm.w, c->dim, c->norm_eps);
+    mvb_rows(scores, c->n_routed, &l->gate_w, in, c->dim, 1);
+    moe_gate(m, l, c->n_routed, c->n_activated, scores, g_pf.guess[next], w);
+    for (int k = 0; k < c->n_activated; k++) g_pf.held[next][k] = (uint8_t)prefetch_held(m, next, g_pf.guess[next][k]);
+    g_pf.have[next] = 1;
+    g_pf.n_fetched[next] = 0;
+
+    LCache *cache = &m->cache[next];
+    if (cache->cap < c->n_activated + 1) return;   /* the step's own experts need every slot */
+    int want[MOE_TOPK_MAX], n = 0;
+    for (int k = 0; k < c->n_activated; k++)
+        if (!g_pf.held[next][k] && prefetch_rank_ok(k)) want[n++] = g_pf.guess[next][k];
+    g_pf.guessed += (uint64_t)n;
+    if (n > cache->cap - 1) n = cache->cap - 1;
+    if (!n) return;
+    prefetch_wait();
+    Slot *slot[MOE_TOPK_MAX];
+    for (int i = 0; i < n; i++) {   /* reserved as expert_slots_at reserves a miss */
+        Slot *victim = cache->n < cache->cap ? &cache->slot[cache->n++]
+                                              : &cache->slot[v41_victim(m, cache, "layers", next)];
+        victim->used = ++m->clock;
+        victim->eid = -1;
+        slot[i] = victim;
+    }
+    pthread_mutex_lock(&g_pf.mx);
+    if (!g_pf.started) {
+        if (pthread_create(&g_pf.th, NULL, prefetch_main, NULL) == 0) g_pf.started = 1;
+        else { pthread_mutex_unlock(&g_pf.mx); g_pf_on = 0; expert_fetch(m, "layers", next, slot, want, n); return; }
+    }
+    g_pf.m = m; g_pf.layer = next; g_pf.n = n;
+    memcpy(g_pf.eid, want, (size_t)n * sizeof(int));
+    memcpy(g_pf.slot, slot, (size_t)n * sizeof(Slot *));
+    memcpy(g_pf.fetched[next], want, (size_t)n * sizeof(int));
+    g_pf.n_fetched[next] = n;
+    g_pf.read += (uint64_t)n;
+    g_pf.busy = 1;
+    pthread_cond_broadcast(&g_pf.cv);
+    pthread_mutex_unlock(&g_pf.mx);
+}
+/* once layer L+1 routes: score each rank of its guess, and count the reads it used */
+static void prefetch_score(int layer, const int *chosen, int topk) {
+    if (layer >= V41_MAX_LAYERS || !g_pf.have[layer]) return;
+    for (int r = 0; r < topk; r++) {
+        if (g_pf.held[layer][r]) continue;
+        int hit = 0;
+        for (int k = 0; k < topk; k++) if (chosen[k] == g_pf.guess[layer][r]) { hit = 1; break; }
+        if (++g_pf.tried[r] >= V41_PREFETCH_WINDOW) { g_pf.tried[r] /= 2; g_pf.hit[r] /= 2; }
+        g_pf.hit[r] += (uint32_t)hit;
+    }
+    for (int i = 0; i < g_pf.n_fetched[layer]; i++)
+        for (int k = 0; k < topk; k++) if (chosen[k] == g_pf.fetched[layer][i]) { g_pf.used++; break; }
+    g_pf.have[layer] = 0;
+    g_pf.n_fetched[layer] = 0;
+}
+
+/* the CUDA chain's router logits for the rows moe_run_at is given (deepseek_v41_cuchain.h): set around
+ * its call, NULL otherwise */
+static const float *g_v41_pre_scores;
 static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int layer,
                        int E, int topk, const float *x, int n, float *out, int with_shared) {
     Cfg *c = &m->c;
     int dim = c->dim;
+    prefetch_wait();
     if (topk > MOE_TOPK_MAX) {
         fprintf(stderr, "[moe] n_activated %d exceeds the scratch\n", topk); exit(1); }
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
@@ -3562,7 +4334,8 @@ static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int 
         int *chosen = xmalloc((size_t)n * topk * sizeof(int), "routing");
         float *weights = xmalloc((size_t)n * topk * sizeof(float), "routing weights");
         float *scores = xmalloc((size_t)n * E * sizeof(float), "gate scores");
-        mvb_rows(scores, E, &l->gate_w, x, dim, n);
+        if (g_v41_pre_scores) memcpy(scores, g_v41_pre_scores, (size_t)n * E * sizeof(float));
+        else mvb_rows(scores, E, &l->gate_w, x, dim, n);
         for (int r = 0; r < n; r++)
             moe_gate(m, l, E, topk, scores + (size_t)r * E, chosen + r * topk, weights + r * topk);
         free(scores);
@@ -3572,21 +4345,32 @@ static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int 
     }
 #endif
 
-    for (int r0 = 0; r0 < n; r0 += MOE_ROW_CHUNK) {
-        int rows = n - r0 < MOE_ROW_CHUNK ? n - r0 : MOE_ROW_CHUNK;
+    const int block = moe_block_rows();
+    const int most = n < block ? n : block;
+    int *chosen = xmalloc((size_t)most * topk * sizeof(int), "routing");
+    float *weights = xmalloc((size_t)most * topk * sizeof(float), "routing weights");
+    for (int r0 = 0; r0 < n; r0 += block) {
+        int rows = n - r0 < block ? n - r0 : block;
         const float *xc = x + (size_t)r0 * dim;
         float *outc = out + (size_t)r0 * dim;
-        int chosen[MOE_ROW_CHUNK * MOE_TOPK_MAX];
-        float weights[MOE_ROW_CHUNK * MOE_TOPK_MAX];
+        PH_START;
         float *scores = xmalloc((size_t)rows * E * sizeof(float), "gate scores");
-        mvb_rows(scores, E, &l->gate_w, xc, dim, rows);   /* the chunk's gate logits at once */
+        if (g_v41_pre_scores) memcpy(scores, g_v41_pre_scores + (size_t)r0 * E, (size_t)rows * E * sizeof(float));
+        else mvb_rows(scores, E, &l->gate_w, xc, dim, rows);   /* the chunk's gate logits at once */
         for (int r = 0; r < rows; r++)
             moe_gate(m, l, E, topk, scores + (size_t)r * E,
                      chosen + r * topk, weights + r * topk);
         free(scores);
+        if (g_pf_on == 1 && n == 1 && !strcmp(kind, "layers")) prefetch_score(layer, chosen, topk);
+        PH_MARK(PH_GATE);
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
         if (XT(ready)() && v41_tier_layer(m, kind, layer) < XT(layers)()) {   /* the backbone, a stage the tier took */
-            moe_vk_block(m, l, cache, kind, layer, topk, xc, rows, outc, chosen, weights, with_shared);
+            /* in MOE_ROW_CHUNK pieces, as before: the tier's buffers are sized for that many */
+            for (int s0 = 0; s0 < rows; s0 += MOE_ROW_CHUNK) {
+                int sr = rows - s0 < MOE_ROW_CHUNK ? rows - s0 : MOE_ROW_CHUNK;
+                moe_vk_block(m, l, cache, kind, layer, topk, xc + (size_t)s0 * dim, sr,
+                             outc + (size_t)s0 * dim, chosen + s0 * topk, weights + s0 * topk, with_shared);
+            }
             continue;
         }
 #endif
@@ -3665,6 +4449,7 @@ static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int 
             int ne = n_uniq - u0 < step ? n_uniq - u0 : step;
             Slot *slot[MOE_ROW_CHUNK];
             expert_slots_at(m, cache, kind, layer, uniq + u0, ne, slot);
+            if (u0 + ne >= n_uniq) prefetch_after_reads(m, kind, layer, xc, rows);
             for (int u = 0; u < ne; u++) {
                 int cnt = count[u0 + u], at = 0;
                 for (int d = head[u0 + u]; d >= 0; d = next[d], at++)
@@ -3695,6 +4480,118 @@ static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int 
         free(down); free(gathered); free(contrib);
         free(next); free(count); free(tail); free(head); free(uniq);
     }
+    free(chosen); free(weights);
+}
+
+/* The rows a block of positions will look up asked of the OS before engram_row reads them
+ * (POSIX_FADV_WILLNEED), those the cache does not hold: engram_row reads a missing row with one
+ * pread and waits for it, so a prompt's rows came from the disk one at a time. Nothing on
+ * Windows. */
+static void engram_advise(const EngramTable *t, int64_t id, int head_dim) {
+#if defined(POSIX_FADV_WILLNEED) && !defined(_WIN32)
+    if (id < 0 || id >= t->rows) return;   /* engram_row reports it */
+    int slot = (int)((uint64_t)(id * 0x9E3779B97F4A7C15ull) >> 40) & t->mask;
+    for (int probe = 0; probe < 4; probe++) if (t->key[(slot + probe) & t->mask] == id) return;
+    int groups = head_dim / 32;
+    if (t->gt >= 0) (void)posix_fadvise(t->fd_w, (off_t)(t->off_w + id * t->rb), (off_t)t->rb, POSIX_FADV_WILLNEED);
+    else if (t->inline_scales)
+        (void)posix_fadvise(t->fd_w, (off_t)(t->off_w + id * (head_dim + groups)), (off_t)(head_dim + groups), POSIX_FADV_WILLNEED);
+    else {
+        (void)posix_fadvise(t->fd_w, (off_t)(t->off_w + id * head_dim), (off_t)head_dim, POSIX_FADV_WILLNEED);
+        (void)posix_fadvise(t->fd_s, (off_t)(t->off_s + id * groups), (off_t)groups, POSIX_FADV_WILLNEED);
+    }
+#else
+    (void)t; (void)id; (void)head_dim;
+#endif
+}
+/* V41_ENGRAM_STAGE=1: engram_stage_rows' readers, V41_ENGRAM_STAGE_THREADS (default 8, at
+ * most 64); 0 when off */
+static int engram_stage_threads(void) {
+    static int threads = -1;
+    if (threads < 0) {
+        const char *on = getenv("V41_ENGRAM_STAGE"), *count = getenv("V41_ENGRAM_STAGE_THREADS");
+        int n = count && atoi(count) > 0 ? atoi(count) : 8;
+        threads = on && atoi(on) > 0 ? (n > 64 ? 64 : n) : 0;
+    }
+    return threads;
+}
+
+static int engram_id_order(const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return (x > y) - (x < y);
+}
+
+/* The rows of positions pos .. pos + n - 1 of a table that the cache does not hold, read on
+ * `threads` readers and put in the cache before the gather looks them up, a decode step's
+ * too: engram_row reads a missing row with one pread and waits for it, and engram_advise
+ * asks the OS ahead only on POSIX and only for a block. A slot holds the same dequantized
+ * row whoever read it, so the gather returns the same bits; only which rows the cache keeps
+ * can differ. At most half the cache is read at once, so a block does not evict its own
+ * rows before their use; a row the gather does not find it reads itself, as before. */
+static void engram_stage_rows(Engram *e, int table, int pos, int n, int threads) {
+    EngramTable *t = &e->table[table];
+    const int hd = e->head_dim;
+    int64_t ids[V41_MAX_NGRAM * V41_MAX_EHEADS];
+    int64_t *want = xmalloc((size_t)n * e->cols * sizeof *want, "engram stage ids");
+    int count = 0, victim;
+    for (int r = 0; r < n; r++) {
+        engram_hash(e, table, pos + r, ids);
+        for (int col = 0; col < e->cols; col++) {
+            if (ids[col] < 0 || ids[col] >= t->rows) continue;   /* engram_row reports it */
+            int at = engram_find(t, ids[col], &victim);
+            if (at >= 0) t->used[at] = ++t->clock;   /* kept for its use below */
+            else want[count++] = ids[col];
+        }
+    }
+    qsort(want, (size_t)count, sizeof *want, engram_id_order);
+    int unique = 0;
+    for (int i = 0; i < count; i++)
+        if (!unique || want[i] != want[unique - 1]) want[unique++] = want[i];
+    if (unique > t->cap / 2) unique = t->cap / 2;
+    if (unique < 1) { free(want); return; }
+    float *rows = xmalloc((size_t)unique * hd * sizeof(float), "engram stage rows");
+    int next = 0;
+#if defined(_OPENMP)
+    /* at the default team width, as expert_fetch: a narrower region makes libgomp retire
+     * and respawn pool threads on every call. Only `threads` of the team read. */
+    const int team = threads > omp_get_max_threads() ? threads : omp_get_max_threads();
+    #pragma omp parallel num_threads(team) if (unique > 1)
+#endif
+    {
+#if defined(_OPENMP)
+        const int tid = omp_get_thread_num();
+#else
+        const int tid = 0;
+#endif
+        if (tid < threads)
+            for (;;) {
+                const int i = __atomic_fetch_add(&next, 1, __ATOMIC_RELAXED);
+                if (i >= unique) break;
+                engram_fetch(t, want[i], hd, rows + (size_t)i * hd);
+            }
+    }
+    for (int i = 0; i < unique; i++) {
+        engram_find(t, want[i], &victim);
+        memcpy(t->value + (size_t)victim * hd, rows + (size_t)i * hd, (size_t)hd * sizeof(float));
+        t->key[victim] = want[i]; t->used[victim] = ++t->clock;
+    }
+    t->staged += (uint64_t)unique;
+    free(rows); free(want);
+}
+
+/* engram_advise for every row of positions pos .. pos + n - 1 of a table (V41_ENGRAM_ADVISE=0:
+ * none); with V41_ENGRAM_STAGE=1 the rows are read instead (engram_stage_rows) */
+static void engram_advise_rows(Engram *e, int table, int pos, int n) {
+    const int threads = engram_stage_threads();
+    if (threads) { engram_stage_rows(e, table, pos, n, threads); return; }
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("V41_ENGRAM_ADVISE"); on = !(v && *v == '0'); }
+    if (!on || n < 2) return;   /* a decode step's few rows: as they come */
+    int64_t ids[V41_MAX_NGRAM * V41_MAX_EHEADS];
+    for (int r = 0; r < n; r++) {
+        engram_hash(e, table, pos + r, ids);
+        for (int col = 0; col < e->cols; col++) engram_advise(&e->table[table], ids[col], e->head_dim);
+    }
 }
 
 static void moe_run(Model *m, int layer, const float *x, int n, float *out) {
@@ -3722,6 +4619,7 @@ static void engram_run(Model *m, int layer, float *h, int n, int start_pos) {
     int64_t ids[V41_MAX_NGRAM * V41_MAX_EHEADS];
     for (int t0 = 0; t0 < n; t0 += chunk) {
         int rows_here = n - t0 < chunk ? n - t0 : chunk;
+        engram_advise_rows(e, table, start_pos + t0, rows_here);
         for (int r = 0; r < rows_here; r++) {
             engram_hash(e, table, start_pos + t0 + r, ids);
             for (int col = 0; col < e->cols; col++) {
@@ -3819,21 +4717,158 @@ static int vision_tokens(const Cfg *c, int n_h, int n_w) {
     return ((n_h + ratio - 1) / ratio) * ((n_w + ratio - 1) / ratio);
 }
 
+#if defined(__AVX2__)
+#define VISION_TILE 8   /* patches per tile: one decoded weight vector feeds eight accumulators */
+/* mvb_rows of the vision tower on the CPU, with the bits of mvb_cpu row by row: each
+ * output is the same chain of fused multiply-adds over i, then hsum256. mvb_rows runs
+ * mvb_cpu once per patch and so reads and decodes the whole matrix once per patch; here
+ * a tile of 8 patches shares each decoded weight vector, and a thread keeps its band of
+ * weight rows (about 256 KiB) in the caches for the patches it takes. Only for an input
+ * width that is a multiple of 8: mvb_cpu has no scalar tail then. The last tile repeats
+ * its last patch to fill the eight lanes and stores only its own rows. */
+static void vision_rows_cpu(float *y, int ystride, const WB *w, const float *x, int xstride, int rows) {
+    const int I = w->I, O = w->O;
+    int band = 131072 / I;
+    if (band < 8) band = 8;
+    if (band > 256) band = 256;
+    const int nbands = (O + band - 1) / band, ntiles = (rows + VISION_TILE - 1) / VISION_TILE;
+    #pragma omp parallel for collapse(2) schedule(static)
+    for (int bn = 0; bn < nbands; bn++)
+        for (int t = 0; t < ntiles; t++) {
+            const int r0 = t * VISION_TILE, nr = rows - r0 < VISION_TILE ? rows - r0 : VISION_TILE;
+            const int o0 = bn * band, o1 = o0 + band < O ? o0 + band : O;
+            const float *xr[VISION_TILE];
+            for (int r = 0; r < VISION_TILE; r++) xr[r] = x + (size_t)(r0 + (r < nr ? r : nr - 1)) * xstride;
+            for (int o = o0; o < o1; o++) {
+                const uint16_t *row = w->w + (size_t)o * I;
+                __m256 acc[VISION_TILE];
+                for (int r = 0; r < VISION_TILE; r++) acc[r] = _mm256_setzero_ps();
+                for (int i = 0; i < I; i += 8) {
+                    __m256 weight = bf16_decode8(row + i);
+                    for (int r = 0; r < VISION_TILE; r++)
+                        acc[r] = _mm256_fmadd_ps(weight, _mm256_loadu_ps(xr[r] + i), acc[r]);
+                }
+                for (int r = 0; r < nr; r++) y[(size_t)(r0 + r) * ystride + o] = hsum256(acc[r]);
+            }
+        }
+}
+#endif
+
+/* mvb_rows for the vision tower: the device first, as in mvb_rows, then on the CPU the
+ * tiled kernel above where it applies, else mvb_rows itself. */
+static void vision_rows(float *y, int ystride, const WB *w, const float *x, int xstride, int rows) {
+#if defined(__AVX2__)
+    if (!w->gx && w->I % 8 == 0) {
+#ifdef COLI_VULKAN
+        if (vk_mul(11, w->w, NULL, w->O, w->I, y, ystride, x, xstride, rows)) return;
+        v41_dho_host(w->w);
+#endif
+        vision_rows_cpu(y, ystride, w, x, xstride, rows);
+        return;
+    }
+#endif
+    mvb_rows(y, ystride, w, x, xstride, rows);
+}
+
+#if defined(__AVX2__) && defined(__FMA__)
+#define VA_B 64   /* keys per block, the head size of the fast path */
+/* The vision attention with AVX2: the bits of the plain loop in vision_forward. GCC
+ * builds a score there as rounded products added in the order of d (the in-order
+ * reduction: vmulps, then vaddss one by one), an output as fused multiply-adds in the
+ * order of j; here each lane of a vector runs the same chain for its own key, 64 keys
+ * at a time. The empty asm keeps each product rounded: -ffp-contract=fast would fuse
+ * the multiply and the add, and change the bits. The
+ * keys of a head go into blocks of 64 (d-major), the values of a head into one packed
+ * row each, and the threads take the (head, patch) pairs head by head, so the keys and
+ * values of one head (1.7 MiB each for 6624 patches) stay in the caches. Returns 0,
+ * the plain loop then, for another head size or without memory. */
+static int vision_attention_avx2(float *attended, const float *q, const float *k, const float *val,
+                                 int n, int heads, int vd, float scale) {
+    if (vd != heads * VA_B) return 0;
+    int nb = (n + VA_B - 1) / VA_B;
+    size_t head_keys = (size_t)nb * VA_B * VA_B, head_vals = (size_t)n * VA_B;
+    float *kp = malloc((size_t)heads * head_keys * sizeof(float));
+    float *vp = malloc((size_t)heads * head_vals * sizeof(float));
+    if (!kp || !vp) { free(kp); free(vp); return 0; }
+    #pragma omp parallel for collapse(2) schedule(static)
+    for (int h = 0; h < heads; h++)
+        for (int b = 0; b < nb; b++) {
+            float *dst = kp + (size_t)h * head_keys + (size_t)b * VA_B * VA_B;
+            for (int jj = 0; jj < VA_B; jj++) {
+                int j = b * VA_B + jj;
+                const float *kj = k + (size_t)j * vd + (size_t)h * VA_B;
+                for (int d = 0; d < VA_B; d++) dst[d * VA_B + jj] = j < n ? kj[d] : 0.0f;
+            }
+        }
+    #pragma omp parallel for collapse(2) schedule(static)
+    for (int h = 0; h < heads; h++)
+        for (int j = 0; j < n; j++)
+            memcpy(vp + (size_t)h * head_vals + (size_t)j * VA_B, val + (size_t)j * vd + (size_t)h * VA_B,
+                   VA_B * sizeof(float));
+    #pragma omp parallel
+    {
+        float *scores = xmalloc((size_t)nb * VA_B * sizeof(float), "vision scores");
+        const __m256 vscale = _mm256_set1_ps(scale);
+        #pragma omp for collapse(2) schedule(dynamic, 8)
+        for (int h = 0; h < heads; h++)
+            for (int i = 0; i < n; i++) {
+                const float *qi = q + (size_t)i * vd + (size_t)h * VA_B;
+                const float *kh = kp + (size_t)h * head_keys, *vh = vp + (size_t)h * head_vals;
+                for (int b = 0; b < nb; b++) {
+                    const float *blk = kh + (size_t)b * VA_B * VA_B;
+                    __m256 a[8];
+                    for (int u = 0; u < 8; u++) a[u] = _mm256_setzero_ps();
+                    for (int d = 0; d < VA_B; d++) {
+                        __m256 qd = _mm256_broadcast_ss(qi + d);
+                        for (int u = 0; u < 8; u++) {
+                            __m256 product = _mm256_mul_ps(qd, _mm256_loadu_ps(blk + d * VA_B + 8 * u));
+                            __asm__("" : "+x"(product));
+                            a[u] = _mm256_add_ps(a[u], product);
+                        }
+                    }
+                    for (int u = 0; u < 8; u++)
+                        _mm256_storeu_ps(scores + (size_t)b * VA_B + 8 * u, _mm256_mul_ps(a[u], vscale));
+                }
+                float best = -INFINITY;
+                for (int j = 0; j < n; j++) if (scores[j] > best) best = scores[j];
+                float total = 0.0f;
+                for (int j = 0; j < n; j++) { scores[j] = expf(scores[j] - best); total += scores[j]; }
+                for (int j = 0; j < n; j++) scores[j] = scores[j] / total;
+                __m256 o[8];
+                for (int u = 0; u < 8; u++) o[u] = _mm256_setzero_ps();
+                for (int j = 0; j < n; j++) {
+                    __m256 weight = _mm256_broadcast_ss(scores + j);
+                    const float *vj = vh + (size_t)j * VA_B;
+                    for (int u = 0; u < 8; u++) o[u] = _mm256_fmadd_ps(weight, _mm256_loadu_ps(vj + 8 * u), o[u]);
+                }
+                float *dst = attended + (size_t)i * vd + (size_t)h * VA_B;
+                for (int u = 0; u < 8; u++) _mm256_storeu_ps(dst + 8 * u, o[u]);
+            }
+        free(scores);
+    }
+    free(kp); free(vp);
+    return 1;
+}
+#undef VA_B
+#endif
+
 /* patches: [n_h * n_w, 3 * patch * patch] row-major. out: [vision_tokens, dim]. */
 static void vision_forward(Model *m, Vision *v, const float *patches, int n_h, int n_w, float *out) {
     Cfg *c = &m->c;
     int vd = c->vision_dim, heads = c->vision_heads, hd = vd / heads, half = hd / 2;
     int n = n_h * n_w, patch_in = 3 * c->vision_patch * c->vision_patch;
     float *x = xmalloc((size_t)n * vd * sizeof(float), "vision stream");
-    /* every projection below runs over all n patches at once (mvb_rows: one device
-     * GEMM, mvb's own bits on the CPU) */
-    mvb_rows(x, vd, &v->proj_w, patches, patch_in, n);
+    /* every projection below runs over all n patches at once (vision_rows: one device
+     * GEMM, mvb's own bits on the CPU, 8 patches per tile) */
+    vision_rows(x, vd, &v->proj_w, patches, patch_in, n);
+    #pragma omp parallel for schedule(static)
     for (int i = 0; i < n; i++)
         for (int j = 0; j < vd; j++) x[(size_t)i * vd + j] += v->proj_b.w[j];
     /* 2D RoPE tables: one angle per (patch, frequency), row and column interleaved
      * exactly as vision.py stacks them */
     float *cosine = xmalloc((size_t)n * half * sizeof(float), "vision cos");
     float *sine = xmalloc((size_t)n * half * sizeof(float), "vision sin");
+    #pragma omp parallel for schedule(static)
     for (int p = 0; p < n; p++) {
         int row = p / n_w, col = p % n_w;
         for (int f = 0; f < half; f++) {
@@ -3853,12 +4888,17 @@ static void vision_forward(Model *m, Vision *v, const float *patches, int n_h, i
     float *attended = xmalloc((size_t)n * vd * sizeof(float), "vision attended");
     float *hidden_all = xmalloc((size_t)n * 2 * c->vision_inter * sizeof(float), "vision mlp");
     float *projected_all = xmalloc((size_t)n * vd * sizeof(float), "vision projected");
-    float *scores = xmalloc((size_t)n * sizeof(float), "vision scores");
+    /* Every loop over the patches below runs on all OpenMP threads: each pass writes
+     * only its own patch (or its own patch and head), so the bits are the serial ones.
+     * Before, only mvb_rows was parallel, and the attention (n * n per head and layer)
+     * ran on one core: minutes for a large image. */
     for (int layer = 0; layer < c->vision_layers; layer++) {
         VisionBlock *b = &v->block[layer];
+        #pragma omp parallel for schedule(static)
         for (int i = 0; i < n; i++)
             rms_into(normed + (size_t)i * vd, x + (size_t)i * vd, b->norm1.w, vd, 1e-6f);
-        mvb_rows(qkv_all, 3 * vd, &b->qkv_w, normed, vd, n);
+        vision_rows(qkv_all, 3 * vd, &b->qkv_w, normed, vd, n);
+        #pragma omp parallel for schedule(static)
         for (int i = 0; i < n; i++) {
             float *qkv = qkv_all + (size_t)i * 3 * vd;
             for (int j = 0; j < 3 * vd; j++) qkv[j] += b->qkv_b.w[j];
@@ -3878,35 +4918,49 @@ static void vision_forward(Model *m, Vision *v, const float *patches, int n_h, i
             }
         }
         float scale = 1.0f / sqrtf((float)hd);
-        for (int i = 0; i < n; i++)
-            for (int h = 0; h < heads; h++) {
-                const float *qi = q + (size_t)i * vd + (size_t)h * hd;
-                float best = -INFINITY;
-                for (int j = 0; j < n; j++) {
-                    const float *kj = k + (size_t)j * vd + (size_t)h * hd;
-                    float dot = 0.0f;
-                    for (int d = 0; d < hd; d++) dot += qi[d] * kj[d];
-                    scores[j] = dot * scale;
-                    if (scores[j] > best) best = scores[j];
+#if defined(__AVX2__) && defined(__FMA__)
+        if (!vision_attention_avx2(attended, q, k, val, n, heads, vd, scale))
+#endif
+        #pragma omp parallel
+        {
+            /* one row of scores per thread: the (patch, head) pairs are independent */
+            float *scores = xmalloc((size_t)n * sizeof(float), "vision scores");
+            /* dynamic: P and E cores finish their pairs at different speeds */
+            #pragma omp for collapse(2) schedule(dynamic, 8)
+            for (int i = 0; i < n; i++)
+                for (int h = 0; h < heads; h++) {
+                    const float *qi = q + (size_t)i * vd + (size_t)h * hd;
+                    float best = -INFINITY;
+                    for (int j = 0; j < n; j++) {
+                        const float *kj = k + (size_t)j * vd + (size_t)h * hd;
+                        float dot = 0.0f;
+                        for (int d = 0; d < hd; d++) dot += qi[d] * kj[d];
+                        scores[j] = dot * scale;
+                        if (scores[j] > best) best = scores[j];
+                    }
+                    float total = 0.0f;
+                    for (int j = 0; j < n; j++) { scores[j] = expf(scores[j] - best); total += scores[j]; }
+                    float *dst = attended + (size_t)i * vd + (size_t)h * hd;
+                    for (int d = 0; d < hd; d++) dst[d] = 0.0f;
+                    for (int j = 0; j < n; j++) {
+                        const float *vj = val + (size_t)j * vd + (size_t)h * hd;
+                        float weight = scores[j] / total;
+                        for (int d = 0; d < hd; d++) dst[d] += weight * vj[d];
+                    }
                 }
-                float total = 0.0f;
-                for (int j = 0; j < n; j++) { scores[j] = expf(scores[j] - best); total += scores[j]; }
-                float *dst = attended + (size_t)i * vd + (size_t)h * hd;
-                for (int d = 0; d < hd; d++) dst[d] = 0.0f;
-                for (int j = 0; j < n; j++) {
-                    const float *vj = val + (size_t)j * vd + (size_t)h * hd;
-                    float weight = scores[j] / total;
-                    for (int d = 0; d < hd; d++) dst[d] += weight * vj[d];
-                }
-            }
-        mvb_rows(projected_all, vd, &b->o_w, attended, vd, n);
+            free(scores);
+        }
+        vision_rows(projected_all, vd, &b->o_w, attended, vd, n);
+        #pragma omp parallel for schedule(static)
         for (int i = 0; i < n; i++) {
             const float *projected = projected_all + (size_t)i * vd;
             for (int j = 0; j < vd; j++) x[(size_t)i * vd + j] += projected[j] + b->o_b.w[j];
         }
+        #pragma omp parallel for schedule(static)
         for (int i = 0; i < n; i++)
             rms_into(normed + (size_t)i * vd, x + (size_t)i * vd, b->norm2.w, vd, 1e-6f);
-        mvb_rows(hidden_all, 2 * c->vision_inter, &b->w1, normed, vd, n);
+        vision_rows(hidden_all, 2 * c->vision_inter, &b->w1, normed, vd, n);
+        #pragma omp parallel for schedule(static)
         for (int i = 0; i < n; i++) {
             float *hidden = hidden_all + (size_t)i * 2 * c->vision_inter;
             for (int j = 0; j < c->vision_inter; j++) {
@@ -3914,10 +4968,12 @@ static void vision_forward(Model *m, Vision *v, const float *patches, int n_h, i
                 hidden[j] = (gate / (1.0f + expf(-gate))) * up;
             }
         }
-        mvb_rows(projected_all, vd, &b->w2, hidden_all, 2 * c->vision_inter, n);
+        vision_rows(projected_all, vd, &b->w2, hidden_all, 2 * c->vision_inter, n);
+        #pragma omp parallel for schedule(static)
         for (int i = 0; i < n; i++)
             for (int j = 0; j < vd; j++) x[(size_t)i * vd + j] += projected_all[(size_t)i * vd + j];
     }
+    #pragma omp parallel for schedule(static)
     for (int i = 0; i < n; i++)
         rms_into(normed + (size_t)i * vd, x + (size_t)i * vd, v->norm.w, vd, 1e-6f);
 
@@ -3941,15 +4997,15 @@ static void vision_forward(Model *m, Vision *v, const float *patches, int n_h, i
                         block[((size_t)ch * ratio + kh) * ratio + kw] = value;
                     }
         }
-    mvb_rows(projected, c->dim, &v->align_w1, blocks, block_dim, nblocks);
+    vision_rows(projected, c->dim, &v->align_w1, blocks, block_dim, nblocks);
     for (size_t j = 0; j < (size_t)nblocks * c->dim; j++) {
         float value = projected[j] + v->align_b1.w[j % c->dim];
         /* exact GELU, matching torch's default (erf, not the tanh approximation) */
         projected[j] = 0.5f * value * (1.0f + erff(value / sqrtf(2.0f)));
     }
-    mvb_rows(out, c->dim, &v->align_w2, projected, c->dim, nblocks);
+    vision_rows(out, c->dim, &v->align_w2, projected, c->dim, nblocks);
     for (size_t j = 0; j < (size_t)nblocks * c->dim; j++) out[j] += v->align_b2.w[j % c->dim];
-    free(projected); free(blocks); free(scores); free(hidden_all); free(projected_all); free(attended);
+    free(projected); free(blocks); free(hidden_all); free(projected_all); free(attended);
     free(normed); free(val); free(k); free(q); free(qkv_all); free(sine); free(cosine); free(x);
 }
 
@@ -3977,6 +5033,27 @@ static void hc_mixes(Model *m, const float *hc_fn, const float *scale, const flo
     if (coli_hc_split_sinkhorn(pre, post, comb, mixes, scale, base, hc, c->hc_iters, c->hc_eps) != 0) {
         fprintf(stderr, "[hc] sinkhorn refused its arguments\n"); exit(1); }
     free(mixes);
+}
+
+/* At single-token decode (n == 1), run coli_hc_post_team on the calling thread
+ * (team = 1) rather than waking the OpenMP team for a 4 x 5120 residual mix;
+ * coli_hc_post_team uses the same loop with if(team == 0), so the bits match. */
+static inline int v41_hc_post_team(int n) {
+    return n == 1 ? 1 : 0;
+}
+
+/* The branch reads separate buffers. Each residual row only needs to survive
+ * its own post mix, which reads all streams while writing the same row of h. */
+static void v41_hc_post_rows(float *h, const float *branch, const float *post,
+                             const float *comb, float *residual, int n, int hc, int dim) {
+    size_t row = (size_t)hc * dim;
+    int team = v41_hc_post_team(n);
+    for (int t = 0; t < n; t++) {
+        float *streams = h + (size_t)t * row;
+        memcpy(residual, streams, row * sizeof(float));
+        coli_hc_post_team(streams, branch + (size_t)t * dim, residual,
+                          post + (size_t)t * hc, comb + (size_t)t * hc * hc, hc, dim, team);
+    }
 }
 
 /* Run one chunk: the whole prompt on the first call, one token per call after.
@@ -4272,9 +5349,9 @@ static int spec_step(Model *m, int token, int start_pos, int main_rows,
         }
         spec_attention(m, stage, branch_in, block, start_pos, main_x, main_rows, branch_out);
         for (int i = 0; i < block; i++)
-            coli_hc_post(h + (size_t)i * hc * dim, branch_out + (size_t)i * dim,
-                         residual + (size_t)i * hc * dim, post + (size_t)i * hc,
-                         comb + (size_t)i * hc * hc, hc, dim);
+            coli_hc_post_team(h + (size_t)i * hc * dim, branch_out + (size_t)i * dim,
+                              residual + (size_t)i * hc * dim, post + (size_t)i * hc,
+                              comb + (size_t)i * hc * hc, hc, dim, v41_hc_post_team(block));
         memcpy(pre_mix, pre, (size_t)block * hc * sizeof(float));
 
         memcpy(residual, h, (size_t)block * hc * dim * sizeof(float));
@@ -4294,9 +5371,9 @@ static int spec_step(Model *m, int token, int start_pos, int main_rows,
         moe_run_at(m, l, &sp->cache[stage], "mtp", stage, c->spec_routed, c->spec_activated,
                    branch_in, block, branch_out, 1);
         for (int i = 0; i < block; i++)
-            coli_hc_post(h + (size_t)i * hc * dim, branch_out + (size_t)i * dim,
-                         residual + (size_t)i * hc * dim, post + (size_t)i * hc,
-                         comb + (size_t)i * hc * hc, hc, dim);
+            coli_hc_post_team(h + (size_t)i * hc * dim, branch_out + (size_t)i * dim,
+                              residual + (size_t)i * hc * dim, post + (size_t)i * hc,
+                              comb + (size_t)i * hc * hc, hc, dim, v41_hc_post_team(block));
         memcpy(pre_mix, pre, (size_t)block * hc * sizeof(float));
     }
 
@@ -4396,7 +5473,19 @@ static void forward_batch(Model *m, const int *ids, int n, float *logits) {
 }
 
 #ifdef COLI_VULKAN
+#include "coli_kv_plan.h"   /* the KV cache for the whole context at once (COLI_KV_PLAN) */
 #include "deepseek_v41_chain.h"   /* the layers as a dense chain on the device (COLI_VK_CHAIN) */
+#endif
+/* the Vulkan chain holds the trunk: a forward runs its layers there, never on the CUDA chain */
+static int v41_vk_trunk(void) {
+#ifdef COLI_VULKAN
+    return g_v41c && g_v41c->ok;
+#else
+    return 0;
+#endif
+}
+#ifdef COLI_CUDA
+#include "deepseek_v41_cuchain.h" /* a prompt's layers on the CUDA chain (COLI_CUDA_CHAIN) */
 #endif
 
 /* The prompt's tail past the cross-layer source (DeepSeek's "decoder SWA bounded replay"
@@ -4408,7 +5497,9 @@ static void forward_batch(Model *m, const int *ids, int n, float *logits) {
  * reaches the answer only through those windows, W - 1 rows back a layer: with D layers
  * after it, the last D * (W - 1) + 1 rows give the last row and every window the next step
  * reads exactly as all the rows do (2414 of a prompt in V4.1: 19 layers, a window of 128).
- * The layers after it run on that tail only, with the same bits.
+ * The layers after it run on that tail only, with the same bits (on the Vulkan chain chunk by chunk;
+ * layer by layer, COLI_VK_V41_LAYERWISE, its routed experts' step over the tail's rows rounds
+ * apart from every row's in the last bits, the text the same).
  *
  * V41_PREFILL_TAIL=<rows> sets the tail instead: 140 is what DeepSeek serves with
  * (a window and its backtracking), below the exact tail
@@ -4435,7 +5526,8 @@ static int v41_prefill_tail(const Cfg *c, int n, int spec_batch, int keep_rows, 
 
 /* Past the source layer: the rows of the tail to the front of every per-row buffer the
  * later layers read (the streams and their mix, the DSpark input a target layer at or
- * before the source wrote, the candidate mask), the forward's rows and start the tail's. */
+ * before the source wrote, the candidate blocks, the index list the last index source
+ * published), the forward's rows and start the tail's. */
 static void v41_take_tail(Model *m, float *h, float *pre_mix, int *n, int *start_pos, int tail, int targets, int *trace_row) {
     const Cfg *c = &m->c;
     int dim = c->dim, hc = c->hc_mult, r0 = *n - tail;
@@ -4444,8 +5536,22 @@ static void v41_take_tail(Model *m, float *h, float *pre_mix, int *n, int *start
     if (targets && m->main_hidden)
         memmove(m->main_hidden, m->main_hidden + (size_t)r0 * targets * dim, (size_t)tail * targets * dim * sizeof(float));
     if (m->candidates && m->candidate_rows == *n) {
-        memmove(m->candidates, m->candidates + (size_t)r0 * m->candidate_width, (size_t)tail * m->candidate_width);
+        int topk = m->candidate_topk > 0 ? m->candidate_topk : 1;
+        memmove(m->candidates, m->candidates + (size_t)r0 * topk, (size_t)tail * topk * sizeof(int32_t));
         m->candidate_rows = tail;
+    }
+    /* The layers past the source that run no indexer of their own read this list. Its
+     * entries count past the rows of kv_all's window half: every row of a prompt read from
+     * position 0, the window ring's otherwise (attention_run). The tail starts past 0 and
+     * reads the ring: each row's list to the front, its entries moved onto the ring's
+     * rows. Kept as it was, the tail's rows read the first rows' lists, shifted past the
+     * compressed rows the attention holds. */
+    if (m->shared_topk && m->shared_topk_rows == *n && m->shared_topk_width > 0) {
+        const int w = m->shared_topk_width, shift = c->window - (*start_pos == 0 ? *n : c->window);
+        int *list = m->shared_topk;
+        memmove(list, list + (size_t)r0 * w, (size_t)tail * w * sizeof(int));
+        for (size_t i = 0; i < (size_t)tail * w; i++) if (list[i] >= 0) list[i] += shift;
+        m->shared_topk_rows = tail;
     }
     *n = tail; *start_pos += r0;
     if (*trace_row >= tail) *trace_row = tail - 1;
@@ -4464,6 +5570,8 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
     int start_pos = m->pos;
     const int n_all = n, start_all = start_pos;   /* the prompt's rows, whatever the tail does */
     int tail_after = -1, tail = v41_prefill_tail(c, n, spec_batch, keep_rows, &tail_after);
+    g_ph_live = n == 1 && ph_on() > 0;
+    g_php_live = n > 1 && ph_on() > 0;
     /* The index-key schedule for a batched step: which layer publishes at each of its
      * sub-steps. It has to be known before the layers run, because a layer that comes
      * later in the stack still publishes before this layer's later rows read. */
@@ -4540,7 +5648,7 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
     int trace_row = (g_trace >= 2 && n > 1) ? 0 : n - 1;
     float *branch_in = xmalloc((size_t)n * dim * sizeof(float), "sublayer input");
     float *branch_out = xmalloc((size_t)n * dim * sizeof(float), "sublayer output");
-    float *residual = xmalloc((size_t)n * hc * dim * sizeof(float), "residual copy");
+    float *residual = xmalloc((size_t)hc * dim * sizeof(float), "residual row");
     float *pre = xmalloc((size_t)n * hc * sizeof(float), "hc pre");
     float *post = xmalloc((size_t)n * hc * sizeof(float), "hc post");
     float *comb = xmalloc((size_t)n * hc * hc * sizeof(float), "hc comb");
@@ -4559,13 +5667,24 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
 
     int rows_out = spec_batch || keep_rows;
     m->ptail_after = tail_after; m->ptail_rows = tail;
+    int chained = 0;
 #ifdef COLI_VULKAN
     /* the dense chain runs its layers on the device (every layer, or a partial chain's
      * first N, the streams of every row then back here); 0: the CPU runs them all */
-    int chained = v41c_forward(m, h, pre_mix, n, start_pos, spec_batch, rows_out);
-    if (!chained && !coli_prompt_broken()) v41c_cpu_step(m, start_pos);   /* stopped: no CPU redo */
-#else
-    int chained = 0;
+    chained = v41c_forward(m, h, pre_mix, n, start_pos, spec_batch, rows_out);
+    const int vk_chained = chained;
+#endif
+#ifdef COLI_CUDA
+    /* on the CUDA tier, a prompt's layers on the CUDA chain; the host's state it leaves as the
+     * CPU would, and a step it does not take makes its copies from start_pos stale */
+    if (!chained) {
+        int lost = 0;
+        chained = v41u_forward(m, h, pre_mix, n, start_pos, spec_batch, rows_out, &lost);
+        if (!chained) v41u_lower(m, start_pos);
+    }
+#endif
+#ifdef COLI_VULKAN
+    if (!vk_chained && !coli_prompt_broken()) v41c_cpu_step(m, start_pos);   /* stopped: no CPU redo */
 #endif
     if (tail > 0 && tail < n && chained > tail_after)   /* the chain took the tail past the source: its rows from here on */
         v41_take_tail(m, h, pre_mix, &n, &start_pos, tail, targets, &trace_row);
@@ -4576,7 +5695,9 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
          * before this one wrote into (the window rings, the compressor, the index keys) */
         if (coli_prompt_break()) { stopped = 1; break; }
         Layer *l = &m->L[layer];
+        PH_START;
         if (l->engram_index >= 0) engram_run(m, layer, h, n, start_pos);
+        PH_MARK(PH_ENGRAM);
         for (int k = 0; k < targets; k++) {
             if (c->spec_targets[k] != layer) continue;
             for (int t = 0; t < n; t++) {
@@ -4591,7 +5712,6 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
         }
 
         trace("stream", layer, h + (size_t)trace_row * hc * dim, hc * dim);
-        memcpy(residual, h, (size_t)n * hc * dim * sizeof(float));
         for (int t = 0; t < n; t++) {
             hc_mixes(m, l->hc_attn_fn.w, l->hc_attn_scale.w, l->hc_attn_base.w,
                      h + (size_t)t * hc * dim, pre + (size_t)t * hc,
@@ -4609,16 +5729,14 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
         trace("attn_pre", layer, pre + (size_t)trace_row * hc, hc);
         trace("attn_post", layer, post + (size_t)trace_row * hc, hc);
         trace("attn_comb", layer, comb + (size_t)trace_row * hc * hc, hc * hc);
+        PH_MARK(PH_HC);
         attention_run(m, layer, branch_in, n, start_pos, branch_out);
+        PH_MARK(PH_ATTN);
         trace("attn_out", layer, branch_out + (size_t)trace_row * dim, dim);
-        for (int t = 0; t < n; t++)
-            coli_hc_post(h + (size_t)t * hc * dim, branch_out + (size_t)t * dim,
-                         residual + (size_t)t * hc * dim, post + (size_t)t * hc,
-                         comb + (size_t)t * hc * hc, hc, dim);
+        v41_hc_post_rows(h, branch_out, post, comb, residual, n, hc, dim);
         /* the attention's own `pre` collapses the FFN input */
         memcpy(pre_mix, pre, (size_t)n * hc * sizeof(float));
 
-        memcpy(residual, h, (size_t)n * hc * dim * sizeof(float));
         for (int t = 0; t < n; t++) {
             hc_mixes(m, l->hc_ffn_fn.w, l->hc_ffn_scale.w, l->hc_ffn_base.w,
                      h + (size_t)t * hc * dim, pre + (size_t)t * hc,
@@ -4634,20 +5752,21 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
         }
         /* Every position's FFN input is ready before any expert is read, which is
          * what lets the block share both the reads and the matmuls. */
+        PH_MARK(PH_HC);
         moe_run(m, layer, branch_in, n, branch_out);
+        ph_t0_ = g_ph_live || g_php_live ? now_s() : 0;   /* moe_run's parts marked themselves */
         if (trace_row >= 0 && trace_row < n) {
             trace("ffn_in", layer, branch_in + (size_t)trace_row * dim, dim);
             trace("ffn_out", layer, branch_out + (size_t)trace_row * dim, dim);
         }
-        for (int t = 0; t < n; t++)
-            coli_hc_post(h + (size_t)t * hc * dim, branch_out + (size_t)t * dim,
-                         residual + (size_t)t * hc * dim, post + (size_t)t * hc,
-                         comb + (size_t)t * hc * hc, hc, dim);
+        v41_hc_post_rows(h, branch_out, post, comb, residual, n, hc, dim);
         memcpy(pre_mix, pre, (size_t)n * hc * sizeof(float));   /* the FFN's, for the next block */
+        PH_MARK(PH_HC);
         if (layer == tail_after && tail > 0 && tail < n)   /* v41_prefill_tail: the prompt's tail from here on */
             v41_take_tail(m, h, pre_mix, &n, &start_pos, tail, targets, &trace_row);
     }
 
+    prefetch_wait();   /* a STOP between layers can leave the next layer's read in flight */
     if (stopped) {
         free(collapsed); free(comb); free(post); free(pre);
         free(residual); free(branch_out); free(branch_in); free(pre_mix); free(h);
@@ -4664,7 +5783,9 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
         }
         if (t == n - 1) trace("final", -1, collapsed, dim);
         rms_into(branch_in, collapsed, m->norm.w, dim, c->norm_eps);
+        PH_START;
         mvb(logits + (size_t)(rows_out ? t : 0) * c->vocab, &m->head, branch_in);
+        PH_MARK(PH_HEAD);
     }
     trace("logits", -1, logits + (size_t)(rows_out ? n - 1 : 0) * c->vocab, c->vocab);
     {   /* DUMP=<path>: every logits row this forward computed, for the gates that compare bits */
@@ -4685,6 +5806,8 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
     m->last_rows = n;
     m->last_from = start_all;
     m->forwards++;
+    ph_prompt_report(n_all);
+    g_php_live = 0;
     free(collapsed); free(comb); free(post); free(pre);
     free(residual); free(branch_out); free(branch_in); free(pre_mix); free(h);
 }
@@ -4725,7 +5848,8 @@ static void v41_seq_swap(Model *m, V41Seq *q) {
     V41_SWAP(int, m->published_index_layer, q->published_index_layer);
     V41_SWAP(int *, m->shared_topk, q->shared_topk);
     V41_SWAP(int, m->shared_topk_rows, q->shared_topk_rows); V41_SWAP(int, m->shared_topk_width, q->shared_topk_width);
-    V41_SWAP(uint8_t *, m->candidates, q->candidates);
+    V41_SWAP(int32_t *, m->candidates, q->candidates);
+    V41_SWAP(int, m->candidate_topk, q->candidate_topk);
     V41_SWAP(int, m->candidate_width, q->candidate_width); V41_SWAP(int, m->candidate_rows, q->candidate_rows);
 #undef V41_SWAP
 }
@@ -4734,6 +5858,12 @@ static void v41_mux_bind(Model *m, int slot) {
     if (g_v41_mux_cur >= 0) v41_seq_swap(m, &g_v41_mux_seq[g_v41_mux_cur]);
     if (slot >= 0) v41_seq_swap(m, &g_v41_mux_seq[slot]);
     g_v41_mux_cur = slot;
+#ifdef COLI_VULKAN
+    v41c_mux_enter(m, slot);   /* the dense chain takes the bound conversation up: its place, or its rows from the host */
+#endif
+#ifdef COLI_CUDA
+    v41u_mux_enter(m, slot);   /* the CUDA chain's prompts: the bound conversation's rows from the host */
+#endif
 }
 /* A conversation's state of its own, as model_load gives the Model's and model_reset
  * clears it; slot 0's place holds only the pointer arrays. */
@@ -4822,9 +5952,9 @@ static void forward_rows(Model *m, const int *slots, const int *ids, int n, floa
             attention_run(m, layer, branch_in + (size_t)t * dim, 1, pos[t], branch_out + (size_t)t * dim);
         }
         for (int t = 0; t < n; t++)
-            coli_hc_post(h + (size_t)t * hc * dim, branch_out + (size_t)t * dim,
-                         residual + (size_t)t * hc * dim, post + (size_t)t * hc,
-                         comb + (size_t)t * hc * hc, hc, dim);
+            coli_hc_post_team(h + (size_t)t * hc * dim, branch_out + (size_t)t * dim,
+                              residual + (size_t)t * hc * dim, post + (size_t)t * hc,
+                              comb + (size_t)t * hc * hc, hc, dim, v41_hc_post_team(n));
         memcpy(pre_mix, pre, (size_t)n * hc * sizeof(float));
         memcpy(residual, h, (size_t)n * hc * dim * sizeof(float));
         for (int t = 0; t < n; t++) {
@@ -4841,9 +5971,9 @@ static void forward_rows(Model *m, const int *slots, const int *ids, int n, floa
         }
         moe_run(m, layer, branch_in, n, branch_out);
         for (int t = 0; t < n; t++)
-            coli_hc_post(h + (size_t)t * hc * dim, branch_out + (size_t)t * dim,
-                         residual + (size_t)t * hc * dim, post + (size_t)t * hc,
-                         comb + (size_t)t * hc * hc, hc, dim);
+            coli_hc_post_team(h + (size_t)t * hc * dim, branch_out + (size_t)t * dim,
+                              residual + (size_t)t * hc * dim, post + (size_t)t * hc,
+                              comb + (size_t)t * hc * hc, hc, dim, v41_hc_post_team(n));
         memcpy(pre_mix, pre, (size_t)n * hc * sizeof(float));
     }
     for (int t = 0; t < n; t++) {
@@ -4897,9 +6027,25 @@ static void model_reset_rows(Model *m, int n) {
     m->engram.history_len = 0;
     m->published_index_k = NULL;
     m->shared_topk_rows = m->shared_topk_width = 0;
+    /* The candidate blocks go further than the shared list's rows = 0: its readers key on
+     * the pointer, not a row count, so a stale buffer would still be read (a reader that ran
+     * before this conversation's source layer refreshed it -- unreachable today, because the
+     * source runs before its consumers in every forward, and kept that way by inspection
+     * rather than by a gate). Freeing is also the honest accounting: this and the shared
+     * list are the state a reset drops that scales with the prompt (2 GiB of blocks at
+     * 262144 rows), the blocks being the half whose next publisher is a whole forward away
+     * -- the shared list's buffer keeps its older habit of waiting for its next publisher
+     * to resize it -- and the rows the state keeps apart (park, a short request) were
+     * already saved by v41_park before this runs. */
+    free(m->candidates);
+    m->candidates = NULL;
+    m->candidate_topk = m->candidate_width = m->candidate_rows = 0;
     m->pos = 0;
 #ifdef COLI_VULKAN
     v41c_reset(m);   /* nothing on the device describes the new sequence */
+#endif
+#ifdef COLI_CUDA
+    v41u_lower(m, 0);
 #endif
     /* Paired with the reset on purpose: whoever drops the state must also forget
      * what it was built from, or the two disagree in favour of the one nobody
@@ -4923,6 +6069,7 @@ static int sample_desc(const void *a, const void *b) {
 }
 
 static int serve_sample(const float *logits, int vocab, float temperature, float top_p) {
+    coli_logit_dump(logits, vocab);
     if (temperature <= 0.0f) return argmax(logits, vocab);
     SampleProb *rank = xmalloc((size_t)vocab * sizeof(SampleProb), "sampling");
     float top = logits[0];
@@ -5003,6 +6150,9 @@ static void spec_rollback(Model *m, int start_pos, int committed, int rows) {
     m->last_rows = committed;
 #ifdef COLI_VULKAN
     v41c_rollback(m, m->pos);   /* the dense chain's copies of the rejected rows go stale */
+#endif
+#ifdef COLI_CUDA
+    v41u_lower(m, m->pos);
 #endif
     if (m->engram.active && m->engram.history_len > m->pos) m->engram.history_len = m->pos;
     /* The record follows the rollback for the same reason the engram history
@@ -5116,7 +6266,8 @@ static void serve_emap(Model *m) {
             for (int k = 0; k < cache->n; k++) if (cache->slot[k].eid == e) { resident = 1; break; }
             int byte = resident << 6;    /* tier in bits 6-7; no usage counter here, heat 0 */
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
-            if (XT(resident)(i, e)) byte = 2 << 6;   /* on the Vulkan device */
+            int held = XT(map_tier)(i, e);   /* 2 on the device, 1 in its host pool (RAM) */
+            if (held) byte = held << 6;
 #endif
             hex[w++] = "0123456789abcdef"[byte >> 4];
             hex[w++] = "0123456789abcdef"[byte & 15];
@@ -5186,9 +6337,10 @@ static int serve_budget(int prompt, int requested, int context, int logprobs) {
  * stderr report its share. */
 typedef struct {
     double turn_started, disk0, expert0, attn0, engram0;
+    double decode_started;   /* the prompt read: DONE's tok_s is the decode rate, prefill excluded */
     uint64_t forwards0, hits0, miss0, ebytes0;
     uint64_t mir_bytes0[V41_MIR_REPS], mir_reads0[V41_MIR_REPS];
-    int n_prompt, budget;
+    int n_prompt, cached_tokens, budget;
 } V41Req;
 
 /* A request's prompt into the state the Model holds: its tokens and image, the budget,
@@ -5215,13 +6367,14 @@ static int v41_prompt_poll(ColiPromptBreak *b) {
  * layer's window ring rows and their positions, the compressed rows and index keys of the
  * positions the request may write (a row for `ratio` of them), the compressor's partial
  * group, the engram history's first entries, and what crosses forwards (the index keys
- * published last, the shared top-k list, the candidate mask); back when the next request
- * arrives. The host's state stays canonical: the chains' watermarks come down to 0. The draft
- * head's windows are not kept: no prompt resets them either, and a draft is only verified. */
+ * published last, the shared top-k list, the candidate blocks); the next request brings them
+ * back, keeps them parked or drops them (v41_park_decide). The host's state stays canonical:
+ * the chains' watermarks come down to 0. The draft head's windows are not kept: no prompt
+ * resets them either, and a draft is only verified. */
 #define V41_PARK_SPEC 16   /* the rows a verify writes past the tokens that stand */
 static ColiPark g_v41_park;
-static struct { int history_len, published_layer, topk_rows, topk_width, cand_width, cand_rows;
-                const float *published; int *topk; uint8_t *cand; } g_v41_park_x;
+static struct { int history_len, published_layer, topk_rows, topk_width, cand_topk, cand_width, cand_rows;
+                const float *published; int *topk; int32_t *cand; } g_v41_park_x;
 static Tok *g_v41_log_tok;   /* the request's tokenizer, for COLI_PREFIX_LOG */
 static void v41_decode_one(int id, unsigned char *out, int *n) {
     *n = g_v41_log_tok ? tok_decode(g_v41_log_tok, &id, 1, (char *)out, 255) : 0;
@@ -5263,8 +6416,9 @@ static int v41_park(Model *m, int np, int max_tok) {   /* the rows kept apart, 0
         g_v41_park_x.published = m->published_index_k; g_v41_park_x.published_layer = m->published_index_layer;
         g_v41_park_x.topk_rows = m->shared_topk_rows; g_v41_park_x.topk_width = m->shared_topk_width;
         g_v41_park_x.topk = v41_dup(m->shared_topk, (size_t)m->shared_topk_rows * (m->shared_topk_width > 0 ? m->shared_topk_width : 1) * sizeof(int));
-        g_v41_park_x.cand_width = m->candidate_width; g_v41_park_x.cand_rows = m->candidate_rows;
-        g_v41_park_x.cand = v41_dup(m->candidates, (size_t)m->candidate_rows * m->candidate_width);
+        g_v41_park_x.cand_topk = m->candidate_topk; g_v41_park_x.cand_rows = m->candidate_rows;
+        g_v41_park_x.cand_width = m->candidate_width;
+        g_v41_park_x.cand = v41_dup(m->candidates, v41_candidate_bytes(m->candidate_topk, m->candidate_rows));
     }
     free(p);
     return g_v41_park.on ? n : 0;
@@ -5279,18 +6433,205 @@ static void v41_unpark(Model *m) {
         free(m->shared_topk); m->shared_topk = g_v41_park_x.topk; g_v41_park_x.topk = NULL;
         m->shared_topk_rows = m->shared_topk ? g_v41_park_x.topk_rows : 0; m->shared_topk_width = m->shared_topk ? g_v41_park_x.topk_width : 0;
         free(m->candidates); m->candidates = g_v41_park_x.cand; g_v41_park_x.cand = NULL;
-        m->candidate_width = m->candidates ? g_v41_park_x.cand_width : 0; m->candidate_rows = m->candidates ? g_v41_park_x.cand_rows : 0;
+        m->candidate_topk = m->candidates ? g_v41_park_x.cand_topk : 0;
+        /* The width is the bound the ids were painted to, not their size any more, and it
+         * travels with them: a reader that runs before the source layer is refreshed reads the
+         * reach the parked rows were selected at, as base's dense row did. */
+        m->candidate_width = m->candidates ? g_v41_park_x.cand_width : 0;
+        m->candidate_rows = m->candidates ? g_v41_park_x.cand_rows : 0;
 #ifdef COLI_VULKAN
         v41c_reset(m);   /* the host's rows from 0 are the conversation's again: the mirrors go up again */
+#endif
+#ifdef COLI_CUDA
+        v41u_lower(m, 0);
 #endif
     } else coli_park_free(&g_v41_park);
     free(g_v41_park_x.topk); free(g_v41_park_x.cand);
     memset(&g_v41_park_x, 0, sizeof g_v41_park_x);
     free(p);
 }
+/* the next request decides a conversation the last one parked (park.h, #2703): back, kept or
+ * dropped; an image's request takes the state from its start, so it drops it */
+static void v41_park_decide(Model *m, const int *ids, int np, int max_tok, int image) {
+    int d = image ? (g_v41_park.on ? -1 : 0) : coli_park_decide(&g_v41_park, &m->kvp, ids, np, max_tok, V41_PARK_SPEC);
+    if (d > 0) v41_unpark(m);
+    else if (d < 0) {
+        coli_park_free(&g_v41_park);
+        free(g_v41_park_x.topk); free(g_v41_park_x.cand);
+        memset(&g_v41_park_x, 0, sizeof g_v41_park_x);
+    }
+}
+
+/* ---- every prompt read, kept by content for later requests (prefix_store.h) -----------------
+ * An agent starts each task as a new conversation on the same system prompt and tools. The state
+ * the slot holds cannot be wound back to where the new conversation parts from the old one (the
+ * window rings, the compressor's filling group), so the new one read its whole prompt again; and a
+ * conversation's next turn did too, since resuming the live state is opt-in here (kv_prefix_on: a
+ * position decoded attends otherwise than the same text prefilled). The store keeps the compressed
+ * rows and index keys in blocks named by their tokens, shared by every prompt that starts with
+ * them, and checkpoints of the rest (every layer's window ring and its positions, the compressor's
+ * filling group, the layer whose index keys were published last) where a prompt's messages start
+ * and where it ends. A prompt's rows read past a checkpoint publish their own top-k lists and
+ * candidate blocks before any layer reads them, so those are not kept (a decoded position would
+ * read the last forward's, and nothing here resumes one). Only what a prompt read put there: a
+ * request that started from nothing or from the store saves, one that resumed the live state (with
+ * decoded positions) or a photo does not, so a request that takes a checkpoint computes what the
+ * same prompt read cold computes. It keeps two positions at least to read (a single one reads the
+ * keys published last, as a decoded one does). The engram history is the prompt's ids again.
+ * COLI_PREFIX_STORE=0 or COLI_KV_PREFIX=0 off; COLI_PREFIX_STORE_MB its budget;
+ * COLI_PREFIX_STORE_BLOCK the tokens a block (a multiple of every compression ratio). Off for a
+ * picture's prompt and for a read-out (logprobs). */
+#include "prefix_store.h"
+static ColiPrefixStore g_v41_ps;
+static int g_v41_ps_init;
+static int v41_ps_on(void) {
+    if (!g_v41_ps_init) {
+        const char *e = getenv("COLI_KV_PREFIX");
+        g_v41_ps_init = 1;
+        coli_ps_init_env(&g_v41_ps, e && *e == '0', compat_mem_available_gb() * 1024.0);
+    }
+    return g_v41_ps.on;
+}
+/* the store's budget, decided when the engine plans its RAM: a tier's host pool leaves it (ram_later) */
+static size_t v41_ps_plan(void) { v41_ps_on(); return g_v41_ps.on ? g_v41_ps.budget : 0; }
+/* the compressed rows and index keys, a row for `ratio` positions */
+static int v41_ps_parts(const Model *m, ColiPsPart *parts) {
+    const Cfg *c = &m->c; int n = 0;
+    for (int i = 0; i < c->n_layers; i++) {
+        const Layer *l = &m->L[i]; const int r = c->compress_ratio[i] > 0 ? c->compress_ratio[i] : 1;
+        if (!c->kv_source[i] || !l->ckv || !l->ikey) continue;
+        const int slots = c->max_positions / r;
+        parts[n++] = (ColiPsPart){l->ckv, (size_t)c->head_dim * sizeof(float), slots, 1, 0, r};
+        parts[n++] = (ColiPsPart){l->ikey, (size_t)c->index_head_dim * sizeof(float), slots, 1, 0, r};
+    }
+    return n;
+}
+typedef struct {
+    int n_layers, window, pos, pub_layer;
+    float **win, **cs_kv, **cs_score; int **win_pos;
+} V41PsState;
+static void v41_ps_state_free(void *v) {
+    V41PsState *x = (V41PsState *)v;
+    if (!x) return;
+    for (int i = 0; i < x->n_layers; i++) {
+        if (x->win) free(x->win[i]);
+        if (x->win_pos) free(x->win_pos[i]);
+        if (x->cs_kv) free(x->cs_kv[i]);
+        if (x->cs_score) free(x->cs_score[i]);
+    }
+    free(x->win); free(x->win_pos); free(x->cs_kv); free(x->cs_score); free(x);
+}
+/* a checkpoint's state: the host's, which every chain leaves canonical after a forward */
+static V41PsState *v41_ps_state_save(const Model *m, size_t *bytes) {
+    const Cfg *c = &m->c; const int L = c->n_layers, W = c->window, hd = c->head_dim;
+    V41PsState *x = (V41PsState *)calloc(1, sizeof *x);
+    if (!x) return NULL;
+    x->n_layers = L; x->window = W; x->pos = m->pos;
+    x->pub_layer = m->published_index_k ? m->published_index_layer : -1;
+    int ok = (x->win = (float **)calloc((size_t)L, sizeof(float *))) && (x->win_pos = (int **)calloc((size_t)L, sizeof(int *))) &&
+             (x->cs_kv = (float **)calloc((size_t)L, sizeof(float *))) && (x->cs_score = (float **)calloc((size_t)L, sizeof(float *)));
+    *bytes = sizeof *x;
+    for (int i = 0; ok && i < L; i++) {
+        const Layer *l = &m->L[i]; const int r = c->compress_ratio[i];
+        const size_t wb = (size_t)W * hd * sizeof(float);
+        ok = (x->win[i] = (float *)malloc(wb)) && (x->win_pos[i] = (int *)malloc((size_t)W * sizeof(int)));
+        if (!ok) break;
+        memcpy(x->win[i], l->window, wb); memcpy(x->win_pos[i], l->window_pos, (size_t)W * sizeof(int));
+        *bytes += wb + (size_t)W * sizeof(int);
+        if (c->kv_source[i] && r > 1) {
+            const size_t cb = (size_t)r * hd * sizeof(float);
+            ok = (x->cs_kv[i] = (float *)malloc(cb)) && (x->cs_score[i] = (float *)malloc(cb));
+            if (!ok) break;
+            memcpy(x->cs_kv[i], l->cstate_kv, cb); memcpy(x->cs_score[i], l->cstate_score, cb);
+            *bytes += 2 * cb;
+        }
+    }
+    if (!ok) { v41_ps_state_free(x); return NULL; }
+    return x;
+}
+/* ids[0, P) as the Model holds them now, with its state at P */
+static void v41_ps_save(Model *m, const int *ids, int P) {
+    if (!v41_ps_on() || P < g_v41_ps.B || m->kvp.tainted || m->pos != P) return;
+    ColiPsPart *parts = (ColiPsPart *)malloc((size_t)2 * m->c.n_layers * sizeof *parts + 1);
+    if (!parts) return;
+    int np = v41_ps_parts(m, parts);
+    size_t sb = 0;
+    V41PsState *st = v41_ps_state_save(m, &sb);
+    if (st) coli_ps_save(&g_v41_ps, ids, P, parts, np, st, sb, v41_ps_state_free, compat_mem_available_gb() * 1024.0);
+    free(parts);
+}
+/* The deepest prefix the store holds of ids[0, np), two positions short of its end at most, when
+ * it reaches past `held` positions: its rows and state put back, the record and the chains told.
+ * The positions now held; 0 when nothing. */
+static int v41_ps_take(Model *m, const int *ids, int np, int held) {
+    if (!v41_ps_on() || np < 3) return 0;
+    const Cfg *c = &m->c;
+    ColiPsPart *parts = (ColiPsPart *)malloc((size_t)2 * c->n_layers * sizeof *parts + 1);
+    if (!parts) return 0;
+    int nparts = v41_ps_parts(m, parts);
+    if (!coli_ps_layout(&g_v41_ps, parts, nparts)) { free(parts); return 0; }
+    ColiPsHit h;
+    int P = coli_ps_lookup(&g_v41_ps, ids, np, np - 2, 1, &h);
+    const V41PsState *x = P > 0 && h.ck >= 0 ? (const V41PsState *)g_v41_ps.ck[h.ck].state : NULL;
+    if (P <= held + coli_ps_min_gain(&g_v41_ps) || !x || x->n_layers != c->n_layers || x->window != c->window || x->pos != P ||
+        !coli_ps_parts_hold(parts, nparts, P)) { coli_ps_hit_free(&h); free(parts); return 0; }
+    coli_ps_load(&g_v41_ps, &h, parts, nparts);
+    free(parts);
+    const int W = c->window, hd = c->head_dim;
+    for (int i = 0; i < c->n_layers; i++) {
+        Layer *l = &m->L[i]; const int r = c->compress_ratio[i];
+        memcpy(l->window, x->win[i], (size_t)W * hd * sizeof(float));
+        memcpy(l->window_pos, x->win_pos[i], (size_t)W * sizeof(int));
+        if (c->kv_source[i] && r > 1 && x->cs_kv[i]) {
+            memcpy(l->cstate_kv, x->cs_kv[i], (size_t)r * hd * sizeof(float));
+            memcpy(l->cstate_score, x->cs_score[i], (size_t)r * hd * sizeof(float));
+        }
+    }
+    m->published_index_k = x->pub_layer >= 0 ? m->L[x->pub_layer].ikey : NULL;
+    m->published_index_layer = x->pub_layer >= 0 ? x->pub_layer : m->published_index_layer;
+    m->shared_topk_rows = m->shared_topk_width = 0;   /* as model_reset_rows: the prompt's rows publish their own */
+    free(m->candidates);   /* ... and the candidate blocks are dropped, not kept: the state put back is the
+                            * store's positions, whose rows publish their own before any layer reads them */
+    m->candidates = NULL;
+    m->candidate_topk = m->candidate_width = m->candidate_rows = 0;
+    m->engram.history_len = 0;
+    if (m->engram.active) engram_push(&m->engram, ids, P, NULL);   /* the history is the ids' */
+    m->pos = P;
+    kv_prefix_clear(&m->kvp);
+    kv_prefix_record(&m->kvp, ids, 0, P);
+#ifdef COLI_VULKAN
+    v41c_reset(m);   /* the host's rows and state are the conversation's: the mirrors go up again */
+#endif
+#ifdef COLI_CUDA
+    v41u_lower(m, 0);
+#endif
+    if (getenv("COLI_PREFIX_LOG")) {
+        fprintf(stderr, "[PREFIX] %d of %d prompt tokens from the store (%d blocks of %d and a checkpoint; the slot held %d)\n",
+                P, np, h.depth, g_v41_ps.B, held);
+        fflush(stderr);
+    }
+    coli_ps_hit_free(&h);
+    return P;
+}
+/* where a prompt read from `from` keeps checkpoints (coli_ps_marks): where its messages start */
+static int v41_ps_marks(const Tok *T, const int *ids, int np, int from, int *marks) {
+    static int opens[3], nopen = -1;
+    if (nopen < 0) {
+        static const char *names[] = {"<\xef\xbd\x9cUser\xef\xbd\x9c>", "<\xef\xbd\x9c" "Assistant\xef\xbd\x9c>", "<\xef\xbd\x9cSystem\xef\xbd\x9c>"};
+        nopen = 0;
+        for (size_t o = 0; o < sizeof names / sizeof *names; o++)
+            for (int k = 0; k < T->nsp; k++)
+                if (T->sp[k].len == (int)strlen(names[o]) && !memcmp(T->sp[k].str, names[o], (size_t)T->sp[k].len)) { opens[nopen++] = T->sp[k].id; break; }
+    }
+    if (!nopen || !v41_ps_on()) return 0;
+    return coli_ps_marks(ids, np, from, g_v41_ps.B, opens, nopen, marks);
+}
 
 static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int *ids, float *logits,
                            float **pending_image, int *pending_h, int *pending_w, V41Req *rq, int lone) {
+#ifdef COLI_VULKAN
+    v41c_retry(m);   /* a chain that stopped with the device alive comes back (vkc_chain_retry) */
+#endif
     Cfg *c = &m->c;
     double turn_started = now_s();
     double disk0 = m->t_disk, expert0 = m->t_expert, attn0 = m->t_attn, engram0 = m->t_engram;
@@ -5312,12 +6653,15 @@ static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int 
                  n_prompt, cmd->max_tokens, c->max_positions);
         coli_serve_write_error(stdout, cmd->id,
                                n_prompt < 1 ? "EMPTY_PROMPT" : message);
+        free(*pending_image); *pending_image = NULL;   /* refused with its SUBMIT, not the next request's */
         coli_serve_command_dispose(cmd); return 0;
     }
     if (cmd->max_tokens > budget)
         fprintf(stderr, "[serve] max_tokens %d clamped to %d (context %d - prompt %d); "
                         "raise CTX for longer answers\n",
                 cmd->max_tokens, budget, c->max_positions, n_prompt);
+    if (lone) v41_park_decide(m, ids, n_prompt, cmd->max_tokens, *pending_image != NULL);   /* back, kept or dropped */
+    else if (g_v41_park.on) v41_park_decide(m, ids, n_prompt, cmd->max_tokens, 1);
     /* Decided BEFORE the reset, because the reset is what it decides about.
      * A chat client resends the whole transcript every turn; if this prompt
      * begins with the ids the state was built from, that state already IS
@@ -5352,7 +6696,17 @@ static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int 
             ps = coli_pin_best(&g_pins, ids, n_prompt);
         }
     }
-    if (getenv("COLI_PREFIX_LOG")) {
+    /* the prompt the store holds further than the slot does: another conversation's on the same
+     * system prompt, this one's last turn (v41_ps_take). A request whose state is what its prompt
+     * read put there, from nothing or from the store, keeps what it reads (ps_keep). */
+    const int had_image = *pending_image != NULL;
+    int ps_from = 0;
+    if (cmd->logprobs == 0 && !had_image) {
+        int got = v41_ps_take(m, ids, n_prompt, reuse);
+        if (got) { reuse = got; ps_from = 1; g_pin_use_logit = 0; g_pin_logit = NULL; }
+    }
+    const int ps_keep = (ps_from || !reuse) && cmd->logprobs == 0 && !had_image;
+    if (getenv("COLI_PREFIX_LOG") && !ps_from) {
         if (reuse)
             fprintf(stderr, "[PREFIX] reusing %d of %d prompt tokens (%.0f%%)\n",
                     reuse, n_prompt, 100.0 * reuse / n_prompt);
@@ -5366,9 +6720,10 @@ static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int 
     }
     if (!reuse && getenv("COLI_PREFIX_LOG")) { g_v41_log_tok = tokenizer; kv_prefix_miss_log(&m->kvp, ids, n_prompt, v41_decode_one); }
     if (!reuse) {
-        /* a short request keeps the conversation (v41_unpark): only the rows it reaches start over */
+        /* a short request keeps the conversation (v41_park_decide): only the rows it reaches start
+         * over, the rows kept apart when the conversation stays parked from the last request */
         int parked = lone && !(*pending_image) ? v41_park(m, n_prompt, cmd->max_tokens) : 0;
-        model_reset_rows(m, parked ? parked : -1);
+        model_reset_rows(m, parked ? parked : g_v41_park.on ? g_v41_park.n : -1);
     }
     coli_serve_write_accept(stdout, cmd->id, n_prompt);
     float *aligned = NULL;
@@ -5429,9 +6784,20 @@ static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int 
     ColiPromptBreak brk = { .poll = v41_prompt_poll, .id = cmd->id };
     if (!echoed) {
         if (lone) g_coli_prompt_break = &brk;
-        forward_with_image(m, ids + reuse, n_prompt - reuse, logits, aligned,
-                           image_at, image_h, image_w, image_mask);
+        int at = reuse;
+        if (ps_keep) {   /* the prompt in pieces where its messages start, each kept for later requests */
+            int marks[2], nm = v41_ps_marks(tokenizer, ids, n_prompt, reuse, marks);
+            for (int k = 0; k < nm && !brk.control; k++) {
+                forward_with_image(m, ids + at, marks[k] - at, logits, NULL, -1, 0, 0, NULL);
+                at = marks[k];
+                if (!brk.control) v41_ps_save(m, ids, at);
+            }
+        }
+        if (!brk.control)
+            forward_with_image(m, ids + at, n_prompt - at, logits, aligned,
+                               image_at, image_h, image_w, image_mask);
         g_coli_prompt_break = NULL;
+        if (ps_keep && !brk.control) v41_ps_save(m, ids, n_prompt);   /* and where it ends */
     }
     free(aligned); free(image_mask);
     if (brk.control) {
@@ -5443,7 +6809,7 @@ static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int 
         if (brk.control == 1) coli_serve_write_error(stdout, cmd->id, "CANCELLED");
         else {
             ColiServeDone done = { 0, 0.0, 0.0, rss_gb(), n_prompt, 0 };
-            coli_serve_write_done(stdout, cmd->id, &done);
+            coli_serve_write_done_cached(stdout, cmd->id, &done, reuse);
         }
         fflush(stdout);
         coli_serve_command_dispose(cmd);
@@ -5457,8 +6823,9 @@ static int v41_serve_start(Model *m, Tok *tokenizer, ColiServeCommand *cmd, int 
         }
     }
     rq->turn_started = turn_started; rq->disk0 = disk0; rq->expert0 = expert0; rq->attn0 = attn0;
+    rq->decode_started = now_s();
     rq->engram0 = engram0; rq->forwards0 = forwards0; rq->hits0 = hits0; rq->miss0 = miss0;
-    rq->ebytes0 = ebytes0; rq->n_prompt = n_prompt; rq->budget = budget;
+    rq->ebytes0 = ebytes0; rq->n_prompt = n_prompt; rq->cached_tokens = reuse; rq->budget = budget;
     memcpy(rq->mir_bytes0, mir_bytes0, sizeof mir_bytes0); memcpy(rq->mir_reads0, mir_reads0, sizeof mir_reads0);
     return 1;
 }
@@ -5482,14 +6849,15 @@ static void v41_mux_finish(Model *m, V41MuxReq *r) {
     r->active = 0;
     if (r->cancel) { coli_serve_write_error(stdout, r->id, "CANCELLED"); return; }
     if (r->stop) r->limited = 0;
-    double wall = now_s() - r->rq.turn_started;
+    double t1 = now_s(), wall = t1 - r->rq.turn_started, decode = t1 - r->rq.decode_started;
     uint64_t turn_hits = m->hits - r->rq.hits0, turn_miss = m->miss - r->rq.miss0;
     ColiServeDone done = {
-        r->emitted, wall > 0 ? r->emitted / wall : 0.0,
+        r->emitted, decode > 0 ? r->emitted / decode : 0.0,
         (turn_hits + turn_miss) ? 100.0 * turn_hits / (double)(turn_hits + turn_miss) : 0.0,
         rss_gb(), r->rq.n_prompt, r->limited,
     };
-    coli_serve_write_done(stdout, r->id, &done);
+    coli_serve_write_done_cached(stdout, r->id, &done, r->rq.cached_tokens);
+    ph_report(r->emitted);
     serve_line("PROF %.3f %d %d %.3f %.3f %.3f %.3f %.3f %llu\n", wall, r->rq.n_prompt, r->emitted,
                m->t_disk - r->rq.disk0, 0.0, m->t_expert - r->rq.expert0, m->t_attn - r->rq.attn0,
                m->t_engram - r->rq.engram0, (unsigned long long)(m->forwards - r->rq.forwards0));
@@ -5542,7 +6910,10 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *snap) {
             if (result == COLI_SERVE_READ_EOF || result == COLI_SERVE_READ_BAD_FRAME) input_eof = 1;
             else if (result == COLI_SERVE_READ_NOMEM) { coli_serve_write_error(stdout, command.id, "out of memory"); input_eof = 1; }
             else if (result == COLI_SERVE_READ_BAD_REQUEST) {
-                if (command.kind == COLI_SERVE_COMMAND_SUBMIT) coli_serve_write_error(stdout, command.id, "bad submit header");
+                if (command.kind == COLI_SERVE_COMMAND_SUBMIT) {
+                    coli_serve_write_error(stdout, command.id, "bad submit header");
+                    free(pending_image); pending_image = NULL;
+                }
                 coli_serve_command_dispose(&command);
             } else if (command.kind == COLI_SERVE_COMMAND_IMAGE) {
                 int patch_in = 3 * c->vision_patch * c->vision_patch;
@@ -5569,6 +6940,7 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *snap) {
                 coli_serve_command_dispose(&command);
             } else if (command.slot < 0 || command.slot >= n || rq[command.slot].active) {
                 coli_serve_write_error(stdout, command.id, command.slot < 0 || command.slot >= n ? "invalid cache slot" : "SLOT_BUSY");
+                free(pending_image); pending_image = NULL;
                 coli_serve_command_dispose(&command);
             } else {
                 V41MuxReq *t = &rq[command.slot];
@@ -5592,7 +6964,13 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *snap) {
             slots[S] = i; tok[S] = tk; S++;
         }
         if (S) {
-            forward_rows(m, slots, tok, S, lo);
+            int lone = 0;
+#ifdef COLI_VULKAN
+            lone = g_vk_chain != 0;   /* the dense chain: a lone decode step of each conversation in turn, each on its place */
+#endif
+            if (lone)
+                for (int s = 0; s < S; s++) { v41_mux_bind(m, slots[s]); forward(m, tok + s, 1, lo + (size_t)s * V); }
+            else forward_rows(m, slots, tok, S, lo);
             steps++; nrows += (unsigned long long)S;
             for (int s = 0; s < S; s++) memcpy(rq[slots[s]].logits, lo + (size_t)s * V, (size_t)V * sizeof(float));
         }
@@ -5600,15 +6978,18 @@ static void serve_mux(Model *m, Tok *tokenizer, const char *snap) {
     }
     fprintf(stderr, "[v41] KV_SLOTS=%d: %llu decode steps, %llu rows (%.2f a step)\n", n, steps, nrows,
             steps ? (double)nrows / (double)steps : 0.0);
+#ifdef COLI_VULKAN
+    v41c_places_report();
+#endif
     v41_mux_bind(m, 0);
     for (int i = 0; i < n; i++) free(rq[i].logits);
     free(rq); free(slots); free(tok); free(lo); free(ids); free(pending_image);
 }
 
 static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
-    if (g_v41_mux_slots > 1) { serve_mux(m, tokenizer, snap); return; }
+    coli_serve_stdio_init();   /* before the mux too: a buffered stdin hides a second command in the pipe (#3424) */
+    if (g_v41_mux_slots > 1) { serve_mux(m, tokenizer, snap); coli_ps_report(&g_v41_ps); return; }
     Cfg *c = &m->c;
-    coli_serve_stdio_init();
     int eos_ids[8];
     int n_eos = serve_eos(m, snap, eos_ids, 8);
     /* CAPS between READY and STAT: the gateway reads it in the handshake, so it
@@ -5625,13 +7006,18 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
 
     for (;;) {
         ColiServeCommand command;
+#ifdef COLI_VULKAN
+        vkc_restart_if_lost("deepseek_v41");   /* a device lost for real: a fresh engine (the gateway) */
+#endif
         ColiServeReadResult result = coli_serve_read_command(stdin, &v41_wire, &command);
         if (result == COLI_SERVE_READ_EOF || result == COLI_SERVE_READ_BAD_FRAME) break;
         if (result == COLI_SERVE_READ_NOMEM) {
             coli_serve_write_error(stdout, command.id, "out of memory"); break; }
         if (result == COLI_SERVE_READ_BAD_REQUEST) {
-            if (command.kind == COLI_SERVE_COMMAND_SUBMIT)
+            if (command.kind == COLI_SERVE_COMMAND_SUBMIT) {
                 coli_serve_write_error(stdout, command.id, "bad submit header");
+                free(pending_image); pending_image = NULL;
+            }
             coli_serve_command_dispose(&command);
             continue;
         }
@@ -5666,7 +7052,6 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
             continue;
         }
         V41Req rq;
-        v41_unpark(m);   /* a conversation the last request parked: back first */
         if (!v41_serve_start(m, tokenizer, &command, ids, logits, &pending_image, &pending_h, &pending_w, &rq, 1)) continue;
         double turn_started = rq.turn_started;
         double disk0 = rq.disk0, expert0 = rq.expert0, attn0 = rq.attn0, engram0 = rq.engram0;
@@ -5787,12 +7172,13 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
             for (int t = 0; t < m->engram.n_layers; t++) {
                 EngramTable *tab = &m->engram.table[t];
                 uint64_t total = tab->hits + tab->misses;
+                uint64_t rows_read = tab->misses + tab->staged;   /* the gather's and the stager's */
                 fprintf(stderr, "[v41] engram table %d (layer %d): %llu lookups, "
                                 "%.0f%% cache hits, %llu rows read (%.1f MB)\n",
                         t, m->engram.layer_of[t], (unsigned long long)total,
                         total ? 100.0 * (double)tab->hits / (double)total : 0.0,
-                        (unsigned long long)tab->misses,
-                        tab->misses * (double)(m->engram.head_dim + m->engram.head_dim / 32) / 1e6);
+                        (unsigned long long)rows_read,
+                        rows_read * (double)(m->engram.head_dim + m->engram.head_dim / 32) / 1e6);
             }
         }
         if (stats) {
@@ -5813,6 +7199,11 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
              * that was registered but never read from would look like a win in
              * every number except the one that matters. */
             if (turn_bytes) mirror_report(mir_bytes0, mir_reads0);
+            if (g_pf_on == 1 && g_pf.read)
+                fprintf(stderr, "[v41] prefetch: %llu experts guessed off the caches, %llu read ahead, "
+                                "%llu of them routed (%.1f%%)\n",
+                        (unsigned long long)g_pf.guessed, (unsigned long long)g_pf.read,
+                        (unsigned long long)g_pf.used, 100.0 * g_pf.used / g_pf.read);
         }
         if (stats && m->spec.active && m->spec.written > written0) {
             fprintf(stderr, "[v41] DSpark: %llu of %llu drafts accepted this turn (%llu written)\n",
@@ -5831,14 +7222,15 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
             coli_serve_command_dispose(&command);
             continue;
         }
-        double wall = now_s() - turn_started;
+        double t1 = now_s(), wall = t1 - turn_started, decode = t1 - rq.decode_started;
         uint64_t turn_hits = m->hits - hits0, turn_miss = m->miss - miss0;
         ColiServeDone done = {
-            emitted, wall > 0 ? emitted / wall : 0.0,
+            emitted, decode > 0 ? emitted / decode : 0.0,
             (turn_hits + turn_miss) ? 100.0 * turn_hits / (double)(turn_hits + turn_miss) : 0.0,
             rss_gb(), n_prompt, limited,
         };
-        coli_serve_write_done(stdout, command.id, &done);
+        coli_serve_write_done_cached(stdout, command.id, &done, rq.cached_tokens);
+        ph_report(emitted);
         serve_line("PROF %.3f %d %d %.3f %.3f %.3f %.3f %.3f %llu\n", wall, n_prompt, emitted,
                    m->t_disk - disk0, 0.0, m->t_expert - expert0, m->t_attn - attn0,
                    m->t_engram - engram0, (unsigned long long)(m->forwards - forwards0));
@@ -5852,6 +7244,7 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
         serve_emap(m);
         coli_serve_command_dispose(&command);
     }
+    coli_ps_report(&g_v41_ps);
     free(ids); free(logits);
 }
 
@@ -5940,8 +7333,20 @@ static int v41_tier_block_elems(int fmt) {
 }
 #ifdef COLI_CUDA
 /* a GGUF's dense matrices as the CUDA device would hold them (cu_dense.h): the head and the layers' */
-static size_t v41_cu_w8(const W8 *w) { return w->gx ? cud_bytes(100 + w->gt, w->O, w->I, 0) : 0; }
-static size_t v41_cu_wb(const WB *w) { return w->gx ? cud_bytes(100 + w->gt, w->O, w->I, 0) : 0; }
+/* a float matrix (a GGUF's F32, F16 or BF16 tensor, or the bf16 rows the loader keeps of one) the
+ * CUDA chain's, as f32 rows (deepseek_v41_cuchain.h, cu_dense.h's cud_tensor); COLI_CUDA_CHAIN=0: none */
+static size_t v41_cu_float(int O, int I) {
+    const char *e = getenv("COLI_CUDA_CHAIN");
+    return e && *e == '0' ? 0 : (size_t)O * I * 4;
+}
+static size_t v41_cu_w8(const W8 *w) {
+    if (!w->gx) return 0;
+    return cud_float(100 + w->gt) ? v41_cu_float(w->O, w->I) : cud_bytes(100 + w->gt, w->O, w->I, 0);
+}
+static size_t v41_cu_wb(const WB *w) {
+    if (w->gx) return cud_float(100 + w->gt) ? v41_cu_float(w->O, w->I) : cud_bytes(100 + w->gt, w->O, w->I, 0);
+    return w->w ? v41_cu_float(w->O, w->I) : 0;
+}
 static size_t v41_cu_dense_bytes(const Model *m) {
     size_t b = v41_cu_wb(&m->head);
     for (int i = 0; i < m->c.n_layers; i++) {
@@ -5954,6 +7359,44 @@ static size_t v41_cu_dense_bytes(const Model *m) {
     return b;
 }
 #endif
+/* what a prompt's chain allocates on the tier's device: the CUDA chain's at most where it can run
+ * (v41u_wanted: a GGUF on the CUDA tier, its dense matrices on the device, COLI_CUDA_CHAIN not 0);
+ * the tier leaves it. None where cu_dense.h kept the dense part on the CPU: the chain never runs
+ * then, and its plan (8.47 GiB at 262144 positions of V4.1-Flash) was a hole in a 16 GB card the
+ * routed experts could have had. Called after cud_open (v41's CUDA start), so g_cud.on is known.
+ * Nor where the plan and the dense part leave the tier less than 1 GiB of the device's free memory
+ * (less its reserve, COLI_VK_TIER_RESERVE_GB, as the tier counts it): the tier found no room and left
+ * every routed expert on the CPU, which also dropped the dense part (V4.1-Flash IQ2_M on a 16 GB card
+ * with COLI_CUDA_DENSE_GB=8 at --ctx 262144: 1.9 tok/s, against 6.5 with the chain off). The chain is
+ * declined then (the CPU reads a prompt's layers); a smaller --ctx keeps it */
+static size_t v41_tier_chain_bytes(Model *m) {
+#ifdef COLI_CUDA
+    if (xt_cuda() && v41u_wanted(m) && !v41_vk_trunk()) {   /* the Vulkan chain holds the trunk: no CUDA chain to plan (#2955) */
+        const size_t plan = v41u_plan_bytes(m, m->c.max_positions);
+        const double GiB = 1073741824.0;
+        size_t free_b = 0, total = 0;
+        if (coli_cuda_mem_info(g_cud.dev, &free_b, &total)) {
+            const char *r = getenv("COLI_VK_TIER_RESERVE_GB");
+            const double room = (double)free_b - (r && *r ? atof(r) : 1.0) * GiB - (double)g_v41_cud - (double)plan;
+            if (room < GiB) {
+                fprintf(stderr, "[CUDA] deepseek_v41 chain: its plan for %d positions (%.2f GiB) and the dense part (%.2f GiB) "
+                                "would leave the routed experts %.2f GiB of the device: the CPU reads a prompt's layers "
+                                "(a smaller --ctx keeps the chain)\n",
+                        m->c.max_positions, plan / GiB, g_v41_cud / GiB, room / GiB);
+                g_v41u_off = 1;
+                return 0;
+            }
+        }
+        return plan;
+    }
+#endif
+#ifdef COLI_VULKAN
+    /* KV_SLOTS > 1: the dense chain's places past its own, on the card whichever tier holds the experts */
+    if (!xt_cuda() || v41_vk_trunk()) return v41c_places_plan_bytes(m);
+#endif
+    (void)m;
+    return 0;
+}
 static size_t v41_tier_dense_bytes(Model *m) {
 #ifdef COLI_CUDA
     if (xt_cuda()) return g_v41_cud;
@@ -5981,6 +7424,7 @@ static int vk_in_ram(void *ctx, int layer, int e) {
  * ram_given): fewer slots a layer, top-k at least (COLI_VK_TIER_HOST_GB sizes the pool
  * instead, and the cache keeps its size); the windows of the slots past it go. */
 static size_t g_v41_vk_slot_bytes;
+static int g_v41_cache_floor;   /* V41_CACHE_FLOOR's slots a layer (the tier's ram_floor) */
 static void vk_ram_given(void *ctx, size_t bytes) {
     Model *m = ctx;
     const Cfg *c = &m->c;
@@ -5993,6 +7437,7 @@ static void vk_ram_given(void *ctx, size_t bytes) {
         LCache *lc = &m->cache[i];
         if (!lc->slot) continue;
         int cap = lc->cap - cut;
+        if (cap < g_v41_cache_floor) cap = g_v41_cache_floor;
         if (cap < c->n_activated) cap = c->n_activated;
         if (cap < lc->n) cap = lc->n;   /* slots filled already stay */
         if (cap > lc->cap) cap = lc->cap;
@@ -6112,6 +7557,19 @@ static void vk_tier_start(Model *m, const char *snap, int cap) {
     const char *tm = getenv("COLI_VK_TIER_MTP");
     int want_mtp = tm && *tm ? *tm != '0' : !v41_tier_shares_ram();
     int stages = want_mtp && m->spec.active && c->spec_routed <= c->n_routed && c->spec_activated <= MOE_TOPK_MAX ? c->n_mtp : 0;
+    /* V41_CACHE_FLOOR (16): the RAM cache slots a layer the host pool leaves (at least top-k, at most the cache's). Its least
+     * had been top-k, 6: on an i5-13500 with 64 GB the pool took 41.8 GiB and the cache kept 6 slots a layer, the CPU's experts
+     * read from the disk over and over; 16 (the pool 38 GiB) gave six 256-token answers 9.70-9.74 tok/s against 9.11-9.17
+     * (t184, in turns). */
+    int floor_slots = c->n_activated;
+    {
+        const char *fe = getenv("V41_CACHE_FLOOR");
+        const int want_floor = fe && *fe ? atoi(fe) : xt_cuda() ? 16 : 0;   /* measured on the CUDA tier; the Vulkan one keeps top-k */
+        if (want_floor > floor_slots) floor_slots = want_floor;
+        if (floor_slots > cap) floor_slots = cap;
+        if (floor_slots < c->n_activated) floor_slots = c->n_activated;
+    }
+    g_v41_cache_floor = floor_slots;
     VktConfig vc = {.engine = "deepseek_v41", .layers = c->n_layers, .experts = c->n_routed,
                     .hidden = c->dim, .inter = c->moe_inter, .topk = c->n_activated,
                     .gate_up = gu, .down = dn, .layer_gate_up = lgu, .layer_down = ldn,
@@ -6119,9 +7577,9 @@ static void vk_tier_start(Model *m, const char *snap, int cap) {
                     .extra_layers = stages, .extra_gate_up = f, .extra_down = f,
                     .max_rows = MOE_ROW_CHUNK * c->n_activated,
                     .ram_reserve = expert * (size_t)cap * (size_t)c->n_layers,
-                    .ram_floor = expert * (size_t)c->n_activated * (size_t)c->n_layers, .ram_given = vk_ram_given,
-                    .ram_later = v41_state_later(m),
-                    .dense_bytes = v41_tier_dense_bytes(m), .in_ram = vk_in_ram, .ram_ctx = m,
+                    .ram_floor = expert * (size_t)floor_slots * (size_t)c->n_layers, .ram_given = vk_ram_given,
+                    .ram_later = v41_state_later(m) + v41_ps_plan(),
+                    .dense_bytes = v41_tier_dense_bytes(m), .chain_bytes = v41_tier_chain_bytes(m), .in_ram = vk_in_ram, .ram_ctx = m,
                     .load = vk_load, .release = vk_unhold, .load_ctx = m, .load_batch = vk_load_batch};
     rt_init("deepseek_v41", c->n_layers, c->n_routed);
     rt_drop_row(c->n_layers);   /* no MTP row: the history is the backbone's */
@@ -6201,7 +7659,43 @@ static int v41_gguf_report(Model *m, const char *snap) {
     return 0;
 }
 
+#ifdef COLI_CUDA
+/* The routed experts on the CUDA tier (cu_tier.h through xtier.h); a GGUF's dense matrices go
+ * there too as far as their budget goes (cu_dense.h), unless the Vulkan chain holds the trunk:
+ * then every forward runs there, so the CUDA side keeps no dense copies and the tier no room
+ * for the CUDA chain (v41_tier_chain_bytes). Returns 1 when the tier is on. */
+static int v41_cu_tier_open(Model *m, const char *snap, int cap) {
+    static int tried;
+    if (tried) return xt_cuda() && cut_ready();
+    tried = 1;
+    int dev = 0;
+    if (!coli_cuda_init(&dev, 1)) {
+        fprintf(stderr, "[CUDA] deepseek_v41: no CUDA device, the routed experts stay on the CPU\n");
+        return 0;
+    }
+    g_v41_cu = 1;
+    xt_use_cuda(1);
+    g_v41_cud = cud_open("deepseek_v41", coli_cuda_device_at(0), v41_vk_trunk() ? 0 : v41_cu_dense_bytes(m));
+    vk_tier_start(m, snap, cap);
+    if (!cut_ready()) { xt_use_cuda(0); g_v41_cu = 0; g_cud.on = 0; return 0; }
+    return 1;
+}
+#endif
+/* A build with both backends, CUDA asked for (COLI_CUDA=1), a GGUF: the Vulkan device runs the
+ * dense chain and the routed experts stay on Vulkan's tier. V41_TIER=cuda puts them on the CUDA
+ * tier on the same card instead; a CUDA tier that does not start leaves them on Vulkan's. */
+static int v41_experts_on_cuda(const Model *m) {
+#if defined(COLI_CUDA) && defined(COLI_VULKAN)
+    const char *cu = getenv("COLI_CUDA"), *t = getenv("V41_TIER");
+    return m->gguf && cu && atoi(cu) && t && !strcmp(t, "cuda") && cut_wanted() && m->c.n_routed > 0;
+#else
+    (void)m;
+    return 0;
+#endif
+}
+
 int main(int argc, char **argv) {
+    coli_env_sycl_aliases();   /* a SYCL build: COLI_SYCL<x> is read as COLI_CUDA<x>; first, before the OpenMP re-exec */
 #if defined(COLI_CUDA) && defined(COLI_VULKAN)
     {   /* A build with both backends runs on Vulkan, the same card, when CUDA was asked for
          * (COLI_CUDA=1) and COLI_VULKAN was not set: the dense chain runs a layer's work on the card in one
@@ -6211,10 +7705,42 @@ int main(int argc, char **argv) {
         if (cu && atoi(cu) && !(vk && *vk)) {
             setenv("COLI_VULKAN", "1", 1);
             fprintf(stderr, "[CUDA] deepseek_v41: a build with Vulkan runs on it, the same card, its dense chain and expert tier "
-                            "(COLI_VULKAN=0 keeps the CUDA tier)\n");
+                            "(V41_TIER=cuda: a GGUF's routed experts on the CUDA tier; COLI_VULKAN=0 keeps the CUDA tier)\n");
         }
     }
 #endif
+#if defined(_OPENMP) && defined(__linux__)
+    /* Bind the team, one thread to a core packed from the first (OMP_PROC_BIND=close,
+     * OMP_PLACES=cores), as colibri and inkling do. Unbound, the scheduler moves the team's
+     * threads onto a hybrid CPU's efficiency cores, and the team waits at every barrier for the
+     * slowest of them. libgomp reads these when it loads, so the process runs itself again
+     * once with them set. An OMP_PROC_BIND or OMP_PLACES the user set wins (setenv's 0);
+     * COLI_NO_OMP_TUNE=1 leaves the team unbound. Not OMP_WAIT_POLICY=active: a spinning team
+     * measured slower here, beside the GPU's threads. */
+    if (!getenv("COLI_OMP_TUNED") && !getenv("COLI_NO_OMP_TUNE") && argv && argv[0]) {
+        setenv("OMP_PROC_BIND", "close", 0);
+        { char places[4096];   /* a place per core, the performance cores first (coli_omp_places) */
+          setenv("OMP_PLACES", coli_omp_places(places, sizeof places), 0); }
+        setenv("COLI_OMP_TUNED", "1", 1);
+#ifdef CPU_SETSIZE
+        {   /* #471: a user's OMP_PROC_BIND already bound this thread to one place; the new image
+             * would inherit that mask and put its whole team there */
+            cpu_set_t all; CPU_ZERO(&all);
+            long n = sysconf(_SC_NPROCESSORS_ONLN);
+            if (n > CPU_SETSIZE) n = CPU_SETSIZE;
+            for (long i = 0; i < n; i++) CPU_SET((int)i, &all);
+            if (sched_setaffinity(0, sizeof all, &all) != 0) perror("[OMP] deepseek_v41: sched_setaffinity before the re-exec (continuing)");
+        }
+#endif
+        char self[4096];   /* the binary's own path, so the process keeps its name */
+        ssize_t k = readlink("/proc/self/exe", self, sizeof self - 1);
+        if (k > 0) { self[k] = 0; execv(self, argv); }
+        execv("/proc/self/exe", argv);
+        perror("[OMP] deepseek_v41: execv self-reexec failed, the team runs unbound");
+    }
+#endif
+    coli_env_check(CE_DSV41, "deepseek-v41");
+    coli_env_dump(CE_DSV41, "deepseek-v41");
     /* Size the team to PHYSICAL cores before anything else touches the model.
      * This engine issues ~720 OpenMP regions per decoded token -- three per
      * expert application, 240 applications a token -- and every one of them is
@@ -6279,6 +7805,7 @@ int main(int argc, char **argv) {
      * The matrices go up on their first multiply (see vk_mul), from this thread. */
     if (!g_vk_opened) {          /* opened while the weights loaded when they may live on the device only */
         g_vk_thread = pthread_self();
+        coli_vk_window_trunk_first();   /* the trunk first here too (a GGUF's, or host copies kept): the window asked around it below */
         g_vk_ready = coli_vk_init_env_tier("deepseek_v41", vkt_wanted() && c->n_routed > 0);
         if (g_vk_ready) v41c_fit_now(&m);   /* how many layers the chain places, before any upload */
         const char *keep = getenv("COLI_VK_DENSE_HOST");
@@ -6292,27 +7819,21 @@ int main(int argc, char **argv) {
             ? "the embedding, the head, the router, norms and mixers, DSpark's stages, the vision tower; and matrices the device refused"
             : "the embedding, the head, the router, norms and mixers, DSpark's stages, the vision tower");
     v41c_start(&m);              /* COLI_VK_CHAIN: the trunk on the device, before the tier sizes itself */
+    coli_vk_window_trunk_ask();  /* trunk-first: the mapped-weights window asked around the trunk, before the tier sizes itself */
+#ifdef COLI_CUDA
+    if (g_vk_ready && v41_experts_on_cuda(&m) && v41_cu_tier_open(&m, snap, cap))
+        atexit(coli_vk_shutdown);   /* vk_tier_start registers it with Vulkan's tier; before the chain's, which goes first */
+    else
+#endif
     vk_tier_start(&m, snap, cap);
     v41c_atexit();               /* after the tier's: the chain goes before the device */
     if (g_vk_ready && !vkt_ready() && !coli_vk_dense())
         coli_vk_dense_decide("deepseek_v41", 0, 1);   /* no tier after all: the trunk to the device */
 #endif
 #ifdef COLI_CUDA
-    {   /* COLI_CUDA=1 with no Vulkan tier: the CUDA device opens for the routed experts, the same
-         * tier (cu_tier.h) holds them, and a GGUF's dense matrices go there too as far as their
-         * budget goes (cu_dense.h), which the tier leaves them */
+    {   /* COLI_CUDA=1 with no Vulkan tier: the CUDA device opens for the routed experts (v41_cu_tier_open) */
         const char *cu = getenv("COLI_CUDA");
-        int dev = 0;
-        if (cu && atoi(cu) && !vkt_ready() && c->n_routed > 0 && cut_wanted()) {
-            if (!coli_cuda_init(&dev, 1)) fprintf(stderr, "[CUDA] deepseek_v41: no CUDA device, the routed experts stay on the CPU\n");
-            else {
-                g_v41_cu = 1;
-                xt_use_cuda(1);
-                g_v41_cud = cud_open("deepseek_v41", coli_cuda_device_at(0), v41_cu_dense_bytes(&m));
-                vk_tier_start(&m, snap, cap);
-                if (!cut_ready()) { xt_use_cuda(0); g_v41_cu = 0; g_cud.on = 0; }
-            }
-        }
+        if (cu && atoi(cu) && !vkt_ready() && c->n_routed > 0 && cut_wanted()) v41_cu_tier_open(&m, snap, cap);
     }
 #endif
 
@@ -6502,7 +8023,7 @@ int main(int argc, char **argv) {
                             "%llu reads\n", t, m.engram.layer_of[t],
                     (long long)m.engram.table[t].rows,
                     (unsigned long long)m.engram.table[t].hits,
-                    (unsigned long long)m.engram.table[t].misses);
+                    (unsigned long long)(m.engram.table[t].misses + m.engram.table[t].staged));
     if (spec_checked)
         fprintf(stderr, "[v41] DSpark: checked %d draft round%s against the reference%s\n",
                 spec_checked, spec_checked == 1 ? "" : "s", spec_failed ? "  MISMATCH" : "");

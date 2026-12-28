@@ -3,7 +3,9 @@
 ## `coli serve`
 
 `coli serve` keeps one model process loaded and exposes a text-only
-OpenAI-compatible HTTP API. The gateway uses only the Python standard library;
+OpenAI-compatible HTTP API. (Clients that speak Ollama's API instead -- Open WebUI,
+the Ollama libraries -- get it from `coli gateway`, which sits in front of this
+server: [openwebui.md](openwebui.md).) The gateway uses only the Python standard library;
 inference still runs in the same dependency-free C engine.
 
 ```bash
@@ -89,6 +91,27 @@ sequences. The extension
 `enable_thinking: true` enables GLM-5.2's reasoning block; the standard
 `reasoning_effort` field also enables it unless set to `none`.
 
+The full GLM-5.3 also runs on the `colibri` engine and shares GLM-5.2's model
+architecture identifier. When its official `chat_template.jinja` (or that template
+inside `tokenizer_config.json`) is present, the gateway selects GLM-5.3's always-open
+reasoning contract: maximum effort by default; `enable_thinking: false` or
+`reasoning_effort: "none"` requests its minimum supported effort, Low, rather than
+closing a thinking block the model cannot disable. Reasoning remains separate
+from answer content. GLM-5.2's existing opt-in behavior is unchanged.
+
+The FP8 converter preserves `chat_template.jinja` alongside the tokenizer metadata.
+For an older converted GLM-5.3 folder missing that metadata, copy the template from
+the original checkpoint into the converted folder before restarting the gateway.
+The folder name alone does not select this contract; a folder without the template
+keeps the existing GLM behavior. This is separate from the GLM-5.3-Flash engine.
+
+The optional template check needs Jinja2 and the original checkpoint's template,
+not its weights:
+
+```sh
+python3 c/tests/glm53_chat_template_harness.py --full-model --template /path/to/GLM-5.3/chat_template.jinja
+```
+
 On Qwen3.6 the extension `preserve_thinking` is the official template's kwarg of
 the same name: past assistant turns keep their `<think>` block, with the
 `reasoning_content` the client sends back, empty when it sends none. It
@@ -101,16 +124,35 @@ either way, and the template's default applies; a client that sends
 `reasoning_content` back can set `preserve_thinking: true` to get the reuse
 too. Both values render byte for byte like the official `chat_template.jinja`.
 
+`thinking_budget: N` limits a chat request's reasoning to about N tokens (a positive
+integer, also read from `chat_template_kwargs`). When the reasoning reaches N the gateway
+stops the engine, closes the block as the model's template does, and the answer continues
+in the same slot with what is left of `max_tokens`. The few tokens the engine wrote before
+it read the stop are kept, so the reasoning can run slightly past N, and a character
+that takes several tokens counts once. `usage` adds up both parts; the closing marker is
+not counted. Without a budget a model that never closes its reasoning spends all of
+`max_tokens` there and returns an empty answer. `COLI_THINK_BUDGET=N` sets a default for
+the requests that name none. An engine that reuses the prefix it holds reads only the
+marker again; one that does not reads the prompt twice. On Inkling-2 the budget ends the
+reasoning part and opens the text part, as its template writes a turn. With tools offered it
+ends the reasoning part and the model opens the next part, a call or text; one more reasoning
+part is ended at once, into the text part. A reasoning part the model ends by itself is left
+as it is. The first
+Inkling, Kimi K3, Muse Spark, Flint and the models with no thinking mode refuse
+`thinking_budget` with a 400, as does a request with `logprobs`; the server default is
+ignored there.
+
 The server serves one generation at a time: the model stays in one persistent
 process, so concurrent HTTP requests queue instead of loading duplicate model
 copies. Tool calling depends on the active engine; see the support matrix below.
 Images and token penalties return an explicit error rather than being silently
 ignored. The OpenAI-compatible endpoints request log probabilities only from a
 glm engine (see below); on every other engine such a request is refused with a
-named error, never silently ignored. `seed` is accepted and ignored (see
-below). Audio is accepted only by Inkling checkpoints with audio support. The
-default bind address is localhost; set `COLI_API_KEY` before exposing the
-server beyond the machine.
+named error, never silently ignored. `seed` is honoured only by engines that
+seed their requests, and accepted and ignored on the others (see below). Audio
+is accepted only by Inkling checkpoints with audio support. The default bind
+address is localhost; set `COLI_API_KEY` before exposing the server beyond the
+machine.
 
 Request bodies must fit within 4 MiB and the running Python JSON parser's
 limits. An integer or nesting depth the runtime cannot parse receives HTTP
@@ -126,11 +168,31 @@ non-empty `logit_bias`, and `suffix` infill. The optional `modalities` array
 accepts text output only; malformed values and requests for other output
 modalities receive a named 400 rather than silently returning text.
 
+### `prompt_tokens_details.cached_tokens`
+
+When the engine reports prompt-prefix reuse on its `DONE` frame (all generation
+engines), `usage` on `/v1/chat/completions`, `/v1/completions` (both JSON and
+streaming with `stream_options.include_usage: true`), and the Responses shim
+includes `prompt_tokens_details: {"cached_tokens": <n>}` (or
+`input_tokens_details.cached_tokens` on `/v1/responses`), giving the exact
+number of prompt tokens served from the engine's KV prefix cache, pinned
+snapshot, prefix store, or cross-slot adoption (`0` on a cold prefill). Older
+engines that omit the count from `DONE` omit `prompt_tokens_details` rather
+than fabricating `0`.
+
 ### `seed`
 
-`seed` is accepted (not rejected) for OpenAI-API request-shape compatibility;
-the value is not validated. This server sends no per-request seed on the
-wire, so the value has no effect at any temperature.
+On an engine that seeds its requests, `seed` (any signed 64-bit integer) starts
+that request's sampler from a state of its own: the same seed, the same request
+and the same batch shape draw the same tokens at any temperature. A different
+batch shape (other requests decoding alongside it) is not covered, since the
+rows of a batch are not computed bit for bit as they are alone. A value that is
+not such an integer is a named 400 (`invalid_value`).
+
+No engine seeds its requests yet; their support is being added one engine at a
+time. On the others `seed` is accepted (not rejected) for OpenAI-API
+request-shape compatibility, the value is not validated, and the server puts
+nothing on the wire for it, so it has no effect at any temperature.
 
 ### Log probabilities and prompt echo
 
@@ -184,10 +246,17 @@ the argmax. Per-token values are printed by the engine to six decimal digits of 
 Non-finite values (a degenerate all-`-inf` logit row, say) serialize as JSON `null`, never
 a clamped number.
 
-These endpoints request the numeric per-token channel only from a glm or a MiMo engine,
-the two that read out every prompt position `echo` needs; on every other engine the
-request returns a named 400 rather than being silently ignored. That is a
-statement about what these endpoints request, and about nothing else.
+These endpoints request the numeric per-token channel only from an engine whose family
+reads out every prompt position `echo` needs (`logprobs_echo` in `c/family_registry.py`:
+glm, qwen36, mimo and ergo); on every other engine the request returns a named 400 rather
+than being silently ignored. A checkpoint that ships another family's chat template (a
+Qwen3.8-27B, Qwen3-Coder, Flint, Muse Spark or LFM3 checkpoint on the qwen36 engine) keeps
+the channel on `/v1/completions`, which renders no template and parses no tool call, and
+loses it on chat, where that template's tool-call parser reports no spans to align the
+records with. Mistral-Large-4 has it on neither: its `[THINK]` markers are rewritten on
+every endpoint. That is a statement about what these endpoints request, and about nothing
+else. `coli bench` scores every such model through `/v1/completions` (`echo`, `logprobs: 1`,
+`max_tokens: 1`), as lm-evaluation-harness does with an OpenAI-compatible server.
 
 Known limitations, current build:
 
@@ -269,6 +338,17 @@ Protocol support does not guarantee that every quantized model emits valid
 tool syntax; `COLI_TOOL_SALVAGE=1` is an opt-in recovery path for malformed GLM
 int4 tool calls. DeepSeek V4 uses its strict native DSML parser instead.
 
+A parameter the schema declares as an `array` or an `object` is sometimes written
+the way Python prints it rather than as JSON: `[7, 'x,y', None]`, a trailing comma.
+Every call form reads such text as a Python literal, with JSON's `null`, `true` and
+`false` accepted too, and passes it on as that list or dict when every part of it is a
+JSON value (Kimi K3 goes by the type its argument tag names; DeepSeek V4 and V4.1 read a
+call's whole arguments this way when they are not JSON). The text is parsed, never run.
+Anything else keeps the form's previous answer: tuples, sets, non-string keys,
+non-finite numbers and cut-off text are not read, and `strict_tool_calls` accepts
+JSON only. The gateway logs `[api] tool call: an array argument written as a Python
+literal, read as one` for each such value.
+
 `tool_choice: "required"` is a prompt-level instruction, not a sampling
 constraint. Every renderer that offers a tool block appends the same one line to
 it, and no renderer filters tokens or forces the sampler, so a model that
@@ -312,17 +392,25 @@ enabled by default. Repeat `--cors-origin https://your-ui.example` to allow
 another exact origin, or use `--cors-origin '*'` only on a trusted local
 network.
 
+A POST that names an `Origin` runs only for an origin on that list or this server's own;
+any other gets 403. A page on another site can send a POST without a preflight, and CORS
+only decides whether it may read the reply, so without this the request would still run on
+the engine. A script or an SDK sends no `Origin` and is not affected.
+
 The engine owns its KV contexts, so HTTP generation uses a bounded FIFO
 admission queue instead of pretending to run unsafe parallel sequences.
 Configure it with `--max-queue N` (default 8) and `--queue-timeout SECONDS`
 (default 300), or the `COLI_MAX_QUEUE` / `COLI_QUEUE_TIMEOUT` environment
 variables. Saturated and timed-out requests receive OpenAI-shaped HTTP 429
-errors before streaming headers are sent. With `--max-queue 0`, a request
+errors before streaming headers are sent, except a streamed request that already
+waited `COLI_QUEUE_HEARTBEAT_S` seconds: its stream is open, and the error arrives
+as a `data:` chunk with the same error object. With `--max-queue 0`, a request
 pinned to an occupied KV slot is rejected immediately even if another slot
 is free. Queue deadlines are checked before slot assignment: an expired
 waiter receives `queue_timeout` even if a slot is now available. `GET /health` exposes
 active/queued/completed/rejected counters, and successful generation responses
-include `x-colibri-queue-wait-ms`.
+include `x-colibri-queue-wait-ms` (not a stream that opened while it waited: its
+headers went out first, and it beats `: waiting in the queue` comments instead).
 Requests targeting any slot may use a free slot not reserved by earlier waiters.
 An earlier pinned request keeps priority for its target; an earlier any-slot
 request keeps priority across all slots. A full waiting queue does not reject
@@ -439,14 +527,33 @@ chat template; GLM, Inkling, Kimi K3, Qwen3.8, OLMoE, and DeepSeek V4 prompts ar
 interchangeable. Where the engine exposes a reasoning mode, extended thinking
 is enabled with `{"thinking": {"type": "enabled"}}` and translated to that
 architecture's reasoning protocol; OLMoE disables it explicitly.
+`{"type": "disabled"}` turns it off, and `{"type": "adaptive"}` (what Claude Code
+sends) leaves the choice to the model: the family's default, as with no
+`thinking` field and on `/v1/chat/completions` (on for Qwen3.8, Qwen4, the full
+GLM-5.3, Muse Spark, MiMo, Ergo and LFM3, or for every family under
+`COLI_THINK=1`). Any other `type` is refused. `budget_tokens` of an `enabled` request
+limits its reasoning like `thinking_budget` above; a model that does not support the
+limit runs without it. When thinking is on, `output_config.effort` (Claude Code's
+`/effort`) sets the reasoning effort: `low`, `medium`, `high` and `xhigh` as
+`reasoning_effort` takes them, and `max` as `xhigh` (`high` on Mistral-Large-4, its
+highest level).
 
 Tool use follows the per-engine matrix above. Unsupported engines reject active
 tool declarations and choices explicitly instead of feeding another
 architecture's markers to an incompatible tokenizer.
 
-Not supported, and refused explicitly rather than ignored: `stop_sequences`,
-`top_k`, and non-text content blocks (images, documents). Errors use Anthropic's own
-`{"type":"error","error":{...}}` envelope on this path. Architecture-local
+`stop_sequences` end the turn with `stop_reason: "stop_sequence"` and name the
+sequence in `stop_sequence`; the model family's own role markers still end it as
+`end_turn`. `POST /v1/messages/count_tokens` answers `{"input_tokens": N}`, an
+estimate from the rendered prompt and the tokens per character measured on the
+prompts served so far (nothing reaches the engine).
+
+Not supported, and refused explicitly rather than ignored: `top_k`, and non-text
+content blocks (images, documents). Errors use Anthropic's own
+`{"type":"error","error":{...}}` envelope on this path, with the `type` its HTTP
+status has in Anthropic's API (`authentication_error`, `not_found_error`,
+`rate_limit_error`, `overloaded_error`, `api_error`, ...); an error after a stream
+has started is sent as an `error` event before the close. Architecture-local
 features that have not been wired to this protocol are likewise rejected with
 an explicit error.
 
@@ -657,7 +764,7 @@ server's `context_length`.
 A chat request may opt into context compaction with the extension field
 `"context_compaction": "auto"` (`"off"` is the default, the standard behavior;
 `COLI_COMPACT=1` on the server makes `auto` the default for every client). The
-dashboard and `coli chat` send it, so a conversation there never ends in
+chat UI and `coli chat` send it, so a conversation there never ends in
 `context_length_exceeded`:
 
 1. When the conversation does not fit the context, or leaves the answer less
@@ -684,13 +791,19 @@ The context itself: a server whose context variable nobody set (`--ctx`, or the
 family's `CTX`, `Q36_MAXT`, ...) picks the largest of 16384, 32768, 65536, 131072
 and 262144 tokens (up to the family's maximum) whose conversation state, for every
 KV slot, takes at most a quarter of the memory up to 65536 tokens and a tenth
-beyond (`RAM_GB` when set, the available memory otherwise), and the family's own
-default when even 16384 does not fit that. The larger share up to 64k is for
+beyond (`RAM_GB` when set, the available memory otherwise; on a card run the free
+memory of the smallest card the run uses, when that is less, since the chain keeps
+the conversation state's mirrors on the card), and the family's own default when
+even 16384 does not fit that. The larger share up to 64k is for
 coding agents, which do not run on less. DeepSeek V4.1 and MiMo, whose expert cache
 the plan sizes and which do not start without a slot a layer, count the prompt's
 workspace beside the state: V4.1 prefills a prompt in one forward (about 200 KB a
 token), so a 64 GB box gets 65536 tokens rather than the 262144 its 6.4 KB a token of
-state allowed, which left the cache nothing. The startup log says which
+state allowed, which left the cache nothing. The state is counted as the engine
+holds it: Qwen3.6 and Qwen3.8 (Qwen4 among them) keep K and V as float16, so
+Qwen4-35B-A3B's 65536 tokens are 1.7 GB, not the 3.0 of float32 values. Where
+CUDA runs the model (`COLI_CUDA=1`) the float32 count stays, since the card's
+copies of the cache follow the context. The startup log says which
 (`[gateway] 65536 tokens of context ...`), and `GET /v1/models` reports it as
 `context_length` (and `max_model_len`), where agents read it.
 
@@ -730,50 +843,69 @@ prompt lookup follow one conversation), and their Vulkan dense chain, DeltaNet o
 the GPU and Metal paths stay off; the Vulkan expert tier serves every
 conversation's experts.
 
-## Web dashboard
+## The chat in the browser
 
-One command serves the OpenAI-compatible API **and** the web console on the
-same port, then opens your browser when the engine is ready:
+One command serves the OpenAI-compatible API and starts the chat UI in front of
+it, then opens your browser on the chat when the engine is ready:
 
 ```bash
-cd web && npm install && npm run build   # once
-./coli web --model <model-dir>
+./coli web --model <model-dir>     # the API on :8000, the chat on :8790
 ```
 
-`coli web` differs from `coli serve` only in opening a browser — both serve the
-dashboard on the same port. On a headless host (no display, often no GPU at all)
-use `coli serve`, or `coli web --no-browser`, and point a browser at it from
-another machine. Nothing in the dashboard needs a desktop session on the host.
+`coli web` is `coli serve` plus the chat UI (`ui/server.py`, Python's standard
+library, no build step) on the API's port + 790 (`--ui-port` picks another); the
+UI stops with it. The API's own address (`http://HOST:8000/`, where the dashboard
+was before the chat) sends a browser on to the chat at the same host;
+`coli web --no-ui` serves the API alone, as the desktop app runs it.
+`coli serve` serves the API alone too, and `coli ui` starts the
+chat next to a `coli serve` that already runs, on this machine or another
+(`--backend http://HOST:PORT`). On a headless host use `coli serve` or
+`coli web --no-browser` and point a browser at it from another machine.
 
-What you get is one workspace with a dock to switch page:
+The chat proxies `/v1/`, `/health`, `/profile` and `/experts` to the gateway, so
+the page and the API share one origin: streaming answers with the reasoning in
+its own block, pictures where the engine loaded a vision tower, documents (PDF,
+Word, OpenDocument, PowerPoint, web pages, text) read into the message, web
+search, the expert map, the monitor with each turn's profile, System One
+(`POST /v1/systemone`, see [systemone.md](systemone.md)), the Models page and
+coding agents. What it does and how: [ui/README.md](../ui/README.md).
 
-- **Chat**: streaming answers, a reasoning toggle, image input where the engine
-  supports it, the KV slot to answer in, and the conversation exported as a file;
-- **System One**: closed-set answers. A document, a question and the only answers
-  allowed; the engine reads the probability of each answer, generates nothing,
-  and reports an entropy that says when it is not sure. Same thing as
-  `POST /v1/systemone` (see [systemone.md](systemone.md));
-- **Brain**, two views. *Explore* draws the
-  [measured expert atlas](https://github.com/JustVugg/colibri/issues/175) of GLM-5.2 as a cortex with ten regions to
-  enter (publish `experts.json` from `tools/expert_atlas/analyze.py --web`).
-  *Live routing* shows the model actually running: one cell per expert,
-  colour = tier, brightness = routing heat, and the experts routed in each
-  turn flash white and decay;
-- **Profiling**: where the engine spends each turn, by phase (I/O wait, expert
-  matmul, attention, LM head, other), the disk service overlapped with compute,
-  and the last 30 turns as a trend;
-- a light and a dark theme.
+## Unresponsive text engines
 
-The dashboard talks to the engine over a small line protocol and plain JSON
-endpoints — nothing heavier than the engine itself. `web/` is a pure OpenAI-API
-client (React + TypeScript) and also works against any other compatible
-endpoint; the terminal `coli chat` remains the first-class interface.
+The gateway watchdog can also retire a text or decision engine that is alive but no
+longer answers. Three deadlines, in seconds, all **off unless set** (unset or `0`):
+when one expires the engine is killed and every request on it fails, and no value is
+safe for every machine. A model streamed from a slow disk can read a prompt for
+fifteen minutes without a frame, take minutes over a single token, and answer a
+CANCEL only when the step it is in ends. That engine is working, not stuck.
 
-The layout is responsive down to phone widths; the per-turn time breakdown and
-the tok/s trend live on the Profiling page:
+| variable | expires when | where to start |
+|---|---|---|
+| `COLI_ENGINE_DECODE_STALL_TIMEOUT` | a request that has had its first DATA frame gets no further frame for this long | `300` on a server whose model writes a token every second or two; several times your slowest token otherwise |
+| `COLI_ENGINE_CANCEL_TIMEOUT` | a request that has had its first DATA frame gets no terminal frame this long after CANCEL or STOP (from the later of the two) | `30` under the same condition; above your slowest step otherwise |
+| `COLI_ENGINE_STALL_TIMEOUT` | a request that has had no DATA frame yet gets no ACCEPT, ECHO, TOOL or DECISION frame for this long, from its registration with the engine (a blocked pipe submission counts) | above the longest prompt you expect to be read; most engines send nothing while they read one |
 
-<p align="center">
-  <img src="media/colibri-mobile.png" width="270" alt="the dashboard on a phone-sized viewport" />
-  &nbsp;&nbsp;
-  <img src="media/colibri-profiling.png" width="560" alt="the Profiling page: where the engine spends each turn" />
-</p>
+The first is the one that catches an engine frozen mid-answer while `/health` keeps
+answering: once the prompt is read every token sends a DATA frame, so a long
+silence there is not a slow prompt. The cancel deadline does not run before the
+first DATA frame, because until then some engines read a CANCEL only when the prompt
+is done. A slow engine that keeps producing frames is never retired, however long
+the whole request runs. Queue waiting is governed separately by `--queue-timeout`.
+Each value must be finite and not negative.
+
+On expiry, admission pauses and the old process is killed and reaped before a
+replacement is loaded. All requests on that process fail; they are not replayed.
+
+An engine that ends between two requests is a different case: a request it had not
+started yet (no output sent to the client) waits for the engine `keep_engine` starts
+in its place and runs there once, instead of failing. That is how an engine that lost
+its GPU for real (a driver's reset; `COLI_VK_LOST_RESTART` in docs/ENVIRONMENT.md)
+comes back on a fresh device without a failed turn. `COLI_ENGINE_RETRY_WAIT` (900 s)
+bounds the wait for the new engine's load; a request that fails again, or one that
+had produced output, fails as before.
+The old pinned-prefix state is discarded. While recovery is pending, health is
+unavailable and queued clients retain their ordinary queue timeout. If the OS
+cannot reap the process, admission stays paused and the watchdog retries; it does
+not load another engine over the live one. These limits require the watchdog
+started by `coli serve`; they do not cover the separate image-engine protocol or
+initial model loading.

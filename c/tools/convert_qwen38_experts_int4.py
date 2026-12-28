@@ -922,8 +922,8 @@ class Source:
             self.config_bytes = f.read()
         config = json.loads(self.config_bytes)
         text = config.get("text_config", config)
-        if text.get("model_type") != "qwen4_exp_text":
-            sys.exit(f"{model_dir}: text model_type {text.get('model_type')!r} is not qwen4_exp_text")
+        if text.get("model_type") not in ("qwen4_exp_text", "qwen4_moe_text"):
+            sys.exit(f"{model_dir}: text model_type {text.get('model_type')!r} is not qwen4_exp_text or qwen4_moe_text")
         self.geometry = Geometry(int(text["num_hidden_layers"]), int(text["num_experts"]),
                                  int(text["hidden_size"]), int(text["moe_intermediate_size"]))
         index_path = os.path.join(model_dir, "model.safetensors.index.json")
@@ -967,6 +967,11 @@ class Source:
         shards = sorted({t[0] for t in self.tensors.values()})
         return {"config_sha256": hashlib.sha256(self.config_bytes).hexdigest(),
                 "shards": {os.path.basename(p): os.path.getsize(p) for p in shards}}
+
+    def close(self):
+        for fd in self._fds.values():
+            os.close(fd)
+        self._fds.clear()
 
     def _read(self, path, offset, nbytes):
         fd = self._fds.get(path)
@@ -1456,6 +1461,9 @@ def convert(model_dir, out_dir=None, workers=1, layers=None, plan=False, act_pat
         if pool:
             pool.close()
             pool.join()
+        elif _SOURCE is not None:
+            _SOURCE.close()  # Windows cannot delete or replace a shard held open
+        src.close()
     state = "complete" if index["complete"] else f"{len(index['done'])}/{g.layers} layers"
     print(f"{out_dir}: {state}" + (f", worst expert matrix rel L2 {worst:.4f}" if todo else ""))
     return out_dir

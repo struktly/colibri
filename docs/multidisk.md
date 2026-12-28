@@ -3,7 +3,8 @@
 Use extra drives when model reads limit inference. `COLI_MODEL_MIRROR` points
 to read-only copies of the primary model's shards; no RAID setup is required.
 These examples target the GLM-5.2 engine. Other engines have their own I/O
-paths, so check their model guides before applying the same settings.
+paths, so check their model guides before applying the same settings (qwen38
+mirrors its expert sidecar only: [qwen38.md](qwen38.md#the-sidecar-on-several-drives)).
 
 ## Run with two or more copies
 
@@ -35,6 +36,15 @@ For example, `9,3,3` requests shares of 60%, 20%, and 20% across three drives;
 it is not a measured speedup. Check the startup log for skipped mirrors and
 probe failures before trusting the split. See the
 [environment reference](ENVIRONMENT.md#dual-ssd-streaming) for the variables.
+
+A GGUF model (DeepSeek V4.1) works the same way: copy the `.gguf` parts to the other drive and point `COLI_MODEL_MIRROR` at that directory. Because every layer's experts live in one part, splitting the parts across drives does not help, but a mirror does, since each expert is read from whichever copy its hash picks. A GGUF copy is accepted when its size, the header up to the first tensor and 16 sampled blocks of data match the primary, so it does not read everything: check a fresh copy with `cmp` or a checksum.
+
+Kimi K3 (`kimi_k3`) reads its routed experts from the copies too. A layer's
+experts live in one shard, so without a copy one drive reads every miss of a
+layer. With copies, the engine sends the O_DIRECT reads of each batch of misses
+round-robin over the drives by weight, and buffered reads (`K3_DIRECT=0`) by
+the hash. The summary at the end of a run prints the reads of each drive
+(`[K3 MIRROR] reads:`). See [kimi_k3.md](kimi_k3.md#streaming-design).
 
 Missing or divergent mirror shards fall back to the primary. For a smaller
 drive, use the [partial-mirror planner](#partial-mirrors-coli-mirror)
@@ -78,6 +88,30 @@ experts. Staging never changes the primary model: it copies through temporary
 files, preserves the requested free-space reserve, verifies every shard with
 SHA-256, never deletes an existing mirror shard, and atomically publishes a
 receipt only after the selected mirror is ready.
+
+## Which drives hold the copies
+
+Drives connect to the CPU in different ways, and the connection decides what a
+drive reads while the others read too:
+
+- Some M.2 slots use the CPU's own PCIe lanes. Others go through the chipset,
+  and every device behind the chipset shares one uplink to the CPU. Two NVMe
+  drives behind the chipset can read less together than the sum of each alone.
+- Slots differ in PCIe generation and width (for example 4.0 x4 or 3.0 x2), and
+  some slots share their lanes with another slot or a SATA port.
+- A SATA SSD reads much less than an NVMe drive, and a drive in a USB enclosure
+  is limited by its USB link.
+- A hot drive throttles. Slots differ in airflow and heat sinks.
+
+So the same drive model can deliver different rates in two slots. Where you can,
+put the copies on drives that do not share a link. Weight each drive by what it
+reads while all drives read at the same time, not by what it reads alone. Give a
+drive that throttles a smaller weight. A drive can start to throttle only after
+some minutes of reads, so compare weights over a long run, not a short one. On
+Linux, `readlink -f /sys/block/nvme0n1/device` shows the PCIe path of a drive
+(a root port of the CPU or of the chipset), and `lspci -s <address> -vv` shows
+the negotiated link (`LnkSta`). Then compare the drive sets with the complete
+workload, as described in [Compare against one drive](#compare-against-one-drive).
 
 ## What has been measured
 

@@ -14,6 +14,224 @@ of three Gated DeltaNet layers and one Qwen Sparse Attention layer. Every layer
 uses a four-branch gated residual and a 512-expert top-10 MoE plus one shared
 expert.
 
+## Qwen4-35B-A3B
+
+The same engine runs [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B): 35B parameters with 3B
+active, 40 layers (three Gated DeltaNet layers and one Qwen Sparse Attention layer, ten times), 256 routed
+experts of which 8 a token plus a shared one, a 20B n-gram embedding read a few rows a token, a vision tower
+and an MTP head. It reads three forms of it as they are published:
+
+- **unsloth's GGUFs** ([unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF)),
+  from UD-IQ1_M to Q8_0. Every build's second file is the n-gram table (IQ4_NL up to UD-Q4_K_XL); the
+  tower is `mmproj-F16.gguf`, found next to the model by the import.
+- **ISTA-DASLab's GSQ-RCO GGUFs**
+  ([ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF)):
+  IQ2_S, Q2_K_XL, IQ3_XXS and IQ3_S, a quantization type chosen for every tensor (the experts from IQ1_S
+  to IQ3_S, the dense tensors from IQ4_XS to Q8_0). The repository ships the n-gram table once for every
+  build, in `ngram/` at BF16 or Q8_0, and `coli import` links it under the build's second file name (the
+  BF16 one when both are there); the tower is `mmproj-Qwen4-35B-A3B-BF16.gguf`.
+- **The official FP8 checkpoint** ([Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8))
+  from its safetensors, the tokenizer from its `tokenizer-compat/` folder.
+
+```bash
+./coli import Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --out qwen4.colibri
+./coli serve --model qwen4.colibri
+```
+
+The setup downloads two of them by name: `--model qwen4-35b` (unsloth's UD-Q4_K_XL, 37 GB with the n-gram
+table and the tower) and `--model qwen4-35b-iq3` (ISTA-DASLab's IQ3_XXS with the n-gram table at Q8_0,
+38 GB, 14 GB of it the weights a card holds, against UD-Q4_K_XL's 24). Qwen4's chat template is the gateway's own, byte
+for byte the checkpoint's, with `reasoning_effort` from `off` to `xhigh`; tool calls are its XML.
+
+Measured on machine D of the README (RTX PRO 4000 Blackwell 24 GB, i5-13500, 62 GB), decode tok/s:
+
+| | UD-Q4_K_XL | GSQ-RCO IQ3_XXS | official FP8 |
+|---|---|---|---|
+| CUDA chain, the card as it comes | 78-106 | 105-132 (IQ2_S: 118-140) | 17-61 |
+| CUDA with RadixArk's DFlash2 drafter (`COLI_DFLASH`) | 72-133 | | |
+| CUDA, `--vram 8`, 131072 positions | 29-39 | | |
+| Vulkan | 61-65 | 79-80 | |
+| CPU | 9.6-13 | | 7.1-10.8 |
+
+ISTA-DASLab's builds hold their weights whole on the 24 GB card, which is why they decode faster than
+UD-Q4_K_XL there; a first request with Vulkan fills the card with the experts and runs slower. A chat of ten
+turns at 131072 positions with `--vram 8` kept the chain on the card at 30-50 tok/s. The
+DFlash2 drafter ([RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2))
+accepted 1.73 tokens a forward against the MTP head's 1.59 (3.54 against 2.06 on code).
+
+Measured on machine E of the README (an i5-10500H laptop, 32 GB DDR4, a GTX 1650 with 4 GB), UD-Q4_K_XL
+through `coli serve`, temperature 0, thinking off per request, 200-token answers, warm page cache,
+decode tok/s:
+
+| | UD-Q4_K_XL |
+|---|---|
+| CPU | 9.1-11.1 |
+| Vulkan, the dense chain on the card | 10.2-11.7 |
+
+On the CPU the server was answering 35.5 s after launch, 4.38 GB resident as loaded and a 22.6 GB peak
+with the expert cache full. With Vulkan the card held the whole dense chain (2.01 GiB) and a tier of
+175 experts (489 MiB), 3,568 MiB of its 4 GiB in all, with 4,780 more experts in a 9.5 GiB host pool the
+device reads over PCIe; the peak was 21.3 GB. The card did not raise the warm speed; it removed the
+dips: on the CPU two answers fell to 3.6 and 4.4 tok/s when their experts missed the cache and came
+from the disk, and no measured answer with the card fell below 7.97. Thinking was turned off per
+request (`chat_template_kwargs: {"enable_thinking": false}`): served with `--no-think` alone the model
+still reasoned through the API, the 200 tokens went to `reasoning_content` and `content` came back
+empty. It answers in Spanish correctly and fluently, which the checkpoint's card does not claim.
+
+**The official FP8 with our int4-g64 experts.** `tools/convert_qwen38_experts_int4.py` converts Qwen4's FP8
+checkpoint as it does Qwen3.8's ([below](#routed-experts-as-int4-g64)): on machine D it wrote the 10,240
+experts in 232 s, 16.9 GiB (1.69 MiB an expert against 3.00 MiB in FP8), with a relative L2 error of 11-13%
+per matrix and 17.4% for the worst one. Teacher-forced over four 512-token chunks of the repository's docs
+(8 prompt tokens, 504 scored) the int4 experts cost +0.023 nats a token on the CPU, 2.0869 against 2.0636
+(one chunk lower, three higher); on the CUDA tier the int4 run scores 2.0700. Decode tok/s, the same four
+prompts and the same binary for both columns:
+
+| | official FP8 | official FP8, int4-g64 experts |
+|---|---|---|
+| CUDA chain, the card as it comes | 16.6-43.8 | 69.8-76.7 |
+| CUDA, `--vram 8` (2.75 GB of it for the experts), no host pool (`COLI_CUDA_CHAIN_POOL=0`) | 15.0-24.2 | 15.2-19.8 |
+| Vulkan | 23.7-26.5 | 68.3-77.0 |
+| Vulkan, an 8 GiB expert tier (`COLI_VK_TIER_GB=8`) | 21.7-24.8 | 59.1-67.5 |
+| CPU | 8.2-10.8 | 11.0-14.8 |
+
+The int4 experts all but fit the 24 GB card (9,619 of 10,240 on the CUDA tier, every one on Vulkan's), the
+FP8 ones do not. Before, the CUDA tier took FP8 experts only and ran the int4 ones on the CPU under
+`COLI_CUDA=1` (10.9-14.3 tok/s). The experts the card leaves go to the CUDA chain's host pool
+([the sidecar on the CUDA tier](#the-int4-g64-sidecar-on-the-cuda-tier)); a build with both backends still hands
+the sidecar to Vulkan by default.
+
+A long window takes the card's room from the experts, and a full one costs the attention more. With 262,144
+positions the chain's mirrors take 10.77 GiB, the card holds 5,283 of the experts and the host pool the other
+4,957 (8.2 GiB of page-locked RAM). Decode tok/s by the tokens already in the window, one request each,
+256-token answers:
+
+| tokens in the window | 983 | 32,364 | 65,343 | 129,240 | 203,963 |
+|---|---|---|---|---|---|
+| decode tok/s | 80.8 | 69.4 | 63.9 | 57.0 | 49.2 |
+
+**Pictures** run on the card as Qwen3.6's do: the tower's blocks on the CUDA card
+(`COLI_CUDA_VISION=0` keeps them on the CPU) and the CUDA and Vulkan chains turn a picture's rows by
+their 3D positions (interleaved M-RoPE), so the prompt and the answer stay on the card; the MTP head and
+the drafter draft none for a picture. On machine D a 448 x 448 picture's first token comes in 0.6 s,
+a 1280 x 960 one's in 1.9 s, and the answer at the text's speed. An IMAGE frame takes up to 1 GiB of patches (the
+processor's window goes to 16.7 megapixels); with Vulkan the tower runs on the CPU.
+
+## Apple GPU (Metal)
+
+On Apple Silicon a `METAL=1` build (`make -C c qwen38 METAL=1`; the setup builds it so) runs a
+prompt's heavy work on the GPU, reading the GGUF's blocks in place in unified memory
+(`c/qwen38_metal.m`, kernels in `c/metal/qwen38.metal`, mostly qwen36.metal's): the products of
+the dense matrices and of the routed experts (a layer's experts in one command buffer: each of
+its three matrices one dispatch over every expert's tiles of 32 rows, the weights reached through
+their GPU addresses and decoded 16 at a time into threadgroup memory, the SwiGLU fused into the up
+product; `Q38_METAL_MOE_OLD=1` dispatches each expert's products on their own; the dense
+products of more than 8 rows run on the same kernel, `Q38_METAL_MM_OLD=1` keeping the older one), the shared expert (gate, up and SwiGLU, down in
+one command buffer), each hyper-connection read (the streams' norms, its three products and
+the streams' gated mean in one command buffer), a DeltaNet layer whole (its projections, conv, norms, gates, recurrence
+and gated norm in one command buffer; `Q38_METAL_DNL=0` keeps only its products and recurrence
+there) and the QSA attention over the selected positions. `COLI_METAL=0` keeps the CPU for all of it.
+
+Decode (1 to 8 rows: a token, an MTP verify, the MTP head's drafts) runs its layers on the GPU too
+(`q38_metal_decode`; `Q38_METAL_DEC=0` keeps the CPU's layer loop). A layer is encoded in one
+command buffer up to the router (the PLE's products, the hyper-connection reads and writes, the
+DeltaNet layer whole with its MTP snapshots in place, or the attention's projections, the
+shared expert, the router's logits); the CPU then picks the experts, loads the ones not in RAM, and
+a second command buffer runs the experts (one dispatch a matrix over every expert, rows gathered),
+their weighted sum and the hyper-connection write. An attention layer syncs once more: the CPU
+writes the KV rows and runs QSA's index selection, the attention itself (split over chunks of 64
+selected positions, each K and V row read once for the query heads that share it, then merged)
+and the o projection go to the GPU. The DeltaNet states, conv rings and KV caches are read and
+written in place (no-copy views). The products of so few rows use a multi-row kernel that decodes
+each block once for all the rows (`Q38_METAL_DEC_NS` sets the SIMD groups a row for narrow
+outputs). The lm_head and the MTP draft's scoring were already on the GPU. `make -C c test-qwen38-metal METAL=1` checks
+each of these operations against the CPU-side reference on random data at the model's shapes (no
+model needed): the products at 1 to 8 rows in every type, the hyper-connection read and write, the
+shared and routed experts and their sum, DeltaNet with its snapshots (bit-exact) and the attention.
+With Metal on, prompt chunks are 2048 rows (`Q38_PREFILL_BATCH_ROWS`, workspace
+`Q38_PREFILL_WORKSPACE_MIB=1536`) instead of 32, so each expert meets its rows together;
+a chunk's routed experts go to the GPU in groups of 32 (`Q38_METAL_PIPE_GROUP`; half the cache
+when it holds fewer than two groups), each group's
+cache misses read from disk while the GPU computes the group before (`Q38_METAL_PIPE=0`: every
+read first, then one GPU run). Qwen4-35B-A3B IQ4_XS on an M2 Max 32 GB, a 2062-token prompt at
+a cap of 169: 11.0 s to the first token before, 9.8 s with the overlap, 9.0 s with 2048-row
+chunks; the same tokens out. Reading the misses in place from an mmap of the GGUF instead was
+slower (15 s: the GPU faulting the file's pages in). A DeltaNet layer and the two hyper-connection
+reads around it in one command buffer (one where there were three, no copies between) gave 0.07 s of
+the 9 s: a command buffer costs about 1 ms of waiting past its GPU time, the rest is the kernels' own
+time and the experts' reads;
+`Q38_METAL_MIN_ROWS` (16) is the smallest chunk sent. Results differ from the CPU's in the order
+of float sums (the CPU also rounds activations to int8, the GPU does not). The weights the GPU
+reads stay resident (a residency set on the queue, macOS 15): otherwise each command buffer made
+them resident again, about 30 ms a layer's experts when memory is short. `Q38_METAL_RESIDENT=0`
+turns that off.
+
+`Q38_METAL_AHEAD=1` (0, off): once a layer's routed experts are done, four reader threads read the
+next layer's uncached experts into a buffer while the GPU computes, and the GPU reads them there in
+place as it reads the cache slots (the same bytes, the same kernels). It reads with a GGUF and
+`Q38_METAL_PIPE` on, when a prompt chunk of the layer before used at least three quarters of the
+experts (with fewer, the layer leaves too many of the reads unused and the prompt comes slower), for a
+layer whose cache holds at least two experts but not all of them, and whose experts' types the GPU
+reads; not for the layers the Vulkan tier takes nor the one after them, nor while the routed experts'
+input statistics are collected, nor for the first layer of a forward, which no layer before asks for
+(each segment of a served prompt is a forward). The buffer, one a process at the largest layer's
+size, is outside `--ram`: 562 MiB for Qwen4-35B-A3B UD-Q4_K_M, so leave it off on an 8 GB Mac; under
+the free-RAM floor plus the buffer it stays off, with one line on stderr. The experts it serves do not
+enter the cache, so after a long prompt the first tokens find it cold and come a little slower. With
+`COLI_TIMERS=1` a command-line run ends with a `[qwen38 read-ahead]` line: the experts read ahead,
+and those no route took (the last layer held is not counted).
+
+Measured on an M2 Max (32 GB, Qwen4-35B-A3B UD-Q4_K_XL, 2624-token prompt): first token 107-123 s
+on the CPU, 11 s with Metal (20 s before the hyper-connection reads went to the GPU and the
+routing, the experts' weighted sum and the remaining row loops of a prompt to the OpenMP team) (the routed experts 2.6 s of it, 7.6 s with a dispatch an expert and
+no residency set; DeltaNet 2.1 s, 5.7 s with only its products and recurrence on the GPU);
+decode 7-8 tok/s before, about 10 with the lm_head on the GPU and the weights resident, 24-25 with
+the layers on the GPU (short prompt; 20 tok/s after 2624 prompt tokens, 22 after 16.5k, against
+about 10 on the CPU's layers). What remains a forward (about 75 ms for 2.2 tokens with MTP): the
+GPU's work and its syncs (about 50 command buffers, some 0.3 ms each beyond the work), experts read
+from disk (10-30 ms, RAM-bound at 32 GB), the draft's lm_head (5 ms). The GPU's sums differ from
+the CPU's in order and in int8 activation rounding, so greedy text diverges after some hundred
+characters while keeping its quality. (`Q38_METAL_DECODE=1`, an older experiment, sends only
+the routed experts of the CPU's layer loop, which was no faster.)
+The router can run on the GPU too (`Q38_METAL_ROUTE`, on; `0` keeps the picks on the CPU): a layer
+whose 256 experts all sit in its RAM cache (cache/layer of 256, the missing experts read once on the
+first step, as long as RAM stays above the cache floor) keeps a table of their matrices' GPU addresses,
+and the softmax, the top k (a SIMD group a row, the CPU loop's order and ties), the grouping by expert,
+the experts (an indirect dispatch, a tile a distinct expert) and their sum follow the router's product
+in the same command buffer. A DeltaNet layer then never waits for the CPU, and a step's command
+buffers fall to about one an attention layer. The statistics (the routing history, the hits bitmap)
+are replayed from the picks after the step; a layer whose experts do not all fit keeps the CPU's
+picks. Measured on the M2 Max (UD-Q4_K_XL, cache 256/layer, short prompt, greedy, the same text
+token for token): 26 -> 29 tok/s with the MTP head (7189 -> 1982 command buffers for 400 tokens),
+16.5 -> 20.4 without it. A long prompt that brings RAM to the floor reads experts from disk either
+way: a build whose experts fit (ISTA-DASLab's IQ3_XXS) keeps every layer on the GPU's picks.
+An attention layer's QSA runs on the GPU as well (`Q38_METAL_QSA`, on; `0` keeps it on the CPU between
+two command buffers): behind the projections, the K, V and index-key rows are normed, turned and written
+to the caches in place (rounded to float16 under `Q38_KV=f16`), the queries and index queries normed and
+turned, every context block's pooled index key scored against the rows, each row's budget / ratio best
+blocks chosen by a radix select over the scores (ties to the lower block, as the CPU's sort; written in
+block order) with the rows past the last whole block, and the attention runs over them. Not with a
+picture's 3D positions attached. With the router on the GPU too, a decode step is about four command
+buffers. Measured on the M2 Max (UD-Q4_K_XL, cache 256/layer, MTP on, 400 tokens, greedy): 25.4 tok/s
+with both on the CPU (9103 command buffers), 29.8 with both on the GPU (627), the same text token for
+token; a 2062-token prompt and `Q38_KV=f16` give the CPU's text too. A first step reads the experts
+missing for the router before it encodes and makes each layer's new views resident as it goes: left to
+the step's single command buffer, 18 GB made resident at once took 20 s.
+`Q38_METAL_DN_CHUNK=1` runs the DeltaNet recurrence in its chunked form (chunks of 16 tokens, a
+triangular solve each) instead of the token scan: the same values to float rounding, but slower
+there (15 against 8 ms for 1024 rows), the scan's 32 heads already filling the GPU.
+
+`Q38_METAL_POLL_US=<us>` (off by default) has the CPU poll for the end of the command buffers it
+waits on instead of sleeping in `waitUntilCompleted`, which can return well after a short command
+buffer is done: each command buffer signals a shared event as its last command, and a wait checks
+the event every `Q38_METAL_POLL_STEP_US` microseconds (25) for up to `<us>`, then falls back to
+`waitUntilCompleted`. It costs some CPU time while it polls.
+
+The Metal kernels decode the i-quants of 256-weight blocks too (IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,
+IQ3_S, with the CPU decoder's arithmetic; their grids are compiled into the kernels from `ggml_grids.h`),
+so an IQ3_XXS build's experts and matrices run on the GPU rather than on the CPU. On an M2 Max (32 GB), a
+short prompt and 300 tokens with the IQ3_XXS build: 12.5–13.7 tok/s before, 22.5 at its plan's cap of 253
+experts a layer, 23.8 with routing on the GPU, 26.3 at a cap of 256 (every expert held).
+
 ## Download and run
 
 Pin the checkpoint revision so a later upstream update cannot silently change
@@ -182,6 +400,13 @@ Qwen3.8-Flash-Next IQ2_XS on an RTX PRO 4000 (24 GB) with 62 GB of RAM, served o
 | 262,144, before | 15.6 tok/s | 9.6 tok/s | 10 | 0.65 GB |
 | 262,144, the plan's segment | 84 tok/s | 21.9 tok/s | 490 | 0.65 GB |
 | 262,144, and K/V in float16 | 149 tok/s | 45.7 tok/s | 490 | 7.03 GB |
+| 65,536, 2.1.0 | 208 tok/s | 52.2 tok/s | 512 | 14.1 GB |
+| 131,072, 2.1.0 | 190 tok/s | 51.9 tok/s | 512 | 11.7 GB |
+| 262,144, 2.1.0 | 151 tok/s | 42.9 tok/s | 489 | 7.03 GB |
+
+The last three rows are v2.1.0 (`main` at 0a5504a1) measured again the same way, the better
+of two runs (`bench_serve.py`, a fresh 452-token prompt, then 128 streamed tokens; the
+request's HTTP included).
 
 ## An agent's turns
 
@@ -210,13 +435,42 @@ after the first turn), the second turn after the title: Qwen3.6-35B on the CPU 5
 conversation without the title. OLMoE, attention alone, also resumes where a prompt leaves the
 held state (an answer sent back without its reasoning, a changed turn) instead of reading it all.
 
+### Every prompt kept: the prefix store
+
+The live state, the prompt-end snapshot, the system prompt's pin and a parked conversation each hold
+one place, and a pin only the recurrent state: its rows must still be where they were. An agent with
+two system prompts (two roles, two tool sets) wrote one over the other, so each new conversation read
+its system prompt again; a conversation back after another system prompt took the slot, or sent by
+the gateway to the other slot, read everything. `prefix_store.h` keeps every prompt read, as qwen36
+does ([qwen36.md](qwen36.md#the-prefix-store)): the attention layers' K/V and index rows (the MTP
+head's with them) in blocks of 256 tokens named by their tokens, shared by every prompt that starts
+with them, and checkpoints of the rest (the DeltaNet recurrences and conv windows, the PLE ring and
+history, the MTP head's place) where a prompt's messages start (`<|im_start|>`) and where a turn ends.
+A request takes the deepest checkpoint its prompt starts with when it reaches further than what the
+slot holds, in any slot. The MTP head's rows stand below its own length, so a checkpoint is kept
+only when its whole blocks hold every head row: a block other prompts share is whole.
+
+MEASURED
+
+`tests/test_qwen38_prefix_store.py` holds every request that took the store to a fresh engine
+reading the same prompt with the store off, each step's top five logits to the last digit: a new
+conversation on the same system prompt, the first conversation back after another system prompt
+took the slot, two slots with the conversation on the other one, the MTP head on (the same bytes),
+a budget of nothing, the store off, a read-out reading everything; `QWEN38_PS_BACKEND=vulkan` runs
+both engines on the dense chain (Lavapipe in `tests/vulkan_engines.sh`). Leaving out the rows or
+the state makes it fail. `COLI_PREFIX_STORE=0` or `COLI_KV_PREFIX=0` turns it off.
+
+A parked conversation that comes back now lowers the MTP head's device mirror too: it held the short
+request's rows, and the head's drafts read them (the answer the same, the drafts worse).
+
 ## Routed experts as int4-g64
 
 Optional. Decode waits on routed experts: a miss is a disk read, and how many
 experts fit in the cache decides how often that happens.
 `tools/convert_qwen38_experts_int4.py` rewrites them as int4 with one f32 scale
 per 64 inputs into `<model>/experts-int4g64/`, next to the FP8 shards, which it
-only reads; qwen38 picks the directory up by itself.
+only reads; qwen38 picks the directory up by itself. It converts Qwen4-35B-A3B's
+FP8 checkpoint the same way ([its numbers](#qwen4-35b-a3b)).
 
 ```sh
 python3 c/tools/convert_qwen38_experts_int4.py --model ~/Models/Qwen3.8-Flash-Next-FP8 --plan
@@ -302,12 +556,16 @@ prefill batch and `COLI_MAP_EXPERTS=1`. The startup line names the expert
 representation, the bytes of one expert, what the cache costs full at the
 given cap, and how many experts per layer the RAM available at that moment
 would hold. `coli plan` and `--auto-tier` size the cache cap with the
-sidecar's records and plan no VRAM for them: the CUDA expert tier streams FP8
-experts only, and with int4 experts it stays off, trunk included. A build with
+sidecar's records, and the card with them for a whole int4-g64 sidecar (no VRAM
+for a low-bit one, where `--gpu` and `--vram` are refused). The CUDA expert tier takes a whole
+int4-g64 sidecar ([below](#the-int4-g64-sidecar-on-the-cuda-tier)); with a low-bit
+sidecar or a partial int4 one it stays off, trunk included. A build with
 Vulkan too (`VK=1 CUDA=1`, what `coli setup` builds on an NVIDIA card) hands the
 sidecar's experts (int4-g64 and the low-bit ones) to the Vulkan tier and its dense
-chain, on the same card, when `COLI_CUDA=1` and `COLI_VULKAN` is unset;
-`COLI_VULKAN=0` keeps them on the CPU. On an RTX PRO 4000 (24 GB) with 62 GB of
+chain, on the same card, when `COLI_CUDA=1` and `COLI_VULKAN` is unset: its host pool
+serves the experts the card leaves, which the CUDA tier computes on the CPU.
+`COLI_VULKAN=0` gives a whole int4-g64 sidecar to the CUDA tier and keeps the
+low-bit ones on the CPU. On an RTX PRO 4000 (24 GB) with 62 GB of
 RAM, the release with the int4-g64 sidecar (64 GiB of experts), a 215-token prompt
 and 128 tokens, runs 2 to 4: 100-102 / 23.7-24.9 tok/s (prefill / decode) with the
 handoff, as with `COLI_VULKAN=1`; 9-18 / 6.3-6.8 with the experts on the CPU; and
@@ -321,8 +579,95 @@ scaled by 3, so that they move the logits beyond the oracle's tolerance) and
 gates on the int4 matmul against a dequantized f32 reference, the converter's
 round trip against the FP8 source, the engine reproducing the float32
 reference of the dequantized sidecar through every expert path with the last
-logits identical to the bit across them, and the CUDA tier declining the int4
-experts on the fake backend.
+logits identical to the bit across them, and the CUDA tier taking the int4
+experts on the fake backend (its int4 mode, planar sources, each expert copied
+inside the call) with the reference still reproduced.
+
+### The sidecar on several drives
+
+A sidecar can be read from copies on other drives. `COLI_MODEL_MIRROR` lists
+directories that each hold a copy of the sidecar directory (`<dir>/experts-int4g64/`
+or the low-bit one in use; the FP8 shards need not be there). A file of a copy is used
+only when its size and safetensors header equal the primary's, so a partial or stale
+copy leaves those files on the primary. Each record is read from the drive a hash of
+its (layer, expert) picks, in shares set by `COLI_DISK_WEIGHTS=<primary>,<mirror>[,...]`
+(relative read bandwidth; equal shares when unset, no probe; a list that is not one
+positive weight per drive is refused). The same expert always comes from the same
+drive and every copy holds the same bytes, so tokens and logits do not move. The
+startup prints the split and the run's end the reads each drive served:
+
+```
+[qwen38 MIRROR] 2 replicas of experts-int4g64/, split COLI_DISK_WEIGHTS: primary 64/256 mirror 192/256
+[qwen38 MIRROR] reads: primary 18 (0.000 GB) | mirror1 44 (0.000 GB)
+```
+
+The snapshot's own FP8 experts, and `COLI_MAP_EXPERTS=1`'s mappings, stay on the
+primary. `make -C c qwen38-tiny-mirror-check` runs the int4 fixture with one and two
+copies (tokens and last logits equal to the run without them, every drive serving
+reads), a differing file, and bad weights.
+
+## Routed experts as MXFP4 (AMD Quark)
+
+AMD publishes the model with its routed experts quantized to MXFP4 with Quark
+(OCP microscaling: e2m1 values two to a byte, one E8M0 exponent per 32
+inputs, 4.25 bits a weight). `tools/convert_qwen38_experts_mxfp4.py` copies
+those bytes, unchanged, into `<model>/experts-mxfp4/` next to the FP8 release,
+which it only reads; nothing is quantized again.
+
+```sh
+python3 c/tools/convert_qwen38_experts_mxfp4.py --model ~/Models/Qwen3.8-Flash-Next-FP8 \
+    --quark ~/Models/Qwen3.8-Flash-Next-MXFP4 --plan
+python3 c/tools/convert_qwen38_experts_mxfp4.py --model ~/Models/Qwen3.8-Flash-Next-FP8 \
+    --quark ~/Models/Qwen3.8-Flash-Next-MXFP4
+```
+
+| | FP8 (release) | int4-g64 sidecar | MXFP4 sidecar |
+|---|---|---|---|
+| bytes per expert | 4,915,200 | 2,764,800 | 2,611,200 (2,613,248 with its pad) |
+
+The layout is the int4 sidecar's (one `layer-NNN.safetensors` per layer and
+`index.json`, resumable, refused when its index or files disagree with
+`config.json`), with one record per expert starting on a 4096-byte boundary:
+
+```
+gate scales U8 [I, H/32] | down scales U8 [H, I/32] | up scales U8 [I, H/32] |
+gate e2m1 U8 [I, H/2] | down e2m1 U8 [H, I/2] | up e2m1 U8 [I, H/2] | pad
+```
+
+named like Quark's tensors (`...experts.E.gate_proj.weight_scale` and
+`.weight`, under the release's prefix) and read as `quant.h`'s
+`matmul_mxfp4` reads them: w = e2m1(nibble) x 2^(scale - 127), the low nibble
+the even column. Before a layer is written the converter checks every
+expert's dtypes and shapes, refuses the E8M0 NaN (255), and compares four
+experts of the layer, dequantized, with the FP8 release's (cosine per matrix,
+`--min-cos`, 0.95 by default): a nibble order, a scale axis or a name mix-up
+shows as a cosine near 0.
+
+`make -C c qwen38-tiny-mxfp4-generate` builds the tiny fixture with MXFP4
+experts (`tools/make_qwen38_tiny.py --mxfp4-experts`): the experts rounded to
+MXFP4, written under `quark/` with Quark's names and as FP8 shards that hold
+the same values exactly, converted, and checked record by record against the
+Quark bytes and value by value against the FP8 shards. Its `ref.json` is the
+float32 reference of those values.
+
+`Q38_EXPERT_LOWBIT=mxfp4` runs the routed experts from the sidecar: one read
+per miss of 2.6 MB instead of 4.9 MB, multiplied by `quant.h`'s
+`matmul_mxfp4`, the kernel the other MXFP4 engines use; a row's result does
+not depend on how many rows the call carries, so decode and the prompt batch
+give the same bits. The sidecar is used only when asked for (the int4-g64 one
+is the only sidecar picked up unasked), refused when its `index.json` or a
+record disagrees with `config.json`, and an incomplete one is refused rather
+than falling back to FP8. The trunk, the shared expert and the MTP head stay
+the FP8 snapshot's. The CUDA and the Vulkan expert tiers do not take MXFP4
+experts yet: with `COLI_CUDA=1` or `COLI_VULKAN=1` they stay on the CPU, with a
+line saying so.
+
+`make -C c qwen38-tiny-mxfp4-check` runs the engine on the fixture's sidecar
+through the single, batched, prompt-batch and mapped expert paths at caps 1, 2
+and 4: every run reproduces `ref.json` with the last logits identical to the
+bit across paths, the same fixture's FP8 experts give the same tokens and
+last logits within cosine 0.99999, and every refusal above is checked in its
+own process.
 
 ## Speculative decoding with the MTP head
 
@@ -369,6 +714,18 @@ a small share of the expert traffic); their cache holds `Q38_MTP_CAP` experts,
 by default the cap every layer has, or every expert of the head on an integrated GPU with
 32 or more compute units, the expert tier and the dense chain on
 ([vulkan.md](vulkan.md#the-chain-on-a-radeon-780m)). The startup line prints what it costs.
+
+Beside the CUDA chain the head's layer runs on the card (`Q38_MTP_CHAIN`) and its routed
+experts too, quantized at the start from the head's Q8_0 file to Q2_0 (0.66 GiB for 512,
+`COLI_CUDA_CHAIN_MTP_CARD`): a draft costs 0.6 ms of the card, and its list of tokens is scored
+on the card from the lm_head's rows there. Where they reach the card the head drafts by default,
+three drafts a verify cut by their probabilities over a list of 64,000 tokens (32,000 for Qwen4's
+248,320-token vocabulary, where the list's rows cost more of a faster step); where they do not
+it stays off unless `Q38_MTP=1` asks for it. With fewer than half of the main experts on the
+card the head drafts once a verify instead (it used to stay off): the second row costs a
+quarter of a step and seven drafts in ten stand, the deeper ones one in seven (Qwen4-35B-A3B
+IQ3_XXS on 7.4 GiB of free VRAM, 131072 positions: 52-61 tok/s without the drafts, 64-67 with one). Qwen3.8-Flash-Next IQ2_XS on an RTX PRO 4000, served,
+512-token answers: 53.3-54.0 tok/s without the head, 71.7-72.3 with it.
 
 ### Measured
 
@@ -418,6 +775,13 @@ cost of a verify by its rows. Prompt lookup (on by default) adds drafts (up to 5
 the context's n-grams), and a verify carries whichever proposal is worth more. The
 output stays that of plain decoding. Measured on the release with the int4-g64 sidecar: 4.94 tok/s at two drafts against 4.71 at one and 4.12 without MTP on the CPU (2.75 tokens per forward), 4.55 against 4.39 and 3.91 with the Vulkan tier and chain on a Radeon 780M, so two drafts is the default (one on an integrated GPU with 32 or more compute units, the tier and the chain on). The details, the settings and the
 tests are in [speculative.md](speculative.md).
+
+`COLI_DFLASH=<dir>` drafts with a DFlash2 drafter (`incoai/Qwen3.8-Flash-Next-DFlash2`) in
+the head's place on the CUDA chain, its context the four streams after its target layers
+(their sum). On Qwen3.8-Flash-Next IQ2_XS it is at the head's pace at best (3 drafts: 92.0 /
+70.5 / 71.8 tok/s code, prose, a list, the head 91 to 97 / 70 to 71 / 80 to 90): each verify
+row brings its own experts, so the head's cheaper drafts stay the default; see
+[speculative.md](speculative.md#dflash2).
 
 `make -C c qwen38-tiny-mtp-check` adds a head with random weights under the
 release's names to the three tiny fixtures and gates on the head's draft
@@ -548,6 +912,31 @@ real checkpoint, and the honest summary is: on a machine of this class the
 expert tier is not where Qwen3.8's decode time is. The dense trunk (a third of
 the token) and the expert reads (another third, a RAM-cap question) are.
 
+### The int4-g64 sidecar on the CUDA tier
+
+With a whole int4-g64 sidecar ([above](#routed-experts-as-int4-g64)) and `COLI_CUDA=1`, in a
+build without Vulkan or with `COLI_VULKAN=0`, the tier runs in its int4 mode, Qwen3.6's: a
+scale per 64 inputs, fed the planar blocks a RAM slot holds (`qt_source_planar`). It copies
+each expert inside `qt_note` (`qt_note_copies`), as it does FP8 ones: the RAM cache recycles
+its slots, and a slot the CPU keeps interleaved by 16 comes back through a buffer of the
+thread's. The warm start reads the sidecar's records, the history's most used first
+(`.coli_usage`; `COLI_CUDA_TIER_WARM=0` turns it off), and the CUDA chain is on by default with
+a decode step's routed experts in the frame. On Qwen4-35B-A3B the card holds 9,619 of the
+10,240 experts after the trunk and the chain, and decodes at 69.8-76.7 tok/s
+([numbers](#qwen4-35b-a3b)).
+
+The experts the card does not hold go to the chain's host pool (`COLI_CUDA_CHAIN_POOL`), as a
+GGUF's do: page-locked RAM holding the sidecar's records as they are, the history's most used
+first. A decode step's pooled slots are the CPU's, on the pool's server: its threads split each
+expert's rows eight at a time while the card computes its own (`xf_dot_f32_rows` on the planar
+blocks). Through the RAM cache's path one thread read each expert, about 190 us a slot of 1.69
+MiB on an i5-13500, 53 ms of a decode step at `--vram 8`. A prompt chunk's GEMMs read a pooled
+expert's planar blocks over the bus (`CcMoe.planar`, the f16 GEMMs; a card without them keeps the
+pool off), and the chain moves no expert between the pool and the card: the card keeps the warm
+start's set. A build with both backends keeps handing the sidecar to Vulkan by default, as for
+the Qwen3.8 release, whose 64 GiB of int4 experts are mostly off the card. The low-bit sidecars
+and a partial int4 one keep the CUDA tier off.
+
 ### The dense trunk in VRAM (stage 1)
 
 The trunk is the largest fixed cost of a decode token and it is
@@ -649,7 +1038,15 @@ GPU step turns the layer off and the CPU continues from what the card holds.
 Opt-in; `tests/test_qwen38_dn_gpu.c` (`make qwen38-dn-gpu-check`) runs the tiny
 fixture's oracle with the layers on the fake card.
 
-### The chain on the card (`COLI_CUDA_CHAIN=1`)
+### The chain on the card (`COLI_CUDA_CHAIN`)
+
+On by default for a GGUF and for native FP8 experts once the CUDA tier took them;
+`COLI_CUDA_CHAIN=0` turns it off (the measurement below is the FP8 checkpoint).
+With the chain on, the MTP head's routed experts reach the card from a GGUF only
+(`q38cc_head_card`), and where they did not the engine turns speculative decoding
+with the head off (its drafts cost more than they save there; one line says so).
+So on an FP8 checkpoint the default chain leaves MTP off: `Q38_MTP=1` drafts
+anyway, `COLI_CUDA_CHAIN=0` keeps the head drafting on the CPU path as before.
 
 The CUDA twin of the Vulkan chain (`qwen38_chain.h`), on the same ops table qwen36's
 chain uses (`cuda_chain.h`, docs/qwen36-cuda-tier.md "The dense chain on the card"), in
@@ -686,7 +1083,24 @@ copies the DeltaNet state, the conv rings and the PLE ring after each of its row
 device slot; a rejected draft swaps slot r in (`q38cc_rollback`) as the CPU swaps its
 own. A lost device zeroes the state, rebuilds it on the CPU from the prefix record (the
 PLE history replayed) and runs there from then on. `Q38_DN_GPU`'s per-layer step is not
-set up beside the chain; `KV_SLOTS` > 1 keeps the chain off.
+set up beside the chain.
+
+**Several conversations** (`KV_SLOTS` > 1): each conversation's state (its K/V, index and
+pooled-key mirrors, the DeltaNet state and rings) has a place of its own on the card, and one
+decode step takes the rows of every conversation that has one. The MTP head stays unloaded (it
+drafts for one conversation). With
+`COLI_KV_PLAN` the places past the first come out of what the trunk and every expert leave, so a
+model whose experts do not all fit the card plans one place and the other conversations wait for
+it. `COLI_KV_PLACES=N` takes N places out of the expert tier's budget instead, and the experts
+the card then leaves go to the host pool. Qwen4-35B-A3B's int4-g64 experts on the RTX PRO 4000
+at `--ctx 32768` with `KV_SLOTS=4`, each chat a 1k-token prompt and a 256-token answer; with
+`COLI_KV_PLACES=4` a place takes 0.88 GiB, and 8,076 experts stay on the card and 2,164 go to
+the pool:
+
+| | places | 1 chat | 2 at once | 4 at once | 4 at once, first tokens |
+|---|---|---|---|---|---|
+| unset | 1 | 83.1 tok/s | 75.2 tok/s together | 76.4 together | 0.1, 3.6, 6.7, 10.3 s |
+| `COLI_KV_PLACES=4` | 4 | 81.7 | 99.8 together | 129.1 together (32.8-43.6 each) | 0.0, 0.1, 1.1, 2.1 s |
 
 **Measured** (RTX 3070 alone, the FP8 checkpoint, the trunk's 553 matrices as int8 in VRAM, the
 tier at 16 % hits behind it, the usual 49-token prompt, 100 new tokens, two runs each):
@@ -719,6 +1133,32 @@ bounded. The chain's VRAM reserve (`q38cc_reserve_bytes`) counts a segment's str
 verify's copies of the DeltaNet state and the routed experts' scratch of a prompt chunk: with
 2048-row chunks it kept 3.21 GiB where the chain used 3.34-3.51, a verify's copies were refused
 and every verify ran on the CPU (decode 43.6 -> 20.4 tok/s in such a run).
+
+**A short prompt's pooled experts on the CPU** (`q38cc_pc_take`, `COLI_CUDA_CHAIN_POOL_CPU_ROWS`).
+The staging copies every pooled expert of a layer, routed or not: Qwen3.8-Flash-Next IQ2_XS
+on an RTX PRO 4000 copied 18 GB a chunk (1.8 s at 11.8 GB/s) for a prompt of 76 tokens as for
+one of 2048, while a 452-token prompt routes about 1,600 distinct pooled experts, 5.5 rows each.
+A prompt of one chunk now takes the decode table where that pays: the card computes its
+residents, the CPU the pooled slots grouped by expert (`q38cc_pool_groups`: an expert's rows
+through its matrices together, eight output rows at a time where the type has the kernel, the
+decode step's bits per slot), as a decode step's hybrid layers do. Where it pays is measured: at
+the pool's start a 256 MiB copy times the bus and the grouped kernel on four layers' pooled
+experts times a slot; a prompt goes to the CPU where its estimate (rows x top-k x layers x the
+pool's share of the routes x the time a slot) is at most 1.5 times the copy of what a chunk
+stages; after the first prompt the books' share and the prompts' own time a slot replace the
+history's and the probe's. The probe reads high (53 us a slot against 35-44 in the prompts) and
+the history's share too (12.6 % against about 5 %), so a session's first prompt of 700 to 2048
+rows stages as before and the next ones take the CPU. Measured, the served bench (the second of
+two fresh prompts):
+
+| prompt tokens | 76 | 452 | 1012 | 1512 | 1912 | 2612 (staged both) |
+|---|---|---|---|---|---|---|
+| staged, tok/s | 42.7 | 213-215 | 357-367 | 412 | 418 | 392 |
+| on the CPU, tok/s | 206-211 | 480-491 | 500-518 | 437 | 433-439 | 404 |
+
+The index keys of an attention layer now come down in one copy over the rows: a copy a row
+filled the driver's queue on a 1912-row prompt while a hybrid layer held the stream, and the
+host blocked there before serving it; the staged 2612-token prompt gains 3 % from it.
 
 `tests/test_qwen38_cuda_chain.c` (`make qwen38-cuda-chain-check`, in CI beside
 `qwen38-dn-gpu-check`) runs the tiny FP8 fixture's oracle on the fake tier with the
@@ -931,7 +1371,8 @@ placeholder.
 N is not a constant. The resolution is dynamic, so the placeholder count comes
 from the grid the preprocessor chose, and the engine **refuses** a request where
 the prompt and the grid disagree rather than guessing which vectors go where.
-`Q38_MAX_IMAGE_TOKENS` caps it; a 1080p photo is 2040 tokens without one.
+`Q38_MAX_IMAGE_TOKENS` caps it, 2048 unless set: a 1920 x 1080 picture (2040 tokens) goes whole, a larger
+one is shrunk to fit, not cropped.
 
 ```
 make -C c qwen38-vision-serve-check
@@ -950,3 +1391,77 @@ make the server open a connection of the sender's choosing.
 
 One image per request for now -- the engine holds a single pending image, and a
 second arriving before its `SUBMIT` drops the first and says so.
+
+### Positions and the mmproj
+
+**An image moves the positions.** transformers gives a prompt with a picture
+three position axes (`get_rope_index`): the placeholders take their row and
+column in the merged grid, and the text after the picture resumes at
+`start + max(grid)` rather than after all of them, so every later token sits
+`rope_delta` places from its index. The rotary frequencies are split between
+the axes by `rope_parameters.mrope_section` (`[11, 11, 10]` unless the config
+names one), interleaved. The engine now does the same: `q38_vision_attach`
+computes the three positions once per image, and every rotation of a layer --
+the queries and keys, the QSA indexer's, its pooled keys at their block's first
+row -- reads them. Before, the placeholders took 1D positions; a random fixture
+answers regardless, so `qwen38-vision-serve-check` could not see it.
+
+```
+make -C c qwen4-vl-tiny-check
+```
+
+holds the engine to `Qwen4MoeForConditionalGeneration` token for token with one
+image (4 x 8 patches): 16/16, cosine 1.0 on the last logits. The generator also
+runs transformers with 1D positions and refuses the fixture unless the tokens
+differ (11/16 match), so an engine without M-RoPE fails `ref.json`: this
+engine with its positions forced to 1D gives transformers' 1D tokens, 11/16.
+
+What it costs and changes:
+
+- **Without an image nothing changes**: no positions are attached and the text
+  path is the one it was, bit for bit.
+- **With an image the forward runs on the CPU.** The Vulkan and CUDA chains
+  compute their rotation angles from one position, so a prompt with an image
+  takes each chain's CPU step (`q38c_cpu_step`, `q38cc_cpu_step`) until the image
+  is detached. Slower, the same numbers as the CPU.
+- **No drafts beside an image.** The MTP head and DFlash rotate with one
+  position; with an image attached they draft nothing, the lookup drafter
+  stays.
+- **`KV_SLOTS` > 1 refuses an image** (`BAD_IMAGE`): the positions belong to one
+  conversation.
+- **Qwen3.8 changes too**: its images now take the positions transformers gives
+  them, so its answers about a picture differ from before this change.
+
+**The tower from an mmproj.** llama.cpp ships Qwen4's tower as its own GGUF
+(`mmproj-*.gguf`, projector `qwen3vl_merger`, tensors `v.*` and `mm.0`/`mm.2`).
+`coli import` links one found next to the model (or named with `--mmproj`) for
+`qwen4exp` and `qwen4moe`, and writes `vision_config`, `image_token_id` (the
+vocabulary's `<|image_pad|>`) and the M-RoPE sections (the GGUF's
+`rope.dimension_sections`) into `config.json`. A tower with deepstack mergers
+(Qwen3-VL's) is refused; one whose rows are not the model's width, a vocabulary
+without `<|image_pad|>` or sections that do not cover the rotary dimensions leave
+the tower out with a warning, and the directory serves text. The engine opens
+the file `gguf.json` names, or the one `Q38_MMPROJ` names (`0`: none), and reads
+the tower's tensors from it in place of the checkpoint's; the patch embedding's
+two frames (`v.patch_embd.weight` and `.weight.1`) become the checkpoint's one
+kernel. The tower stays resident in F32: Qwen4-35B-A3B's (27 blocks of 1152 and
+a 2048-wide merger, ~447M weights) adds about 1.8 GB of RAM and its load time to
+every run that links it, so a text-only run sets `Q38_VISION=0` or
+`Q38_MMPROJ=0`. `qwen4-vl-tiny-check` runs the fixture both ways: the tower from the
+checkpoint, and a copy of the checkpoint without it plus the same tower written
+as an mmproj.
+
+## Calibrating Metal keep-alive on Apple Silicon
+
+Qwen4 can use a second Metal queue to keep the GPU active during decode. This uses the technique described by [Michele Piperno](https://github.com/JustVugg/colibri/issues/2426#issuecomment-7677124278). The normal engine default is off. `Q38_METAL_KEEPALIVE_MS` accepts an idle window of 1–1000 milliseconds. After that window the worker sleeps until the next decode submission.
+
+Build `qwen38` with `make -C c qwen38 METAL=1`. For energy measurements supply the optional macmon executable (its JSON pipe reports CPU and GPU watts). From the repository root:
+
+```sh
+python3 c/tools/qwen4_mac_calibrate.py --model "$MODEL" --cap 22 --priority energy
+python3 c/tools/qwen4_mac_calibrate.py --model "$MODEL" --cap 22 --priority speed --run prompt.txt
+```
+
+Use the cache cap appropriate to your model and memory budget. The first call runs 18 fresh greedy 160-token decodes in six rounds, one for each ordering of standard Metal, polled wait and 200 ms keep-alive. It checks matching output hashes before saving the measurements. The balanced priority selects [Michele Piperno’s polled wait](https://github.com/JustVugg/colibri/discussions/208#discussioncomment-20477427) (3000 µs window, 25 µs step, keep-alive off). Use `--priority balanced` to run it. The speed policy maximizes median decode tok/s. The energy policy minimizes median CPU-plus-GPU joules per output token and uses standard Metal if power coverage is insufficient. Supply `--meter /path/to/macmon` for a non-default installation.
+
+Profiles live in `~/Library/Caches/colibri/qwen4-metal`. The key includes the Mac identity, OS version, engine and GGUF file metadata, model configuration, thread and engine tuning settings, cache cap and meter. Selecting a different priority reuses the saved trials. Use `--refresh` to replace the measurements or `--cache` to select a different local cache directory.

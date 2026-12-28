@@ -44,6 +44,127 @@ Keep the layout as downloaded: coli recognises the model from
 there to add. `coli info --model ~/Models/Qwen-Image-2.1` lists the parts it
 found and their size on disk.
 
+### Turbo
+
+[`Qwen/Qwen-Image-2.1-Turbo`](https://huggingface.co/Qwen/Qwen-Image-2.1-Turbo) is
+the same pipeline distilled to 8 steps, and runs from its folder as downloaded
+(`coli setup` offers it as `qwen-image-2.1-turbo`). Its scheduler has a static
+shift instead of the base model's dynamic one, and its `model_index.json` names
+the eight sigmas it was distilled on (`sample_sigmas`): at 8 steps, the default,
+those are the schedule; at another count the scheduler's own linear spacing, as
+diffusers does when no sigmas are passed. Its text encoder is the base model's
+byte for byte, and its VAE is the bf16 copy unsloth also publishes.
+
+```sh
+hf download Qwen/Qwen-Image-2.1-Turbo --local-dir ~/Models/Qwen-Image-2.1-Turbo
+```
+
+## GGUF (unsloth)
+
+[`unsloth/Qwen-Image-2.1-GGUF`](https://huggingface.co/unsloth/Qwen-Image-2.1-GGUF)
+and [`unsloth/Qwen-Image-2.1-Turbo-GGUF`](https://huggingface.co/unsloth/Qwen-Image-2.1-Turbo-GGUF)
+hold the diffusion transformer alone, in twelve sizes each, from Q2_K (2.5 GB)
+to F16 (14.2 GB). Their README names the other two parts: the text encoder as a
+Qwen3-VL-8B-Instruct GGUF (whose language model is Qwen-Image-2.1's text
+encoder byte for byte) and the VAE in bf16. Put the three files in one folder
+and import the transformer:
+
+```sh
+hf download unsloth/Qwen-Image-2.1-GGUF qwen-image-2.1-Q4_K_M.gguf --local-dir ~/Models/qimg
+hf download unsloth/Qwen3-VL-8B-Instruct-GGUF Qwen3-VL-8B-Instruct-UD-Q4_K_XL.gguf --local-dir ~/Models/qimg
+hf download unsloth/Qwen-Image-2.1-FP8 vae/qwen_image_2.1_vae_bf16.safetensors --local-dir ~/Models/qimg
+coli import ~/Models/qimg/qwen-image-2.1-Q4_K_M.gguf
+coli run --model ~/Models/qimg/qwen-image-2.1-Q4_K_M.colibri "a red fox in the snow, photograph"
+```
+
+The import writes a folder in the checkpoint's layout (`model_index.json`, each
+part's config, the tokenizer from the text encoder's GGUF) whose transformer
+and text encoder point at the GGUFs where they are; the VAE (0.7 GB) is
+hard-linked, or copied when it is on another drive. It finds a Qwen3-VL-8B GGUF
+and the VAE next to the transformer (its folder, then the parent, a `vae/`
+folder in either); `--text-encoder` and `--vae` name them, and either may also
+be an official Qwen-Image-2.1 folder, whose part is then read where it is. The
+files carry no metadata at all: the import recognises the transformer by its
+tensors, and a Turbo one by `turbo` in its name (`--variant turbo|base` when the
+name does not say). ComfyUI's copy of the VAE (Comfy-Org) is laid out otherwise
+and is refused with the name of the one to use.
+
+With the default `COLI_IMG_BITS=8`, the loader keeps supported sub-8-bit
+weights such as Q4_K and IQ4_XS in their GGUF blocks when the row width
+allows it. The matrix kernels decode those blocks during multiplication.
+Q8_0 can also stay packed for float32 activations. With INT8 activations,
+the loader converts Q8_0 to signed INT8 rows. It uses INT8 rows for large
+F16 and BF16 matrices too. Set `COLI_IMG_NATIVE=0` to convert the packed
+matrices to INT8 rows at load time.
+
+### Metal projections (experimental)
+
+On Apple Silicon, build with `make -C c METAL=1 qwenimage` and set
+`COLI_IMG_METAL=1` to run the transformer's dense projections on Metal.
+
+```sh
+COLI_IMG_METAL=1 c/qwenimage --model ~/Models/Qwen-Image-2.1-Turbo \
+  --prompt "a red fox in the snow, photograph" --width 512 --height 512 \
+  --steps 8 --seed 42 --out fox.png
+```
+
+The Metal kernel reads Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL and IQ4_XS weights
+in their GGUF layout. For signed INT8 rows, the input and output widths must
+both be multiples of 32. Both kernels take float32 activations in batches
+of more than eight rows. The engine reports the total GPU projection count
+and how many of those projections used GGUF blocks.
+
+The CPU handles other block types, smaller batches, attention, the text encoder
+and the VAE. Metal's accumulation order can change the last bits of the result.
+
+### What the files give
+
+Measured on the 8 Zen 4 cores of the timings below, 512x512, 8 steps, seed 42,
+two prompts (a fox in the snow, a photograph; a neon sign that reads "QWEN IMAGE
+2.1"), the engine's defaults (int8 activations in the transformer's blocks). Each
+picture against the same model's bf16 path (`COLI_IMG_BITS=16 COLI_IMG_ACT8=0`,
+which agrees with diffusers to a part in a million), PSNR in dB; the official
+text encoder and VAE, so only the transformer differs. One seed per prompt: the
+numbers rank the files, they do not grade them (unsloth's README gives LPIPS
+over 16 prompts). The RAM is the transformer's once loaded.
+
+| transformer | on disk | in RAM | base: fox | base: sign | Turbo: fox | Turbo: sign |
+|---|---|---|---|---|---|---|
+| the official checkpoint (int8 rows) | 14.2 GB | 7.09 GB | 36.3 | 31.6 | 29.5 | 26.3 |
+| F16 (int8 rows) | 14.2 GB | 7.09 GB | 35.2 | 29.6 | 30.9 | 28.1 |
+| Q8_0 (int8 rows) | 7.6 GB | 7.09 GB | 38.0 | 31.5 | 31.6 | 28.0 |
+| Q6_K_XL | 6.7 GB | 6.40 GB | 31.2 | 31.5 | 31.5 | 22.2 |
+| Q6_K | 6.3 GB | 6.07 GB | 32.2 | 31.3 | 30.1 | 26.9 |
+| Q5_K_M | 5.4 GB | 5.26 GB | 36.6 | 26.8 | 33.7 | 27.4 |
+| Q5_K_S | 4.5 GB | 4.38 GB | 31.2 | 25.6 | 31.2 | 19.4 |
+| Q4_K_M | 4.2 GB | 4.08 GB | 30.9 | 23.0 | 27.1 | 19.4 |
+| Q4_K_S | 3.9 GB | 3.79 GB | 24.9 | 24.3 | 27.6 | 15.9 |
+| Q3_K_XL | 3.6 GB | 3.50 GB | 24.5 | 20.7 | 27.6 | 17.7 |
+| Q3_K_M | 3.2 GB | 3.05 GB | 23.9 | 17.8 | 20.8 | 14.5 |
+| Q3_K_S | 2.7 GB | 2.61 GB | 20.9 | 18.4 | 16.7 | 13.8 |
+| Q2_K | 2.5 GB | 2.35 GB | 24.2 | 19.9 | 17.7 | 13.6 |
+
+- The F16 file computed in bf16 against the checkpoint: 90.1 and 89.2 dB. The
+  file is the checkpoint, the fused gate and proj read as the checkpoint has them.
+- Below Q4 the sign's letters go first; Q4_K_M keeps them readable on Turbo at
+  1024x1024 (the GPU picture below), the base model wants more steps for text
+  anyway (16 rather than 8).
+- The text encoder, with the official transformer and VAE: Qwen3-VL-8B-Instruct's
+  BF16 GGUF gives the checkpoint's picture byte for byte (it is the same model);
+  Q8_0 30.7 and 33.0 dB (7.39 GB of RAM), UD-Q4_K_XL 35.2 and 20.9 (4.29 GB, the
+  sign drawn larger but readable), against the official encoder's 6.95 GB.
+- The bf16 VAE against the official f32 one: 58.4 and 57.8 dB.
+- The README's set (Q4_K_M, UD-Q4_K_XL, the bf16 VAE): 10 GB on disk against
+  33, a `coli run` peak of 5.9 GB against 8.8.
+
+On the CPU the file's blocks cost 1 to 3% of a step against int8 rows of the same
+file (`COLI_IMG_NATIVE=0`), measured interleaved at 8 and 16 threads on Q4_K_M,
+Q2_K and Q6_K (a step 8.3 to 9.4 s either way), for 1.6 to 4.7 GB less RAM. On
+the GPU they are faster: the Vulkan chain decodes them in its tiled GEMM. An RTX
+PRO 4000 (Blackwell, 24 GB) with the README's set, 8 steps: 0.57 s a step at
+512x512, and at 1024x1024 4.24 to 4.34 s a step against 6.04 to 6.22 with int8
+rows, 5.7 GB of RAM against 8.8.
+
 ## RAM
 
 The text encoder's language model and the transformer are held as int8 with
@@ -235,6 +356,40 @@ since the engine draws one image at a time. `GET /v1/models` marks the model
 with `"capabilities": ["image_generation"]` and its size rules;
 `/v1/chat/completions` answers 400 and points to the images endpoint.
 
+## Edit one reference image
+
+Install Pillow in the Python environment that runs `coli`. Pass a PNG,
+JPEG, or WebP reference with `--image`. Colibri resizes it once for the
+text encoder and the DiT. Use the generation options above for output
+size, steps, and seed.
+
+```sh
+coli run --model ~/Models/Qwen-Image-2.1 --image fox.png --size 1024x576 \
+  --seed 42 --out edited.png "Give the fox a blue scarf"
+```
+
+Check `GET /v1/models` for `image_editing`. The server advertises it when
+the model supports edits and the server can import Pillow. Send the
+generation fields to `POST /v1/images/edits` as JSON, plus one `image`
+string containing the file bytes as base64 or an image data URL such as
+`data:image/png;base64,...`. The default body limit is 4 MiB. Set
+`COLI_MAX_BODY` in bytes to change it. Leave `mask` and `strength` out of
+the request.
+
+```sh
+python3 -c 'import base64, json; print(json.dumps({
+    "model": "qwen-image-2.1-colibri",
+    "prompt": "Give the fox a blue scarf",
+    "image": base64.b64encode(open("fox.png", "rb").read()).decode("ascii"),
+    "size": "1024x576",
+    "seed": 42,
+}))' | curl -fsS http://127.0.0.1:8000/v1/images/edits \
+  -H 'Content-Type: application/json' --data-binary @-
+```
+
+Read the PNG from `data[0].b64_json` and the generation metadata from
+`colibri`. Set `"stream": true` for `image_edit.*` events.
+
 ## Timings
 
 Measured on a server with 8 Zen 4 cores (AVX-512, 8 OpenMP threads), 768x512,
@@ -313,12 +468,67 @@ denoising, 7.5 s of VAE (6.1 s of it on the device; 8.0 s on the CPU). At 1024x1
 the VAE takes 24 s on the 780M against the CPU's 28 to 30: an integrated GPU's f32
 products gain little there, a discrete card's more. Loading went from 34 s to 7.5 s in this release: four
 layers at once, each matrix quantized straight from its bf16 rows
-(`COLI_IMG_LOAD_THREADS` sets how many; each holds one matrix's bf16 bytes, up to
-about 140 MB, while it quantizes). On a 1024x1024 step the 780M spends half the
+(`COLI_IMG_LOAD_THREADS` sets how many, 4 by default and 16 with 16 GB available or
+more; each holds one matrix's bf16 bytes, up to about 140 MB, while it quantizes; a DGX
+Spark loads the Turbo checkpoint in 13.6 s with 16 against 38.9 with 4). On a 1024x1024
+step the 780M spends half the
 time in the attention (the image tokens over each other, 4096 of them), the other
 half in the matrices. A discrete card has not been measured on this path yet; the
 matrices-one-by-one path took a 512x512 step in 4.5 s on an RTX 5060 Ti 16 GB
 (#1910), the attention still on the CPU.
+
+### CUDA
+
+A `make qwenimage CUDA=1` build runs the transformer on the CUDA card by itself (`COLI_CUDA=0` or
+`COLI_CUDA_CHAIN=0` keeps the CPU's): `qwenimage_cuchain.h` is the Vulkan chain's twin on the CUDA ops,
+every block of a step on the card with the image rows resident from `img_in` to `proj_out`. The products
+are the chain's matmul on the weights as the file holds them (a GGUF's blocks through the backend's f16
+tensor-core tiles, int8 rows, bf16, f32), the attention the chain's full attention (`cc_attn_full`: every
+image row of a head over the prompt's keys and the image's, f16 `mma.sync`, the softmax online in float),
+and the VAE decodes there too (`qwenimage_vae_cu.h`: the same taps and GEMMs as on Vulkan). The prompt's
+prefix through the blocks and the timestep's modulation use the transformer's matrices on the card as well
+(at 1024x1024 the encoding 8.1 -> 7.3 s, the eight steps 17.3 -> 15.9 s); the text encoder stays on the CPU
+(on the card it saved nothing measurable). The whole
+transformer stays on the card or the CPU runs it: a card without room for every block and a 1024x1024
+step's buffers says so at the start (the Q4_K_M GGUF's is 4.1 GB, the int8 checkpoint's 7.1).
+
+On the int8 checkpoint, where the card has the blocks' matrices as halves beside them with room to spare, the
+products run as the reference engine's: each int8 matrix becomes halves on the card once (code times its
+row's scale), a product's rows go to halves once for the matrices that share them (q, k, v; gate, up) and
+cuBLASLt's f16 GEMM with f32 sums runs them (Linux CUDA builds; the library loaded at run time). The norms
+and SwiGLU write the next product's halves themselves. `COLI_IMG_H16=0` keeps the chain's tiles.
+
+The prompt's pass through the blocks (its keys and values for every step) runs on the card too, a causal
+attention over its rows: `COLI_IMG_PREFIX_DEV=0` gives it back to the CPU.
+
+With the f16 products the attention runs as the reference engine's as well (CUDA sm_80 and later, head
+dim 128): one pass norms and turns q and k and writes them and v as halves head by head, and an `mma.sync`
+flash attention writes its outputs as halves straight into the next product; `COLI_IMG_QA=0` keeps
+`cc_attn_full`. The VAE's 3x3 convolutions take the same f16 GEMM (taps scaled by 2^-7 into halves, the
+product scaled back).
+
+On a DGX Spark (GB10) with the int8 Turbo checkpoint, serve mode, 8 steps, against the chain's tiles:
+
+| 1024x1024 | before | after |
+|---|---|---|
+| prompt | 2.9 s | 1.3 s |
+| eight steps | 22.6 s | 8.3 s |
+| VAE | 4.2 s | 3.2 s |
+
+The pictures stay 56 to 65 dB from the tiles' ones.
+
+Measured on an RTX PRO 4000 (24 GB, 70 W) with the Turbo Q4_K_M GGUF and the Qwen3-VL-8B UD-Q4_K_XL text
+encoder, 8 steps, one `qwenimage` run (load included):
+
+| | 512x512 | 1024x1024 |
+|---|---|---|
+| CPU (the same machine's 14 cores) | 96 s, 10.1 s a step | |
+| Vulkan, the chain | 15.2 s, 0.58 s a step | 46.6 s, 4.2 s a step, VAE 4.3 s |
+| CUDA | 12.1 s, 0.41 s a step | 23.7 s, 1.59 s a step, VAE 3.4 s |
+
+Against the CPU's 512x512 picture the CUDA one scores 29.4 dB and the Vulkan one 29.8 (the device sums in
+other orders and the products take f16 operands, and eight steps carry that on); by eye they cannot be
+told apart. The VAE on the card gives the CPU's pixels within one in 255 (95.9 dB).
 
 Every stage of the engine is checked against the diffusers pipeline: on the
 real checkpoint in f32 the text encoder, all eight denoising steps and the VAE

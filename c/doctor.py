@@ -464,10 +464,14 @@ def windows_backend_dll(image):
     and coli_cuda.dll otherwise. That string is the build marker. The GLM/Qwen
     banner "[CUDA] mode: routed experts" is only printed by those two engines;
     a Kimi K3 CUDA_DLL host links the same loader and prints [K3-CUDA] instead.
-    DeepSeek V4 has its own pair and is not this function's job.
+    nemochonk's CUDA_DLL build loads kernels of its own, nemochonk_cuda.dll
+    (nemochonk.c's nc_gpu_load). DeepSeek V4 has its own pair and is not this
+    function's job.
     """
     if not image or b"[DSV4 CUDA]" in image:
         return None
+    if b"nemochonk_cuda.dll" in image:
+        return "nemochonk_cuda.dll"
     if b"coli_hip.dll" in image:
         return "coli_hip.dll"
     if b"coli_cuda.dll" in image:
@@ -496,10 +500,91 @@ def vulkan_loader_present():
                   "/usr/local/lib"))
 
 
+# What backend_metal.o compiles into every METAL=1 engine (backend_metal.mm's
+# coli_metal_init messages, outside any #if). Metal.framework is linked, not loaded
+# at run time, and macOS has no ldd: without these a working Metal build read as
+# "GPU detected but the engine is CPU-only" (#2921).
+_METAL_MARKERS = (b"[metal] pipeline failed", b"[metal] shader compile failed")
+# Metal is switched on at run time, and not the same way in every engine, so the
+# engine is told by its own messages:
+#   qwen36 ([qwen36-metal], qwen36_metal.m): on unless COLI_METAL=0 (atoi), not with
+#     KV_SLOTS > 1 (qwen36.c q36 graph eligibility);
+#   Kimi K3 ([K3-METAL], kimi_k3.c): K3_METAL non-zero (atoi), not with KV_SLOTS > 1.
+#     The name K3_METAL itself is in every engine, through coli_env.h's table;
+#   Inkling ([inkling2], inkling.c and its headers): COLI_METAL starting with '1' and no
+#     NOGPU; an Inkling-2 model also needs INK2_METAL starting with '1', and a build with
+#     neither CUDA nor Vulkan ("runs on the CPU in this build") keeps Inkling-2 on the CPU;
+#   colibri and glm53: COLI_METAL non-zero (atoi).
+_METAL_ON_BY_DEFAULT = b"[qwen36-metal]"
+_METAL_K3 = b"[K3-METAL]"
+_METAL_INKLING = b"[inkling2]"
+_METAL_INKLING2_CPU = b"Inkling-2 runs on the CPU in this build"
+
+
+def _atoi(value):
+    """C's atoi() of an environment value, as the engines read their switches."""
+    match = re.match(r"\s*([+-]?\d+)", value or "")
+    return int(match.group(1)) if match else 0
+
+
+def _metal_engine(image):
+    if _METAL_ON_BY_DEFAULT in image:
+        return {"metal_engine": "qwen36", "metal_switch": "COLI_METAL", "metal_default": True}
+    if _METAL_K3 in image:
+        return {"metal_engine": "kimi_k3", "metal_switch": "K3_METAL", "metal_default": False}
+    if _METAL_INKLING in image:
+        return {"metal_engine": "inkling", "metal_switch": "COLI_METAL", "metal_default": False,
+                "inkling2_cpu_build": _METAL_INKLING2_CPU in image}
+    return {"metal_engine": "other", "metal_switch": "COLI_METAL", "metal_default": False}
+
+
+def _inkling2_model(model):
+    """config.json's model_type (or text_config's) starts with inkling2, as inkling.c
+    ink_snap_v2 reads it."""
+    try:
+        config = json.loads(Path(model, "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return False
+    if not isinstance(config, dict):
+        return False
+    text = config.get("text_config") if isinstance(config.get("text_config"), dict) else {}
+    return any(str(c.get("model_type") or "").startswith("inkling2") for c in (config, text))
+
+
+def metal_active(linkage, env=None, kv_slots=1, model=None):
+    """(on, switch, why): whether a Metal engine (cuda_linkage's "metal") runs on the GPU
+    with this environment, the variable that turns it on, and when it is off why, in the
+    words of the check."""
+    env = os.environ if env is None else env
+    switch = linkage.get("metal_switch") or "COLI_METAL"
+    value = env.get(switch)
+    engine = linkage.get("metal_engine")
+    slots = max(int(kv_slots or 1), _atoi(env.get("KV_SLOTS")))
+    if linkage.get("metal_default"):
+        if value is not None and _atoi(value) == 0:
+            return False, switch, f"{switch}={value} keeps it on the CPU"
+    elif engine == "inkling":
+        if not (value or "").startswith("1"):
+            return False, switch, f"{switch}=1 runs it on the Apple GPU"
+        if env.get("NOGPU") is not None:
+            return False, switch, "NOGPU keeps it on the CPU"
+        if model is not None and _inkling2_model(model):
+            if linkage.get("inkling2_cpu_build"):
+                return False, switch, "Inkling-2 runs on the CPU in a build without CUDA or Vulkan"
+            if not (env.get("INK2_METAL") or "").startswith("1"):
+                return False, "INK2_METAL", "an Inkling-2 model also needs INK2_METAL=1"
+    elif _atoi(value) == 0:
+        return False, switch, f"{switch}=1 runs it on the Apple GPU"
+    if engine in ("qwen36", "kimi_k3") and slots > 1:
+        return False, switch, f"KV_SLOTS={slots} keeps it on the CPU (one conversation's state on the GPU)"
+    return True, switch, None
+
+
 def cuda_linkage(engine_path):
     """Return the engine's GPU linkage state without loading the executable or a GPU
     runtime: its CUDA/HIP runtime, else (a VK=1 build) the Vulkan loader it opens,
-    reported with "vulkan": True."""
+    reported with "vulkan": True, else (a METAL=1 build) "metal": True. Metal is part
+    of macOS, so a Metal build is never missing its runtime."""
     engine = Path(engine_path)
     if not engine.is_file():
         return {"linked": False, "missing": False}
@@ -513,6 +598,8 @@ def cuda_linkage(engine_path):
     if any(name in image for name in _VULKAN_LOADER_NAMES):
         present = vulkan_loader_present()
         return {"linked": present, "missing": not present, "vulkan": True}
+    if any(marker in image for marker in _METAL_MARKERS):
+        return {"linked": True, "missing": False, "metal": True, **_metal_engine(image)}
     return state
 
 
@@ -532,9 +619,10 @@ def _runtime_linkage(engine):
             return {"linked": False, "missing": False}
         # A HIP/ROCm build links libamdhip64 (never libcudart), so match both
         # vendors here or a working AMD engine is reported CPU-only (#663). Mirrors
-        # the vendor-aware probe cuda_binary() already uses in c/coli.
+        # the vendor-aware probe cuda_binary() already uses in c/coli. A SYCL=1 build
+        # (an Intel card) links libsycl, as sycl_binary() in c/coli reads it.
         lines = [line for line in result.stdout.splitlines()
-                 if "libcudart" in line or "libamdhip64" in line]
+                 if "libcudart" in line or "libamdhip64" in line or "libsycl" in line]
         return {"linked": any("not found" not in line for line in lines),
                 "missing": any("not found" in line for line in lines)}
     if sys.platform == "win32":
@@ -643,9 +731,13 @@ def run_doctor(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0, *,
             checks.append(_check("model.family", "fail", str(error)))
     else:
         checks.append(_check("model.family", "skip", "family detection requires a valid config"))
-    tokenizer = model / "tokenizer.json"
-    checks.append(_check("model.tokenizer", "pass" if tokenizer.is_file() else "fail",
-                         "tokenizer.json found" if tokenizer.is_file() else "tokenizer.json is missing"))
+    candidates = ("tokenizer.json",)
+    if resolved is not None:
+        family = resolved.descriptor
+        candidates = (family.tokenizer_file,) + family.tokenizer_fallbacks
+    found = next((name for name in candidates if (model / name).is_file()), None)
+    checks.append(_check("model.tokenizer", "pass" if found else "fail",
+                         f"{found} found" if found else f"{candidates[0]} is missing"))
     if model.is_dir() and os.access(model, os.W_OK):
         checks.append(_check("storage.persistence", "pass", "model directory can store usage and KV state"))
     elif model.is_dir():
@@ -681,6 +773,12 @@ def run_doctor(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0, *,
 
     detected_gpus = discover_gpus() if gpus is None else list(gpus)
     linkage = cuda_linkage(engine) if linkage is None else linkage
+    if linkage.get("vulkan") and linkage.get("linked") and gpu_indices:
+        # --gpu on a Vulkan build names Vulkan devices, numbered as the engine enumerates
+        # them (COLI_VK_DEV, COLI_VK_DEV2), not the CUDA/ROCm inventory (#2127)
+        from setup_hw import detect_vulkan
+        detected_gpus = [dict(device, index=index) for index, device
+                         in enumerate(detect_vulkan().get("devices", [])[:8])]
     selected_gpus = detected_gpus
     if gpu_indices is not None:
         wanted = set(gpu_indices)
@@ -688,6 +786,12 @@ def run_doctor(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0, *,
 
     if gpu_indices == []:
         checks.append(_check("accelerator.gpu", "skip", "GPU use was explicitly disabled"))
+    elif (linkage.get("vulkan") and linkage.get("linked") and gpu_indices
+          and (len(gpu_indices) > 2 or len(set(gpu_indices)) != len(gpu_indices))):
+        # what coli refuses for a Vulkan build: COLI_VK_DEV and one different COLI_VK_DEV2
+        checks.append(_check("accelerator.gpu", "fail",
+                             "a Vulkan build takes one device index, or two different ones",
+                             requested=gpu_indices))
     elif gpu_indices is not None and len(selected_gpus) != len(set(gpu_indices)):
         checks.append(_check("accelerator.gpu", "fail", "one or more requested GPUs were not detected",
                              requested=gpu_indices, detected=[gpu["index"] for gpu in detected_gpus]))
@@ -701,6 +805,23 @@ def run_doctor(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0, *,
         checks.append(_check("accelerator.gpu", "pass", "Vulkan engine; the loader is installed "
                              "(COLI_VULKAN=1 runs the expert tier and the dense chain on the GPU)",
                              devices=[gpu["index"] for gpu in selected_gpus]))
+    elif linkage.get("metal") and linkage.get("linked"):
+        metal = [gpu for gpu in selected_gpus if gpu.get("backend") == "metal"]
+        on, switch, why = metal_active(linkage, kv_slots=kv_slots, model=model)
+        if not metal:
+            checks.append(_check("accelerator.gpu", "warn",
+                                 "the engine is a Metal build but no Metal GPU was detected; "
+                                 "it runs on the CPU"))
+        elif on:
+            checks.append(_check("accelerator.gpu", "pass",
+                                 "Metal engine on the Apple GPU (unified memory)",
+                                 devices=[gpu["index"] for gpu in metal], unified=True,
+                                 switch=switch))
+        else:
+            # a Metal build that this environment leaves on the CPU, as the engine will
+            checks.append(_check("accelerator.gpu", "warn",
+                                 f"Metal engine, but it runs on the CPU here: {why}",
+                                 devices=[gpu["index"] for gpu in metal], switch=switch))
     elif selected_gpus and linkage.get("missing"):
         checks.append(_check("accelerator.gpu", "fail", "GPU runtime library is missing"))
     elif selected_gpus and linkage.get("linked"):
@@ -722,16 +843,27 @@ def run_doctor(model, ram_gb=0, context=4096, gpu_indices=None, vram_gb=0, *,
         # passing discovered GPUs through here made doctor contradict its own
         # accelerator check and emit CUDA-only tuning advice. Keep inventory
         # details in accelerator.gpu above, but build an executable plan below.
-        cuda = linkage.get("linked") and not linkage.get("vulkan")
+        cuda = linkage.get("linked") and not linkage.get("vulkan") and not linkage.get("metal")
         plan_gpus = detected_gpus if cuda else []
         plan_gpu_indices = gpu_indices if cuda else []
         plan_vram_gb = vram_gb if cuda else 0
+        if (linkage.get("metal") and linkage.get("linked") and gpu_indices != []
+                and metal_active(linkage, kv_slots=kv_slots, model=model)[0]):
+            # a Metal engine that runs on the GPU here: the Apple GPU as the planner knows
+            # it (identity only, unified memory, no VRAM budget to spend:
+            # resource_plan._discover_metal_gpus), so the plan's device line reads
+            # "Metal ... unified memory" instead of a CPU-only plan (#2921)
+            plan_gpus = [gpu for gpu in detected_gpus if gpu.get("backend") == "metal"]
+            plan_gpu_indices = gpu_indices
         # a Vulkan engine: the plan of a COLI_VULKAN=1 run (the dense weights on the device,
         # the Vulkan line), not the CPU path's
         # Ambient COLI_VULKAN must not give a CPU binary a Vulkan plan, and
         # an explicit CPU selection disables this path even in a VK build.
         vulkan_active = linkage.get("vulkan") and linkage.get("linked") and gpu_indices != []
         plan_env = dict(os.environ, COLI_VULKAN="1" if vulkan_active else "0")
+        if vulkan_active and gpu_indices:
+            # --gpu N: the device the launcher opens with COLI_VK_DEV=N (#2127)
+            plan_env["COLI_VK_DEV"] = str(gpu_indices[0])
         plan = build_plan(model, ram_gb, context, plan_gpu_indices, plan_vram_gb,
                           available_memory=available_memory, available_disk=available_disk,
                           gpus=plan_gpus, kv_slots=kv_slots, env=plan_env)
@@ -884,9 +1016,9 @@ def run_image_doctor(model, engine_path, available_memory=None):
     checks.append(_check("engine.binary", "pass" if engine_ok else "fail",
                          "engine executable is ready" if engine_ok else "engine is not built",
                          path=str(engine)))
-    available_memory = memory_available() if available_memory is None else available_memory
     plan = None
     try:
+        available_memory = memory_available() if available_memory is None else available_memory
         plan = plan_image_model(model, available_memory or None)
         on_demand = plan["modes"]["text_encoder_on_demand"]
         resident = plan["modes"]["resident"]
@@ -903,6 +1035,8 @@ def run_image_doctor(model, engine_path, available_memory=None):
                              on_demand_peak_bytes=on_demand["peak_bytes"]))
         for warning in plan["warnings"]:
             checks.append(_check("model.weights", "warn", warning))
+    except CgroupError as error:
+        checks.append(_check("memory.ram", "fail", str(error)))
     except (OSError, ValueError, KeyError) as error:
         checks.append(_check("model.weights", "fail", str(error)))
     statuses = {item["status"] for item in checks}
@@ -967,6 +1101,8 @@ def run_decision_doctor(model, engine_path, available_memory=None):
             status, summary = "fail", f"{needed / 1e9:.1f} GB of f32 weights do not fit in RAM"
         checks.append(_check("memory.ram", status, summary, available_bytes=available_memory,
                              weight_bytes=needed, params=params))
+    except CgroupError as error:
+        checks.append(_check("memory.ram", "fail", str(error)))
     except (OSError, ValueError, struct.error) as error:
         checks.append(_check("model.weights", "fail", f"model.safetensors: {error}"))
     statuses = {item["status"] for item in checks}

@@ -13,6 +13,28 @@ Use an AI coding assistant? Ask it to set up colibri following [docs/AI_SETUP.md
 
 ---
 
+## The download way: nothing to build
+
+Each release has a **terminal bundle** for your system: the launcher with its own Python, so nothing has to
+be installed (no Python, no compiler, no CUDA toolkit).
+
+| System | Download |
+|---|---|
+| Linux (x86-64) | `colibri-terminal-<version>-linux-x86_64.tar.gz` |
+| Linux (arm64) | `colibri-terminal-<version>-linux-aarch64.tar.gz` |
+| Windows | `colibri-terminal-<version>-windows-x86_64.zip` |
+| macOS (Apple silicon) | `colibri-terminal-<version>-macos-arm64.tar.gz` |
+
+Unpack it and run `bin/colibri launch` (on Windows `bin\colibri launch`). It finds your hardware, lets you
+pick a model, fetches the **engine package** for your machine from the same release, checks it, downloads the
+model and opens the chat:
+
+- an NVIDIA card on Linux: CUDA (every card from the RTX 30 series on; the NVIDIA driver is all it needs);
+- another GPU, and Windows: Vulkan (`--backend cuda` takes CUDA on Windows);
+- Apple silicon: Metal; no GPU: the CPU.
+
+Later, `bin/colibri start` starts it straight away and `bin/colibri stop` stops it.
+
 ## The one-step way
 
 **Windows:** download the repository (on GitHub: **Code**, then **Download ZIP**,
@@ -30,26 +52,40 @@ cd colibri
 Both run `coli setup`, which does the rest:
 
 1. **Finds your hardware**: RAM, free disk where the model goes, CPU features,
-   and GPUs (any Vulkan GPU with its memory, NVIDIA cards through nvidia-smi).
-2. **Recommends a model that fits**, in a short numbered menu with download
-   sizes; Enter takes the recommendation. "Fits" means the part of the model
-   that always stays in RAM (the dense part) plus a minimum expert cache fit
-   in your RAM, and the download fits on your disk.
+   and GPUs (any Vulkan GPU with its memory, NVIDIA cards through nvidia-smi,
+   Intel cards from the PCI list).
+2. **Recommends the model that runs best there**, in a short numbered menu
+   with download sizes and each model's estimated decode speed; Enter takes the
+   recommendation. It measures the RAM's bandwidth (two seconds), reads each
+   card's memory and bandwidth (from the CUDA driver, else from its name) and
+   the disk's kind (NVMe, SSD, HDD), and estimates each model on the backend
+   it would get: all on the card, half on the card and half in RAM, in RAM, or
+   streaming experts from the disk ([`c/model_fit.py`](../c/model_fit.py),
+   fitted to measured runs). The default is the most capable model that
+   decodes at 20 tok/s or more, a slower one discounted by how far it falls
+   short; one that streams from the disk counts at half its estimate. A model
+   fits at all when its dense part and a minimum expert cache fit in RAM and
+   the download on the disk.
 3. **Gets the engine**: it builds it for your machine when a compiler is
    there, with Vulkan or CUDA when your GPU can use it, or downloads the
-   prebuilt one when there is no compiler (CPU, and on Linux and Windows
-   Vulkan too). If a package is missing for
+   prebuilt one when there is no compiler (CPU, and on x86-64 Linux and
+   Windows Vulkan too). If a package is missing for
    your GPU it prints the exact command to install it and carries on with the
    CPU; nothing is installed system-wide without you. Run the setup again once
    you have installed it, and it rebuilds the engine for the GPU. CUDA is used
    only when the installed CUDA toolkit can build for your card: CUDA 13, for
    example, no longer builds for Maxwell, Pascal or Volta cards (a V100), so
    there the setup says so and uses Vulkan. If a GPU build fails anyway, it
-   moves to the next one (CUDA, then Vulkan, then the CPU) and tells you where
-   the build log is.
+   moves to the next one (CUDA, then the SYCL backend, then Vulkan, then the
+   CPU) and tells you where the build log is. An Intel card (Arc B-series, Arc
+   Pro B50, B60, B70, Data Center GPU Max) runs on the SYCL backend: when the
+   oneAPI compiler or the GPU's compute runtime is missing, the setup lists the
+   packages and the commands and installs them only if you say yes
+   ([Intel GPUs](#intel-gpus-the-sycl-backend) below), and it ends with a
+   check that the card computes what the CPU computes.
 4. **Downloads the model** with progress and resume. Interrupt it whenever you
    like: running it again continues where it stopped.
-5. **Starts colibri** and opens the dashboard in your browser, and prints the
+5. **Starts colibri** and opens the chat in your browser, and prints the
    addresses other apps can use.
 
 What you see on Linux (on Windows the same, in the window `START-HERE.bat` opens):
@@ -65,13 +101,16 @@ Your machine
   GPU     Intel(R) Iris(R) Xe Graphics via Vulkan 1.3 (integrated, shares RAM)
   System  Ubuntu 24.04 LTS
 
+Measured: RAM 27 GB at 44 GB/s, integrated GPU Intel(R) Iris(R) Xe Graphics, disk NVMe
+
 Models that fit this machine
-  (fits = the dense part, which always stays in RAM, plus a minimum expert cache fit in RAM, and the download fits on the disk)
-   1) Qwen3.6-35B-A3B                   23 GB   runs from RAM         [recommended]
-      general chat with thinking and tools; int4-gs64 container; the whole model fits in RAM (20 GB)
-   2) Qwen3-Coder-30B-A3B               19 GB   runs from RAM
-      coding model with tool calls, no thinking; int4-gs64 container; the whole model fits in RAM (18 GB)
-   3) DeepSeek V4 Flash REAP 150B       85 GB   streams from the SSD
+  (the speed is an estimate of decode here: the bytes a token reads over the bandwidth that serves them, as measured on this machine)
+   1) Qwen3.6-35B-A3B                    23 GB   ~13.8 tok/s, Vulkan    [recommended]
+      general chat with thinking and tools; int4-gs64 container; every weight in RAM, the integrated GPU (Intel(R) Iris(R) Xe Graphics)
+   2) Qwen3-Coder-30B-A3B                19 GB   ~15.4 tok/s, Vulkan
+      coding model with tool calls, no thinking; int4-gs64 container; every weight in RAM, the integrated GPU (Intel(R) Iris(R) Xe Graphics)
+   3) Inkling-2-Mini UD-IQ2_XXS           9 GB   ~11.2 tok/s, CPU
+      Inkling-2-Mini with 2-bit experts, for 8 to 16 GB of RAM; unsloth's GGUF; every weight in RAM (9 of 23 GB), the CPU
    ...
   (2 more fit too: `--all` lists them, `--model ID` picks one)
   (4 more need more RAM or disk: `coli setup --list` shows why)
@@ -104,8 +143,49 @@ download through Windows' `curl.exe` into the same folder.
 Useful options (`c/coli setup --help` lists them all): `--yes` takes every
 default without asking, `--model ID` picks a model (`--list` shows the ids
 against your machine), `--dir DIR` puts the models elsewhere, `--no-gpu` keeps
-everything on the CPU, `--backend vulkan` (or `cuda`) picks the GPU path
-yourself, `--model-dir DIR` uses a model you already have.
+everything on the CPU, `--backend vulkan` (or `cuda`, or `sycl` for an Intel
+card) picks the GPU path yourself, `--gpu 1` picks the Intel card, `--install`
+installs what the SYCL backend needs without asking, `--model-dir DIR` uses a
+model you already have.
+
+### Intel GPUs: the SYCL backend
+
+On Linux, an Intel card runs on colibri's SYCL backend (Level Zero), built
+with Intel's oneAPI compiler. What it needs:
+
+- the card's kernel driver: `xe` (Linux 6.12 and newer for the Arc B-series;
+  `lspci -k` shows it), and your user in the group that owns
+  `/dev/dri/renderD*` (`render`);
+- the oneAPI DPC++/C++ compiler, `intel-oneapi-compiler-dpcpp-cpp`, from
+  Intel's oneAPI repository;
+- the GPU's compute runtime with Level Zero and `ocloc`: on Ubuntu 25.04 and
+  newer, and Debian 13, `intel-opencl-icd libze-intel-gpu1 libze1 intel-ocloc`
+  from the distribution (an older release takes Intel's packages,
+  <https://dgpu-docs.intel.com>).
+
+`coli setup` checks all of this, shows what is missing with the exact
+commands, and asks before it runs them (`sudo` asks for your password). Say
+no, and it prints the commands and carries on with the CPU; run them yourself
+and rerun the setup. By hand, on Ubuntu:
+
+```bash
+curl -fsSL https://apt.repos.intel.com/intel-gpg-keys/GPG-PUB-KEY-INTEL-SW-PRODUCTS.PUB \
+  | sudo gpg --dearmor --yes -o /usr/share/keyrings/oneapi-archive-keyring.gpg
+echo 'deb [signed-by=/usr/share/keyrings/oneapi-archive-keyring.gpg] https://apt.repos.intel.com/oneapi all main' \
+  | sudo tee /etc/apt/sources.list.d/oneAPI.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y intel-oneapi-compiler-dpcpp-cpp intel-opencl-icd libze-intel-gpu1 libze1 intel-ocloc libhwloc15
+python3 c/coli setup --backend sycl --gpu 0
+```
+
+The build is `make qwen36 SYCL=1 SYCL_DEVICES=bmg` (`pvc` for a Data Center
+GPU Max) in oneAPI's environment; the setup reads `setvars.sh` for it and
+keeps the library folders the engine needs, so nothing has to be sourced
+afterwards. Before it saves the configuration it runs the Level Zero checks:
+the card listed, a kernel on it bit-checked against the CPU, the engine's
+first answer on it. `coli doctor --gpu` runs them again later. The details:
+[AI_SETUP.md](AI_SETUP.md#how-the-engine-build-is-chosen) and
+[c/sycl/README.md](../c/sycl/README.md).
 
 The rest of this page is the same thing done by hand, step by step.
 
@@ -143,9 +223,12 @@ CPU-only by default.
 > (`ARCH=native` unlocks the vector instructions your chip actually has), or if
 > you plan to hack on the engine.
 >
-> **On ARM64 Linux (AWS Graviton, Ampere, Raspberry Pi, aarch64 VMs) there is no
-> shortcut**: the published Linux archive is x86_64 only. Build from source —
-> sections 1 and 2 work unchanged, and the engine needs no ARM-specific flags.
+> **On ARM64 Linux (AWS Graviton, Ampere, Raspberry Pi, aarch64 VMs)** take
+> `colibri-<version>-linux-aarch64.tar.gz`. It is built for plain armv8-a, so it
+> starts on a Raspberry Pi 4 as well, and runs on the CPU only. A core with the
+> dot-product instructions (Raspberry Pi 5, Graviton, Ampere) runs the SDOT/SMMLA
+> int8/int4 kernels only in an engine built on it: build from source for that —
+> sections 1 and 2 work unchanged.
 
 ### Linux (Ubuntu / Debian)
 
@@ -206,8 +289,13 @@ easy path.
 Install [MSYS2](https://www.msys2.org/), open the **UCRT64** shell, and run:
 
 ```bash
-pacman -S --needed mingw-w64-ucrt-x86_64-gcc make git python
+pacman -S --needed mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-libgomp make git python
 ```
+
+`libgomp` is its own package since gcc 16; without it the link fails with
+`cannot find -lgomp`. An MSYS2 whose package list predates gcc 16 answers
+`target not found: mingw-w64-ucrt-x86_64-libgomp` and installs nothing: run
+`pacman -Syu` first, or leave that package out (its gcc still brings libgomp).
 
 ### macOS
 
@@ -384,6 +472,7 @@ emulator or a hypervisor that reports fewer features than it runs).
 | Topic | Doc |
 |---|---|
 | Windows native build (and CUDA DLL) | [docs/windows.md](windows.md) |
+| Intel GPUs: the SYCL backend | [c/sycl/README.md](../c/sycl/README.md) |
 | Tuning: cache, prefetch, speculation | [docs/tuning.md](tuning.md) |
-| OpenAI-compatible API + web dashboard | [docs/api.md](api.md) |
+| OpenAI-compatible API + the chat in the browser | [docs/api.md](api.md) |
 | Every environment variable | [docs/ENVIRONMENT.md](ENVIRONMENT.md) |

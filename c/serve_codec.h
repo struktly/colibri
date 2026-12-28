@@ -34,6 +34,10 @@ typedef enum {
      * receives it: the gateway sends it only after the engine announced decide=1 in
      * its CAPS line. */
     COLI_SERVE_COMMAND_DECIDE,
+    /* TRANSCRIBE <id> <slot> <bytes>\n<payload>\n: audio transcription request.
+     * Payload is JSON: {"filename":"...","audio_b64":"...","language":..., ...}.
+     * The engine answers with a TRANSCRIPT frame followed by DONE. */
+    COLI_SERVE_COMMAND_TRANSCRIBE,
 } ColiServeCommandKind;
 
 typedef enum {
@@ -74,6 +78,8 @@ typedef struct {
      * stesso namespace di decode_batch.h, non un secondo dialetto. */
     int logprobs;
     int pin;        /* SUBMIT pin=1, vedi decode_batch.h */
+    int has_seed;   /* SUBMIT seed=<n>, vedi decode_batch.h */
+    unsigned long long seed;
     unsigned char *payload;
 } ColiServeCommand;
 
@@ -160,6 +166,8 @@ static inline void coli_serve_classify_line(
         command->kind = COLI_SERVE_COMMAND_IMAGE;
     else if (name_size == 6 && !memcmp(name, "DECIDE", 6))
         command->kind = COLI_SERVE_COMMAND_DECIDE;
+    else if (name_size == 10 && !memcmp(name, "TRANSCRIBE", 10))
+        command->kind = COLI_SERVE_COMMAND_TRANSCRIBE;
     else
         return;
     while (*cursor == ' ' || *cursor == '\t') cursor++;
@@ -172,13 +180,60 @@ static inline void coli_serve_classify_line(
     }
 }
 
+/* Read an already-sized SUBMIT body into caller-owned buffers. Header dialect,
+ * allocation and NUL termination remain with the caller. EOF means a short
+ * payload/extension read; BAD_FRAME means a missing or invalid delimiter. */
+static inline ColiServeReadResult coli_serve_read_submit_body(
+    FILE *input, void *payload, size_t payload_bytes,
+    void *extension, size_t extension_bytes, int require_exact_lf)
+{
+    if ((payload_bytes && fread(payload, 1, payload_bytes, input) != payload_bytes) ||
+        (extension_bytes && fread(extension, 1, extension_bytes, input) != extension_bytes))
+        return COLI_SERVE_READ_EOF;
+    int terminator = fgetc(input);
+    if (terminator == EOF || (require_exact_lf && terminator != '\n'))
+        return COLI_SERVE_READ_BAD_FRAME;
+    return COLI_SERVE_READ_OK;
+}
+
+static inline ColiServeReadResult coli_serve_skip_body(
+    FILE *input, uint64_t total_bytes, int require_exact_lf)
+{
+    unsigned char sink[4096];
+    uint64_t left = total_bytes;
+    while (left) {
+        size_t chunk = left > sizeof(sink) ? sizeof(sink) : (size_t)left;
+        if (fread(sink, 1, chunk, input) != chunk)
+            return COLI_SERVE_READ_BAD_FRAME;
+        left -= chunk;
+    }
+    int terminator = fgetc(input);
+    if (terminator == EOF)
+        return COLI_SERVE_READ_BAD_FRAME;
+    if (require_exact_lf) {
+        if (terminator != '\n') return COLI_SERVE_READ_BAD_FRAME;
+    } else if (terminator != '\n' && !(terminator == '\r' && fgetc(input) == '\n')) {
+        return COLI_SERVE_READ_BAD_FRAME;
+    }
+    return COLI_SERVE_READ_OK;
+}
+
+static inline ColiServeReadResult coli_serve_reject_framed(
+    FILE *input, int has_len, uint64_t total_bytes, int require_exact_lf)
+{
+    if (!has_len) return COLI_SERVE_READ_BAD_FRAME;
+    return coli_serve_skip_body(input, total_bytes, require_exact_lf) == COLI_SERVE_READ_OK
+               ? COLI_SERVE_READ_BAD_REQUEST
+               : COLI_SERVE_READ_BAD_FRAME;
+}
+
 static inline ColiServeReadResult coli_serve_read_command_alloc(
     FILE *input, const ColiServeWireProfile *profile, ColiServeCommand *command,
     void *(*allocate)(size_t))
 {
     char *line;
     size_t count = 0;
-    char *fields[10];
+    char *fields[12];   /* command + eight positional fields + three extension keys */
     int nfields = 0;
 
     if (!input || !profile || !command) return COLI_SERVE_READ_BAD_FRAME;
@@ -199,7 +254,11 @@ static inline ColiServeReadResult coli_serve_read_command_alloc(
             line[count] = 0;
             coli_serve_classify_line(line, command);
             free(line);
-            return COLI_SERVE_READ_BAD_REQUEST;
+            return (command->kind == COLI_SERVE_COMMAND_SUBMIT ||
+                    command->kind == COLI_SERVE_COMMAND_IMAGE ||
+                    command->kind == COLI_SERVE_COMMAND_DECIDE)
+                       ? COLI_SERVE_READ_BAD_FRAME
+                       : COLI_SERVE_READ_BAD_REQUEST;
         }
         line[count++] = (char)ch;
     }
@@ -212,8 +271,11 @@ static inline ColiServeReadResult coli_serve_read_command_alloc(
         while (*cursor == ' ' || *cursor == '\t') cursor++;
         if (!*cursor) break;
         if (nfields == (int)(sizeof(fields) / sizeof(fields[0]))) {
+            int framed = !strcmp(fields[0], "SUBMIT") ||
+                         !strcmp(fields[0], "IMAGE") ||
+                         !strcmp(fields[0], "DECIDE");
             free(line);
-            return COLI_SERVE_READ_BAD_REQUEST;
+            return framed ? COLI_SERVE_READ_BAD_FRAME : COLI_SERVE_READ_BAD_REQUEST;
         }
         fields[nfields++] = cursor;
         while (*cursor && *cursor != ' ' && *cursor != '\t') cursor++;
@@ -228,11 +290,40 @@ static inline ColiServeReadResult coli_serve_read_command_alloc(
     else if (!strcmp(fields[0], "CANCEL")) command->kind = COLI_SERVE_COMMAND_CANCEL;
     else if (!strcmp(fields[0], "IMAGE")) command->kind = COLI_SERVE_COMMAND_IMAGE;
     else if (!strcmp(fields[0], "DECIDE")) command->kind = COLI_SERVE_COMMAND_DECIDE;
+    else if (!strcmp(fields[0], "TRANSCRIBE")) command->kind = COLI_SERVE_COMMAND_TRANSCRIBE;
     else {
         free(line);
         return COLI_SERVE_READ_IGNORED;
     }
     if (nfields < 2 || strlen(fields[1]) >= sizeof(command->id)) {
+        if (command->kind == COLI_SERVE_COMMAND_IMAGE) {
+            uint64_t pbytes = 0;
+            int has_len = (nfields >= 3 && coli_serve_parse_u64(fields[2], &pbytes));
+            free(line);
+            return coli_serve_reject_framed(input, has_len, pbytes, 0);
+        }
+        if (command->kind == COLI_SERVE_COMMAND_DECIDE ||
+            command->kind == COLI_SERVE_COMMAND_TRANSCRIBE) {
+            uint64_t pbytes = 0;
+            int has_len = (nfields >= 4 && coli_serve_parse_u64(fields[3], &pbytes));
+            free(line);
+            return coli_serve_reject_framed(input, has_len, pbytes, 0);
+        }
+        if (command->kind == COLI_SERVE_COMMAND_SUBMIT) {
+            int pos = nfields;
+            for (int f = 7; f < nfields; f++)
+                if (strchr(fields[f], '=')) { pos = f; break; }
+            uint64_t pbytes = 0, ebytes = 0;
+            int has_len = (pos >= 4 && coli_serve_parse_u64(fields[3], &pbytes));
+            if (has_len && pos >= 8) {
+                if (!profile->allow_extension_bytes || !coli_serve_parse_u64(fields[7], &ebytes))
+                    has_len = 0;
+            }
+            if (has_len && pbytes > UINT64_MAX - ebytes) has_len = 0;
+            free(line);
+            return coli_serve_reject_framed(input, has_len, pbytes + ebytes,
+                                            profile->require_exact_lf);
+        }
         free(line);
         return COLI_SERVE_READ_BAD_REQUEST;
     }
@@ -250,6 +341,8 @@ static inline ColiServeReadResult coli_serve_read_command_alloc(
          * farsene: lasciarlo nello stream sposterebbe il frame successivo di
          * qualche megabyte e il gateway leggerebbe pixel come se fossero
          * un'intestazione. Per questo il rifiuto vive nel chiamante, non qui. */
+        uint64_t skip_bytes = 0;
+        int has_len = (nfields >= 3 && coli_serve_parse_u64(fields[2], &skip_bytes));
         if (nfields != 5 ||
             !coli_serve_parse_u64(fields[2], &command->payload_bytes) ||
             !coli_serve_parse_i32(fields[3], &command->grid_h) ||
@@ -257,7 +350,7 @@ static inline ColiServeReadResult coli_serve_read_command_alloc(
             command->payload_bytes > profile->max_payload_bytes ||
             command->grid_h < 1 || command->grid_w < 1) {
             free(line);
-            return COLI_SERVE_READ_BAD_REQUEST;
+            return coli_serve_reject_framed(input, has_len, skip_bytes, 0);
         }
         free(line);
         command->payload = (unsigned char *)allocate((size_t)command->payload_bytes + 1);
@@ -276,17 +369,20 @@ static inline ColiServeReadResult coli_serve_read_command_alloc(
         }
         return COLI_SERVE_READ_OK;
     }
-    if (command->kind == COLI_SERVE_COMMAND_DECIDE) {
-        /* DECIDE <id> <slot> <bytes>\n<payload>\n. Same rule as IMAGE: the payload
-         * is consumed whenever the header parses, so an engine that cannot decide
-         * answers with an ERROR and the next frame still starts on a header. */
+    if (command->kind == COLI_SERVE_COMMAND_DECIDE ||
+        command->kind == COLI_SERVE_COMMAND_TRANSCRIBE) {
+        /* DECIDE or TRANSCRIBE <id> <slot> <bytes>\n<payload>\n. Same rule as IMAGE: the
+         * payload is consumed whenever the header parses, so an engine that cannot decide
+         * (or transcribe) answers with an ERROR and the next frame still starts on a header. */
+        uint64_t skip_bytes = 0;
+        int has_len = (nfields >= 4 && coli_serve_parse_u64(fields[3], &skip_bytes));
         if (nfields != 4 ||
             !coli_serve_parse_i32(fields[2], &command->slot) ||
             !coli_serve_parse_u64(fields[3], &command->payload_bytes) ||
             command->payload_bytes > profile->max_payload_bytes ||
             command->slot < 0) {
             free(line);
-            return COLI_SERVE_READ_BAD_REQUEST;
+            return coli_serve_reject_framed(input, has_len, skip_bytes, 0);
         }
         free(line);
         command->payload = (unsigned char *)allocate((size_t)command->payload_bytes + 1);
@@ -315,13 +411,28 @@ static inline ColiServeReadResult coli_serve_read_command_alloc(
     int positional = nfields;
     for (int f = minimum_fields; f < nfields; f++)
         if (strchr(fields[f], '=')) { positional = f; break; }
+    uint64_t skip_pbytes = 0, skip_ebytes = 0;
+    int has_len = (positional >= 4 && coli_serve_parse_u64(fields[3], &skip_pbytes));
+    if (has_len && positional >= 8) {
+        if (!profile->allow_extension_bytes || !coli_serve_parse_u64(fields[7], &skip_ebytes))
+            has_len = 0;
+    }
+    if (has_len && skip_pbytes > UINT64_MAX - skip_ebytes)
+        has_len = 0;
     command->logprobs = 0;
     command->pin = 0;
+    command->has_seed = 0;
+    command->seed = 0;
+    int token_ids = 0;
     if (positional < nfields) {
         char ext[128]; size_t used = 0; ext[0] = 0;
         for (int f = positional; f < nfields; f++) {
             size_t need = strlen(fields[f]) + 1;
-            if (used + need + 1 >= sizeof ext) { free(line); return COLI_SERVE_READ_BAD_REQUEST; }
+            if (used + need + 1 >= sizeof ext) {
+                free(line);
+                return coli_serve_reject_framed(input, has_len, skip_pbytes + skip_ebytes,
+                                                profile->require_exact_lf);
+            }
             ext[used++] = ' ';
             memcpy(ext + used, fields[f], need);
             used += need - 1;
@@ -329,9 +440,16 @@ static inline ColiServeReadResult coli_serve_read_command_alloc(
         {
             ColiSubmit tmp;
             memset(&tmp, 0, sizeof tmp);
-            if (!coli_submit_ext(ext, &tmp)) { free(line); return COLI_SERVE_READ_BAD_REQUEST; }
+            if (!coli_submit_ext(ext, &tmp)) {
+                free(line);
+                return coli_serve_reject_framed(input, has_len, skip_pbytes + skip_ebytes,
+                                                profile->require_exact_lf);
+            }
             command->logprobs = tmp.logprobs;
             command->pin = tmp.pin;
+            command->has_seed = tmp.has_seed;
+            command->seed = tmp.seed;
+            token_ids = tmp.tok_ids;
         }
     }
     if (positional < minimum_fields || positional > maximum_fields ||
@@ -339,7 +457,8 @@ static inline ColiServeReadResult coli_serve_read_command_alloc(
         (positional >= 9 && (!profile->allow_prefix_hint ||
                           !profile->allow_extension_bytes))) {
         free(line);
-        return COLI_SERVE_READ_BAD_REQUEST;
+        return coli_serve_reject_framed(input, has_len, skip_pbytes + skip_ebytes,
+                                        profile->require_exact_lf);
     }
     command->extension_bytes = 0;
     command->prefix_bytes = 0;
@@ -365,7 +484,8 @@ static inline ColiServeReadResult coli_serve_read_command_alloc(
         (profile->require_finite_sampling &&
          (!isfinite(command->temperature) || !isfinite(command->top_p)))) {
         free(line);
-        return COLI_SERVE_READ_BAD_REQUEST;
+        return coli_serve_reject_framed(input, has_len, skip_pbytes + skip_ebytes,
+                                        profile->require_exact_lf);
     }
     free(line);
 
@@ -376,18 +496,21 @@ static inline ColiServeReadResult coli_serve_read_command_alloc(
     size_t extension_bytes = (size_t)command->extension_bytes;
     command->payload = allocate(payload_bytes + 1 + extension_bytes);
     if (!command->payload) return COLI_SERVE_READ_NOMEM;
-    if (fread(command->payload, 1, payload_bytes, input) != payload_bytes ||
-        (extension_bytes &&
-         fread(command->payload + payload_bytes + 1, 1, extension_bytes, input) !=
-             extension_bytes)) {
+    if (coli_serve_read_submit_body(input, command->payload, payload_bytes,
+            command->payload + payload_bytes + 1, extension_bytes,
+            profile->require_exact_lf) != COLI_SERVE_READ_OK) {
         coli_serve_command_dispose(command);
         return COLI_SERVE_READ_BAD_FRAME;
     }
     command->payload[payload_bytes] = 0;
-    int terminator = fgetc(input);
-    if (terminator == EOF || (profile->require_exact_lf && terminator != '\n')) {
-        coli_serve_command_dispose(command);
-        return COLI_SERVE_READ_BAD_FRAME;
+    /* Shared-reader consumers tokenize text; none implements ids=1. Consume a
+     * well-framed body before refusing it so callers that continue do not read
+     * its bytes as commands. Keep the request ID for their error response.
+     * GLM's numeric-header reader implements token IDs separately. */
+    if (token_ids) {
+        free(command->payload);
+        command->payload = NULL;
+        return COLI_SERVE_READ_BAD_REQUEST;
     }
     return COLI_SERVE_READ_OK;
 }
@@ -448,6 +571,19 @@ static inline int coli_serve_write_data_lp(
     return fflush(output) == 0;
 }
 
+/* Prompt read-out keeps the token position before the family-computed numeric
+ * tail. Token decoding and logprob arithmetic remain with the engine. */
+static inline int coli_serve_write_echo_lp(
+    FILE *output, const char *id, const void *data, size_t bytes,
+    int position, const char *tail)
+{
+    if (fprintf(output, "ECHO %s %zu %d%s\n", id, bytes, position, tail ? tail : "") < 0 ||
+        (bytes && fwrite(data, 1, bytes, output) != bytes) ||
+        fputc('\n', output) == EOF)
+        return 0;
+    return fflush(output) == 0;
+}
+
 /* Engine-authenticated structured tool output. The payload is opaque to this
  * transport; the gateway applies the active family parser. A zero-byte frame
  * declares the sideband authoritative for the request, so ordinary DATA that
@@ -485,6 +621,14 @@ static inline int coli_serve_write_error(FILE *output, const char *id, const cha
     return fputc('\n', output) != EOF && fflush(output) == 0;
 }
 
+static inline int coli_serve_clamp_cached_tokens(int cached_tokens, int prompt_tokens)
+{
+    int cached = cached_tokens < 0 ? 0 : cached_tokens;
+    if (prompt_tokens >= 0 && cached > prompt_tokens)
+        cached = prompt_tokens;
+    return cached;
+}
+
 static inline int coli_serve_write_done(
     FILE *output, const char *id, const ColiServeDone *done)
 {
@@ -492,6 +636,18 @@ static inline int coli_serve_write_done(
                 done->completion_tokens, done->tokens_per_second,
                 done->cache_hit_percent, done->rss_gb, done->prompt_tokens,
                 done->length_limited) < 0)
+        return 0;
+    return fflush(output) == 0;
+}
+
+static inline int coli_serve_write_done_cached(
+    FILE *output, const char *id, const ColiServeDone *done, int cached_tokens)
+{
+    if (fprintf(output, "DONE %s STAT %d %.3f %.1f %.2f %d %d cached=%d\n", id,
+                done->completion_tokens, done->tokens_per_second,
+                done->cache_hit_percent, done->rss_gb, done->prompt_tokens,
+                done->length_limited,
+                coli_serve_clamp_cached_tokens(cached_tokens, done->prompt_tokens)) < 0)
         return 0;
     return fflush(output) == 0;
 }
@@ -518,6 +674,19 @@ static inline int coli_serve_format_done(
                          done->completion_tokens, done->tokens_per_second,
                          done->cache_hit_percent, done->rss_gb,
                          done->prompt_tokens, done->length_limited);
+    return count >= 0 && (size_t)count < capacity ? count : -1;
+}
+
+static inline int coli_serve_format_done_cached(
+    char *output, size_t capacity, const char *id, const ColiServeDone *done,
+    int cached_tokens)
+{
+    int count = snprintf(output, capacity,
+                         "DONE %s STAT %d %.3f %.1f %.2f %d %d cached=%d\n", id,
+                         done->completion_tokens, done->tokens_per_second,
+                         done->cache_hit_percent, done->rss_gb,
+                         done->prompt_tokens, done->length_limited,
+                         coli_serve_clamp_cached_tokens(cached_tokens, done->prompt_tokens));
     return count >= 0 && (size_t)count < capacity ? count : -1;
 }
 

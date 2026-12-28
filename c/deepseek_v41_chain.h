@@ -71,6 +71,7 @@
  * layers, then the second device's from the streams it hands over; a lost second device
  * leaves the CPU to run its layers from there (the host's state is current: nothing to
  * rebuild), and both chains go off. */
+#include "coli_kv_plan.h"   /* COLI_KV_PLAN: the KV for the whole context at once */
 #include "vk_chain.h"
 #include "vk_kvsplit.h"
 
@@ -97,7 +98,19 @@ typedef struct {
     int lo, d;                                 /* its layers start at lo, on device d (vkc_device) */
     int n;                                     /* the layers on the device: lo..lo+n-1 (a partial chain) */
     VkcBuf *cmd, *ld;                          /* the handoff: the candidate mask and the index list, down */
+    VkcBuf *lw_xs, *lw_hp, *lw_ds;             /* a prompt layer by layer: every row's streams, FFN mix, shared expert, */
+    VkcBuf *lw_list, *lw_mask;                 /* list (the selection an index source left for the layers after it) and candidate mask */
+    float *lw_in, *lw_out;                     /* and the routed experts' rows, in and out (host) */
+    size_t lw_cap;
+    /* KV_SLOTS > 1 (serve_mux): a place a conversation, its window rings, compressed rows and index keys on the
+     * device behind their own watermarks (v41c_place_*); pl_cur the place the chain's arrays are now */
+    struct V41cPlace *pl; int npl, pl_cur, pl_full, mux_held;   /* mux_held: the conversation the arrays hold, slot + 1 (0 none) */
+    unsigned long long pl_clock, pl_switches, pl_handed;
 } V41Chain;
+typedef struct V41cPlace {
+    int slot, win_valid, Wd; unsigned long long used;
+    VkcBuf **win, **ckv, **ikey; int *kv_valid, *ccap;
+} V41cPlace;
 
 static V41Chain *g_v41c;
 static int g_vk_chain = 0;
@@ -108,7 +121,6 @@ static VkcFit g_v41c_fit2;
 static int g_v41c_fit2_on;
 static V41Chain *v41c_of(int d) { return d ? g_v41c2 : g_v41c; }
 static const char *v41c_name(const V41Chain *ch) { return ch && ch->d ? "deepseek_v41 dev2" : "deepseek_v41"; }
-static int v41c_dev2_wanted(void) { const char *e = getenv("COLI_VK_CHAIN_DEV2"); return !(e && *e == '0'); }
 static int v41c_own(const V41Chain *ch, int i) { return i >= ch->lo && i < ch->lo + ch->n; }
 
 /* The window ring's extra rows at setup: COLI_VK_CHAIN_ROWS when set, else 512; a forward
@@ -280,6 +292,31 @@ static ColiVkTensor *v41c_wb(const WB *w) {
 
 /* wo_a for the per-head reader (vkc_mla_hgemv): a GGUF's in the reader's form */
 static ColiVkTensor *v41c_w8h(const W8 *w) { return w->gx ? v41c_gq(w->q, w->gt, w->O, w->I, 1) : v41c_w8(w); }
+/* A GGUF's wo_a as its output groups' GEMMs, each group's rows in the file's blocks (as wo_b
+ * goes up), not the per-head reader's floats: the reader takes every row of a prompt chunk
+ * through the whole matrix again (8192 x 4096 floats a layer of V4.1-Flash, 128 MiB, 40
+ * layers 5 GiB of the device), a GEMM reads each tile once for all the chunk's rows.
+ * COLI_VK_V41_WOA=0: the per-head reader. */
+#define V41C_OG_MAX 64
+static int v41c_woa_groups(const W8 *w, int og, int ol) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_VK_V41_WOA"); on = !(e && *e == '0'); }
+    return on && w->gx && w->q && og >= 1 && og <= V41C_OG_MAX && ol % 16 == 0 && w->O == og * ol &&
+           v41c_gq_fmt(w->gt, w->I, 0) >= 0;
+}
+static const uint8_t *v41c_woa_rows(const W8 *w, int g, int ol) {   /* group g's first row (16-row interleave kept) */
+    const int64_t rb = gq_row_bytes(w->gt, w->I);   /* an interleaved type's: 16 of them step a group */
+    return rb > 0 ? w->q + (size_t)g * ol * (size_t)rb : NULL;
+}
+static ColiVkTensor *v41c_woa_group(const W8 *w, int g, int ol) {
+    const uint8_t *q = v41c_woa_rows(w, g, ol);
+    return q ? v41c_gq(q, w->gt, ol, w->I, 0) : NULL;
+}
+static int v41c_woa_up(const W8 *w, int og, int ol) {
+    if (!v41c_woa_groups(w, og, ol)) return v41c_w8h(w) != NULL;
+    for (int g = 0; g < og; g++) if (!v41c_woa_group(w, g, ol)) return 0;
+    return 1;
+}
 
 /* ---- the host's writes: the device's copies follow ------------------------------------- */
 static void v41c_lower_one(Model *m, V41Chain *ch, int pos) {
@@ -295,6 +332,152 @@ static void v41c_lower_one(Model *m, V41Chain *ch, int pos) {
     }
 }
 static void v41c_lower(Model *m, int pos) { for (int d = 0; d < 2; d++) v41c_lower_one(m, v41c_of(d), pos); }   /* both chains */
+static int g_v41c_mode;   /* the chain's mode before a stop (v41c_retry brings it back) */
+/* A request after the chain stopped with the device alive (vkc_frame_failed): the chain again where vkc_chain_retry
+ * says so. The host's state is canonical: every watermark down to 0, so the next forward takes every row up. */
+static void v41c_retry(Model *m) {
+    V41Chain *ch = v41c_of(0);
+    if (g_vk_chain || !ch || !ch->ok || !ch->failed || !vkc_chain_retry("deepseek_v41")) return;
+    v41c_lower(m, 0);
+    for (int k = 0; ch->pl && k < ch->npl; k++) {   /* every place's conversation from the host */
+        V41cPlace *p = &ch->pl[k];
+        p->win_valid = 0;
+        for (int i = 0; p->kv_valid && i < m->c.n_layers; i++) p->kv_valid[i] = 0;
+    }
+    for (int d = 0; d < 2; d++) if (v41c_of(d)) v41c_of(d)->failed = 0;
+    g_vk_chain = g_v41c_mode ? g_v41c_mode : 1;
+}
+/* ---- several conversations at once (KV_SLOTS > 1, serve_mux) ---------------------------------------
+ * A place a conversation on the device: its window rings, compressed rows and index keys, behind their own
+ * watermarks; the compressor's group goes up at every forward as before. The host's state stays canonical, so a
+ * place goes from one conversation to another with its watermarks down and nothing read back. v41_mux_bind loads
+ * the bound conversation's place (v41c_mux_enter); a decode step runs a lone forward of each conversation in turn,
+ * each on its own place. Places need one device, no split, the mirrors planned whole (COLI_KV_PLAN); otherwise a
+ * conversation that takes the device takes its rows up from the host whole (every watermark down). */
+static int g_v41c_places_plan = -1;   /* the places the tier left room for, -1 unplanned */
+/* KV_SLOTS > 1 with COLI_KV_PLAN: the places past the chain's own, kept out of the expert tier's budget: as many as
+ * half the device's free memory holds when the tier is sized (qwen38's rule); a place at the whole context */
+static size_t v41c_places_plan_bytes(Model *m) {
+    if (g_v41_mux_slots < 2 || !coli_kv_plan() || !g_vk_ready) return 0;
+    const Cfg *c = &m->c;
+    size_t per = 0;
+    for (int i = 0; i < c->n_layers; i++) {
+        const int r = c->compress_ratio[i];
+        per += (size_t)(c->window + v41c_rows()) * c->head_dim * 4;
+        if (c->kv_source[i] && r > 0) per += (size_t)(c->max_positions / r) * ((size_t)c->head_dim + c->index_head_dim) * 4;
+    }
+    const size_t margin = (size_t)512 << 20, avail = vkc_dev_avail() / 2;
+    int p = 1;
+    while (p < g_v41_mux_slots && (size_t)p * per + margin <= avail) p++;
+    g_v41c_places_plan = p;
+    fprintf(stderr, "[v41] KV plan: %d of KV_SLOTS=%d conversations keep their state on the device, %.2f GiB each\n",
+            p, g_v41_mux_slots, per / 1073741824.0);
+    vkc_set_places_room((size_t)(p - 1) * per);   /* the prompt chunks leave it too */
+    return (size_t)(p - 1) * per;
+}
+static int v41c_places_want(const V41Chain *ch) {
+    return g_v41_mux_slots > 1 && ch && ch->ok && !ch->failed && !g_v41c2 && !ch->ks.on && coli_kv_plan();
+}
+static void v41c_place_save(V41Chain *ch) {
+    if (!ch->pl || ch->pl_cur < 0) return;
+    V41cPlace *p = &ch->pl[ch->pl_cur];
+    p->win = ch->win; p->ckv = ch->ckv; p->ikey = ch->ikey; p->kv_valid = ch->kv_valid; p->ccap = ch->ccap;
+    p->win_valid = ch->win_valid; p->Wd = ch->Wd;
+}
+static int v41c_place_load(V41Chain *ch, Model *m, int k) {
+    V41cPlace *p = &ch->pl[k];
+    if (p->Wd != ch->Wd) {   /* the rings grew since this place's: its own at the chain's size, its rows up again */
+        for (int i = ch->lo; i < ch->lo + ch->n; i++) {
+            vkc_free(p->win[i]);
+            if (!(p->win[i] = vkc_buf((size_t)ch->Wd * m->c.head_dim * sizeof(float), VKC_DEV))) return 0;
+        }
+        p->Wd = ch->Wd; p->win_valid = 0;
+    }
+    ch->win = p->win; ch->ckv = p->ckv; ch->ikey = p->ikey; ch->kv_valid = p->kv_valid; ch->ccap = p->ccap; ch->win_valid = p->win_valid;
+    ch->pl_cur = k;
+    return 1;
+}
+static size_t v41c_place_bytes(const V41Chain *ch, const Model *m) {
+    const Cfg *c = &m->c; size_t b = 0;
+    for (int i = 0; i < c->n_layers; i++) {
+        const int r = c->compress_ratio[i], own = v41c_own(ch, i);
+        if (own) b += (size_t)ch->Wd * c->head_dim * 4;
+        if (c->kv_source[i] && r > 0)
+            b += (size_t)(c->max_positions / r) * ((own ? (size_t)c->head_dim : 0) + (size_t)c->index_head_dim) * 4;
+    }
+    return b;
+}
+static int v41c_place_new(V41Chain *ch, Model *m) {
+    const int L = m->c.n_layers;
+    if (ch->pl_full || ch->npl >= g_v41_mux_slots || (g_v41c_places_plan > 0 && ch->npl >= g_v41c_places_plan)) return -1;
+    const size_t need = v41c_place_bytes(ch, m), fr = vkc_dev_avail();
+    V41cPlace p; memset(&p, 0, sizeof p); p.slot = -1; p.Wd = ch->Wd;
+    /* a place the plan kept room for leaves 64 MiB free; one past a plan, 512 */
+    int ok = need + ((size_t)(g_v41c_places_plan > 0 ? 64 : 512) << 20) <= fr;
+    if (ok) {
+        p.win = calloc((size_t)L, sizeof *p.win); p.ckv = calloc((size_t)L, sizeof *p.ckv); p.ikey = calloc((size_t)L, sizeof *p.ikey);
+        p.kv_valid = calloc((size_t)L, sizeof(int)); p.ccap = calloc((size_t)L, sizeof(int));
+        ok = p.win && p.ckv && p.ikey && p.kv_valid && p.ccap;
+    }
+    for (int i = ch->lo; i < ch->lo + ch->n && ok; i++)   /* the rings; the compressed rows and keys come with v41c_cache */
+        ok = (p.win[i] = vkc_buf((size_t)ch->Wd * m->c.head_dim * sizeof(float), VKC_DEV)) != NULL;
+    if (ok) { ch->pl[ch->npl] = p; return ch->npl++; }
+    for (int i = 0; p.win && i < L; i++) vkc_free(p.win[i]);
+    free(p.win); free(p.ckv); free(p.ikey); free(p.kv_valid); free(p.ccap);
+    ch->pl_full = 1;
+    fprintf(stderr, "[VK] deepseek_v41 chain: %d conversation%s state on the device (one more takes %.2f GiB, %.2f GiB free); "
+                    "the others hand a place over\n", ch->npl, ch->npl == 1 ? "'s" : "s'", need / 1073741824.0, fr / 1073741824.0);
+    return -1;
+}
+/* v41_mux_bind bound slot's conversation to the Model: the chain takes it up */
+static void v41c_mux_enter(Model *m, int slot) {
+    V41Chain *ch = v41c_of(0);
+    if (!g_vk_chain || !ch || !ch->ok || ch->failed || slot < 0 || g_v41_mux_slots < 2) return;
+    if (!v41c_places_want(ch)) {   /* no places: the conversation's rows up from the host whole */
+        if (slot + 1 != ch->mux_held) { v41c_lower(m, 0); ch->mux_held = slot + 1; }
+        return;
+    }
+    if (!ch->pl) {
+        if (!(ch->pl = calloc((size_t)g_v41_mux_slots, sizeof *ch->pl))) { ch->mux_held = 0; v41c_lower(m, 0); return; }
+        ch->npl = 1; ch->pl_cur = 0;
+        v41c_place_save(ch);
+        ch->pl[0].slot = slot; ch->mux_held = slot + 1;
+        v41c_lower(m, 0);   /* whatever the arrays held, this conversation's rows from the host */
+        fprintf(stderr, "[VK] deepseek_v41 chain: KV_SLOTS=%d: each conversation's state on the device while there is room "
+                        "(%.2f GiB a conversation), a lone decode step of each in turn\n", g_v41_mux_slots, v41c_place_bytes(ch, m) / 1073741824.0);
+        return;
+    }
+    ch->pl_clock++;
+    int k = -1;
+    for (int j = 0; j < ch->npl && k < 0; j++) if (ch->pl[j].slot == slot) k = j;
+    if (k == ch->pl_cur) { ch->pl[k].used = ch->pl_clock; ch->mux_held = slot + 1; return; }
+    v41c_place_save(ch);
+    int fresh = 0;
+    if (k < 0) {
+        for (int j = 0; j < ch->npl && k < 0; j++) if (ch->pl[j].slot < 0) k = j;
+        if (k < 0) k = v41c_place_new(ch, m);
+        if (k < 0) {   /* the place used longest ago: the host holds its conversation's state, nothing read back */
+            for (int j = 0; j < ch->npl; j++) if (j != ch->pl_cur && (k < 0 || ch->pl[j].used < ch->pl[k].used)) k = j;
+            if (k < 0) k = ch->pl_cur;
+            ch->pl_handed++;
+        }
+        fresh = 1;
+    }
+    if (!v41c_place_load(ch, m, k)) {   /* its rings refused: the chain off, the host's state (canonical) from here */
+        g_v41c_mode = g_vk_chain; g_vk_chain = 0; ch->failed = 1;
+        fprintf(stderr, "[VK] deepseek_v41 chain: a place's window rings refused; the chain off, the host's path from here\n");
+        return;
+    }
+    if (fresh) { ch->pl[k].slot = slot; v41c_lower(m, 0); }
+    ch->pl[k].used = ch->pl_clock; ch->mux_held = slot + 1; ch->pl_switches++;
+}
+static void v41c_places_report(void) {
+    V41Chain *ch = v41c_of(0);
+    if (!ch || !ch->pl) return;
+    int held = 0; for (int k = 0; k < ch->npl; k++) held += ch->pl[k].slot >= 0;
+    fprintf(stderr, "[VK] deepseek_v41 chain: KV_SLOTS=%d: %d conversations' state on the device (%d places), %llu switches "
+                    "between them, %llu handed over\n", g_v41_mux_slots, held, ch->npl, ch->pl_switches, ch->pl_handed);
+}
 static void v41c_cpu_step(Model *m, int start_pos) { v41c_lower(m, start_pos); }      /* a CPU forward from start_pos */
 static void v41c_rollback(Model *m, int committed_end) { v41c_lower(m, committed_end); }  /* rows past it rejected */
 static void v41c_reset(Model *m) { v41c_lower(m, 0); }
@@ -358,7 +541,7 @@ static int v41c_clean_at(const Model *m, int b) {
  * prompt chunk and the pools' granularity. The CPU runs layers N.. and the head; the
  * streams of every row and the last site's mix cross to the host once per forward
  * (v41c_forward), with the host state the CPU's layers read from a chain layer: the
- * candidate mask (m->candidates) and the index list (m->shared_topk). A chain layer that
+ * candidate blocks (m->candidates) and the index list (m->shared_topk). A chain layer that
  * reads the index keys of a CPU layer (the published-key rule) reads the host's rows, as
  * the CPU's layer order has them, from a mirror of that layer's keys. */
 static int v41c_scratch(V41Chain *ch, Model *m, int rows, int ctx);
@@ -392,7 +575,10 @@ static size_t v41c_layer_bytes(const Model *m, int i, int rows, int dho, int vie
     const Layer *l = m->gguf && m->L ? &m->L[i] : NULL;
     T(10, H * D, nm, 0); T(10, H * D, nm, 0);                          /* the mHC mix matrices */
     T8(&l->wq_a, D, QL, 0); T8(&l->wq_b, QL, nh * hd, 0); T8(&l->wkv, D, hd, 0);
-    T8(&l->wo_a, nh * hd / og, og * ol, 1);                            /* wo_a whole, the chain's */
+    if (l && v41c_woa_groups(&l->wo_a, og, ol)) {                     /* wo_a's groups in the file's blocks */
+        int f_ = v41c_gq_fmt(l->wo_a.gt, nh * hd / og, 0);
+        for (int g = 0; g < og; g++) T(f_, nh * hd / og, ol, 0);
+    } else T8(&l->wo_a, nh * hd / og, og * ol, 1);                     /* wo_a whole, the chain's */
     for (int g = 0; views && g < og; g++) T(12, nh * hd / og, ol, FP8_TILE);   /* and per group, the per-matrix path's */
     T8(&l->wo_b, og * ol, D, 0);
     T8(&l->sh_w1, D, c->moe_inter, 0); T8(&l->sh_w3, D, c->moe_inter, 0); T8(&l->sh_w2, c->moe_inter, D, 0);
@@ -459,7 +645,7 @@ static int v41c_fit_now(Model *m) {
      * layers' own set: no device-only placement there, the head on the host), its
      * pipelines up now */
     int n0 = g_v41_fit.n;
-    if (g_v41_partial && n0 > 0 && n0 < L && v41c_dev2_wanted() && getenv("COLI_VK_DEV2") && coli_vk_dev2_open_env()) {
+    if (g_v41_partial && n0 > 0 && n0 < L && vkc_dev2_wanted() && getenv("COLI_VK_DEV2") && coli_vk_dev2_open_env()) {
         int b = n0;
         while (b > 0 && !v41c_clean_at(m, b)) b--;
         if (b != n0 && g_v41_fit.forced) {
@@ -518,7 +704,7 @@ static int v41c_layer_up(V41Chain *ch, Model *m, int i, const char **why) {
     Cfg *c = &m->c; Layer *l = &m->L[i];
     int r = c->compress_ratio[i];
     *why = "a matrix the device refused";
-    int ok = v41c_w8(&l->wq_a) && v41c_w8(&l->wq_b) && v41c_w8(&l->wkv) && v41c_w8h(&l->wo_a) && v41c_w8(&l->wo_b) &&
+    int ok = v41c_w8(&l->wq_a) && v41c_w8(&l->wq_b) && v41c_w8(&l->wkv) && v41c_woa_up(&l->wo_a, c->o_groups, c->o_lora) && v41c_w8(&l->wo_b) &&
              v41c_w8(&l->sh_w1) && v41c_w8(&l->sh_w3) && v41c_w8(&l->sh_w2);
     if (ok && c->kv_source[i]) ok = v41c_wb(&l->comp_wkv) && (r <= 1 || v41c_wb(&l->comp_wgate)) && v41c_wb(&l->idx_wk);
     if (ok && c->index_source[i] && r > 0) ok = v41c_w8(&l->idx_wq_b) && v41c_wb(&l->idx_wproj);
@@ -539,6 +725,8 @@ static void v41c_layer_free(V41Chain *ch, Model *m, int i) {
     const WB *wb[] = {&l->comp_wkv, &l->comp_wgate, &l->idx_wk, &l->idx_wproj};
     if (ch->d) {   /* the second device's own copies */
         for (size_t k = 0; k < sizeof w8 / sizeof *w8; k++) v41c_d2_forget(w8[k]->q);
+        for (int g = 1; g < m->c.o_groups && v41c_woa_groups(&l->wo_a, m->c.o_groups, m->c.o_lora); g++)
+            v41c_d2_forget(v41c_woa_rows(&l->wo_a, g, m->c.o_lora));
         for (size_t k = 0; k < sizeof wb / sizeof *wb; k++) v41c_d2_forget(wb[k]->gx ? (const void *)wb[k]->g : (const void *)wb[k]->w);
         return;
     }
@@ -700,6 +888,11 @@ static int v41c_setup(Model *m) { return v41c_setup_dev(m, 0); }
 /* The compressed rows of the kv_source layers, whole or split: planned when the whole
  * mirrors would grow (and at the first forward); once split, the split stays. ctx: the
  * positions the forward reaches. 0 = the device refused the split's rows. */
+static size_t v41c_chunk_row_bytes(V41Chain *ch, Model *m, int ctx);
+/* What the plan leaves a prompt step beside the split's rows (as deepseek_v4's, qwen36's and glm53's: #3170):
+ * the free memory vkc_chunk_rows takes half of for 256 rows, the tier's staging room it takes off first, and a
+ * margin; planned for the served context the split took four fifths of what the device had free. */
+#define V41C_KV_MARGIN ((size_t)128 << 20)
 static int v41c_plan(V41Chain *ch, Model *m, int ctx) {
     Cfg *c = &m->c;
     if (!ch->nsl || ch->ks.on) return 1;
@@ -709,14 +902,17 @@ static int v41c_plan(V41Chain *ch, Model *m, int ctx) {
         if (ch->sli[i] < 0) continue;
         int r = c->compress_ratio[i], host = c->max_positions / r, want = ctx / r > 0 ? ctx / r : 1, cap = ch->ccap[i];
         if (host > tcap) tcap = host;
-        if (cap < want) { cap = 64; while (cap < want) cap *= 2; if (cap > host) cap = host; grow = 1; }
+        if (cap < want) { cap = 64; while (cap < want) cap *= 2; if (coli_kv_plan()) cap = host; if (cap > host) cap = host; grow = 1; }
         need += (size_t)cap * hd * sizeof(float); held += (size_t)ch->ccap[i] * hd * sizeof(float);
     }
     if (!grow) return 1;
     ch->planned = 1;
     /* a window of half the slots, the rest pinned by the indexer's picks; the forward's
      * chunks shrink to what the window takes (v41c_forward) */
-    if (vkc_kv_plan_need(&ch->ks, v41c_name(ch), ch->nsl, (size_t)hd * sizeof(float), tcap, 1, 1, held, need) != 2) return 1;
+    g_vkc_kv_keep = vkc_chunk_auto() ? 2 * (size_t)256 * v41c_chunk_row_bytes(ch, m, ctx) + (ch->d ? 0 : vkt_stage_room()) + V41C_KV_MARGIN : 0;
+    const int plan = vkc_kv_plan_need(&ch->ks, v41c_name(ch), ch->nsl, (size_t)hd * sizeof(float), tcap, 1, 1, held, need);
+    g_vkc_kv_keep = 0;
+    if (plan != 2) return 1;
     for (int i = 0; i < L; i++) {
         if (ch->sli[i] < 0) continue;
         vkc_free(ch->ckv[i]);
@@ -732,6 +928,7 @@ static int v41c_cache(V41Chain *ch, Model *m, int i, int rows) {
     if (ch->ccap[i] >= rows) return 1;
     int r = c->compress_ratio[i], host = c->max_positions / (r > 0 ? r : 1), own = v41c_own(ch, i);
     int cap = 64; while (cap < rows) cap *= 2;
+    if (coli_kv_plan()) cap = host;   /* planned: the whole context at the first, never grown (coli_kv_plan.h) */
     if (cap > host) cap = host;
     if (cap < rows) return 0;
     if (own && !ch->ks.on) {   /* under the split the compressed rows keep their ks.rows */
@@ -751,6 +948,9 @@ static int v41c_cache(V41Chain *ch, Model *m, int i, int rows) {
  * mask) at the forward's context, the window ring's row, and the routed experts' outputs. */
 static int v41c_chunk_rows(V41Chain *ch, Model *m, int ctx) {
     if (!vkc_chunk_auto()) return v41c_rows();
+    return vkc_chunk_rows(v41c_name(ch), v41c_chunk_row_bytes(ch, m, ctx));
+}
+static size_t v41c_chunk_row_bytes(V41Chain *ch, Model *m, int ctx) {
     size_t wcap = ch->wcap;
     g_v41c_count = 0; v41c_scratch(ch, m, 1, ctx); long long b1 = g_v41c_count;
     g_v41c_count = 0; v41c_scratch(ch, m, 2, ctx); long long b2 = g_v41c_count;
@@ -762,7 +962,7 @@ static int v41c_chunk_rows(V41Chain *ch, Model *m, int ctx) {
      * output beside the rank-order contribution buffer. */
     row += 2 * ((size_t)c->dim + c->moe_inter) * sizeof(float);
     if (ch->ks.on) row += (size_t)(ch->W + ch->K) * sizeof(int);
-    return vkc_chunk_rows(v41c_name(ch), row);
+    return row;
 }
 /* The window rings for chunks of `rows`: W + rows rows each (a chunk never overwrites a
  * row one of its earlier queries reads); a ring that grows is mirrored again. */
@@ -852,6 +1052,37 @@ typedef struct {
 
 /* attention_run for nr rows on the device: the projections, the window ring, the
  * compressor, the indexer, the sparse attention and the output projection, into ch->br */
+/* wo_a: heads [nr][og x pg] -> grp [nr][og x ol]. Its groups' GEMMs (v41c_woa_groups): one
+ * row reads its groups' slices in place; more rows go to group-major order first (q, free
+ * after the attention), each group's GEMM writes [nr][ol] into heads, and the rows come back
+ * in grp's order. Else the per-head reader. */
+static int v41c_wo_a(V41Chain *ch, Model *m, Layer *l, int nr, const VkcHgemv *g) {
+    const Cfg *c = &m->c; const W8 *w = &l->wo_a;
+    const int og = c->o_groups, ol = c->o_lora, pg = w->I;
+    if (!v41c_woa_groups(w, og, ol) || og * pg != c->n_heads * c->head_dim)
+        return vkc_mla_hgemv(v41c_w8h(w), ch->heads, ch->grp, NULL, g);
+    ColiVkTensor *t[V41C_OG_MAX];
+    for (int k = 0; k < og; k++) if (!(t[k] = v41c_woa_group(w, k, ol))) return 0;
+    int ok = 1;
+    if (nr == 1) {
+        for (int k = 0; ok && k < og; k++) ok = vkc_matmul(t[k], ch->heads, (size_t)k * pg, ch->grp, (size_t)k * ol, 1);
+        return ok;
+    }
+    static VkcRegion *rg; static int crg;
+    const int n = nr * og;
+    if (n > crg) {
+        VkcRegion *nrg = realloc(rg, (size_t)n * sizeof *rg);
+        if (!nrg) return 0;
+        rg = nrg; crg = n;
+    }
+    for (int s = 0; s < nr; s++)
+        for (int k = 0; k < og; k++) rg[s * og + k] = (VkcRegion){(size_t)k * nr * pg + (size_t)s * pg, (size_t)s * og * pg + (size_t)k * pg, (size_t)pg};
+    ok = vkc_copy_regions(ch->q, ch->heads, rg, n);
+    for (int k = 0; ok && k < og; k++) ok = vkc_matmul(t[k], ch->q, (size_t)k * nr * pg, ch->heads, (size_t)k * nr * ol, nr);
+    for (int s = 0; s < nr; s++)
+        for (int k = 0; k < og; k++) rg[s * og + k] = (VkcRegion){(size_t)s * og * ol + (size_t)k * ol, (size_t)k * nr * ol + (size_t)s * ol, (size_t)ol};
+    return ok && vkc_copy_regions(ch->grp, ch->heads, rg, n);
+}
 static int v41c_attention(V41Chain *ch, Model *m, int i, const V41Fwd *f) {
     Cfg *c = &m->c; Layer *l = &m->L[i];
     int hd = c->head_dim, nh = c->n_heads, rd = c->rope_dim, QL = c->q_lora, r = c->compress_ratio[i];
@@ -936,7 +1167,7 @@ static int v41c_attention(V41Chain *ch, Model *m, int i, const V41Fwd *f) {
     } else ok = vkc_dsv4_attn(ch->q, ch->win[i], r > 0 ? ch->ckv[c->index_owner[i]] : NULL, ch->list, ch->prm, ch->heads, &a);
     return ok &&
            v41c_rope(ch, m, ch->heads, nr * nh, nh, hd - rd, qrow, hd, tcs, rd, 1) &&
-           vkc_mla_hgemv(v41c_w8h(&l->wo_a), ch->heads, ch->grp, NULL, &g) &&
+           v41c_wo_a(ch, m, l, nr, &g) &&
            vkc_matmul(v41c_w8(&l->wo_b), ch->grp, 0, ch->br, 0, nr);
 }
 
@@ -954,6 +1185,7 @@ static int v41c_engram(V41Chain *ch, Model *m, int i, int nr, int pb, float *row
     int table = l->engram_index, width = e->cols * e->head_dim, H = c->hc_mult, D = c->dim;
     int64_t ids[V41_MAX_NGRAM * V41_MAX_EHEADS];
     double t0 = now_s();
+    engram_advise_rows(e, table, pb, nr);
     for (int r = 0; r < nr; r++) {
         engram_hash(e, table, pb + r, ids);
         for (int col = 0; col < e->cols; col++)
@@ -974,6 +1206,203 @@ static int v41c_engram(V41Chain *ch, Model *m, int i, int nr, int pb, float *row
  * (*lost = 1: a frame failed, the device marked lost; else declined, or memory refused:
  * the chain off). */
 static void v41c_off(V41Chain *ch) { ch->failed = 1; if (!ch->d) g_vk_chain = 0; }
+/* A chunk's tables (rows pb.. of a forward from start): its RoPE rows (the CPU's own
+ * tables), window ones at 0 and compress ones at csB from position pb - rmax + 1; and the
+ * window half of each row's list (window_idxs): the positions of the last `window` the row
+ * reaches, oldest first, as device ring rows; -1 where the CPU's ring does not hold the
+ * position (window_pos: the chain's first layer's, which holds what every layer held when
+ * the forward began; the layers before it have written theirs by now). The selection half
+ * starts empty. */
+static void v41c_chunk_tables(const V41Chain *ch, const Model *m, int start, int pb, int nr, int csB, float *cs_, int *wl) {
+    const Cfg *c = &m->c;
+    int rd = c->rope_dim, W = ch->W, LR = W + ch->K;
+    for (int s = 0; s < nr; s++) memcpy(cs_ + (size_t)s * rd, m->rope_window + (size_t)(pb + s) * rd, rd * sizeof(float));
+    for (int s = 0; s < nr + ch->rmax - 1; s++) {
+        int p = pb - ch->rmax + 1 + s;
+        float *dst = cs_ + csB + (size_t)s * rd;
+        if (p < 0) memset(dst, 0, rd * sizeof(float));
+        else memcpy(dst, m->rope_compress + (size_t)p * rd, rd * sizeof(float));
+    }
+    const Layer *l0 = &m->L[ch->lo];
+    for (int s = 0; s < nr; s++) {
+        int p = pb + s;
+        for (int k = 0; k < W; k++) {
+            int q = p - W + 1 + k, e = -1;
+            if (q >= 0 && (q >= start || l0->window_pos[q % W] == q)) e = q % ch->Wd;
+            wl[(size_t)s * LR + k] = e;
+        }
+        for (int k = W; k < LR; k++) wl[(size_t)s * LR + k] = -1;
+    }
+}
+/* The device's copies made the host's, as a forward from start needs them: the window rows
+ * since the device last had them, each kv_source layer's compressed rows and keys up to
+ * need[], its compressor's group. In the open frame. */
+static int v41c_state_up(V41Chain *ch, Model *m, int start, const int *need) {
+    const Cfg *c = &m->c;
+    int L = c->n_layers, lo = ch->lo, hi = lo + ch->n, W = ch->W, hd = c->head_dim, ok = 1;
+    for (int q = ch->win_valid > start - W + 1 ? ch->win_valid : start - W + 1; q < start && ok; q++) {
+        if (q < 0) continue;
+        for (int i = lo; i < hi && ok; i++) {
+            const Layer *l = &m->L[i];
+            if (l->window_pos[q % W] != q) continue;
+            ok = vkc_write(ch->win[i], (size_t)(q % ch->Wd) * hd, l->window + (size_t)(q % W) * hd, (size_t)hd * sizeof(float));
+        }
+    }
+    for (int i = 0; i < L && ok; i++) {
+        int own = v41c_own(ch, i);
+        if (!c->kv_source[i] || (!own && !ch->ikey[i])) continue;
+        const Layer *l = &m->L[i];
+        int r = c->compress_ratio[i], ihd = c->index_head_dim, t0 = ch->kv_valid[i], t1 = need[i];
+        if (t1 > t0) ok = (!own || ch->ks.on || vkc_write(ch->ckv[i], (size_t)t0 * hd, l->ckv + (size_t)t0 * hd, (size_t)(t1 - t0) * hd * sizeof(float))) &&
+                          vkc_write(ch->ikey[i], (size_t)t0 * ihd, l->ikey + (size_t)t0 * ihd, (size_t)(t1 - t0) * ihd * sizeof(float));
+        if (!own) { if (ok && t1 > t0) ch->kv_valid[i] = t1; continue; }
+        if (ok && r > 1) ok = vkc_write(ch->ring[i], 0, l->cstate_kv, (size_t)r * hd * sizeof(float)) &&
+                              vkc_write(ch->ring[i], (size_t)r * hd, l->cstate_score, (size_t)r * hd * sizeof(float));
+    }
+    return ok;
+}
+/* What the host's state gets back after a forward from start to E, into pull at pc[] (each
+ * layer's window rows, pw floats, then its compressed rows, keys and group). In the open frame. */
+static int v41c_state_pull(V41Chain *ch, Model *m, int start, int E, const size_t *pc, size_t pw) {
+    const Cfg *c = &m->c;
+    int lo = ch->lo, hi = lo + ch->n, W = ch->W, hd = c->head_dim, ok = 1;
+    for (int i = lo; i < hi && ok; i++) {
+        int q0 = E - W > start ? E - W : start, nq = E - q0;
+        VkcRegion *rg = malloc((size_t)nq * sizeof *rg);
+        if (!rg) return 0;
+        for (int q = q0; q < E; q++) rg[q - q0] = (VkcRegion){pc[i] + (size_t)(q - q0) * hd, (size_t)(q % ch->Wd) * hd, (size_t)hd};
+        ok = vkc_copy_regions(ch->pull, ch->win[i], rg, nq);
+        free(rg);
+        if (!ok || !c->kv_source[i]) continue;
+        int r = c->compress_ratio[i], g0 = start / r, np = E / r - g0, ihd = c->index_head_dim, cw = ch->ks.on ? 0 : hd;
+        size_t at = pc[i] + pw;
+        ok = (cw == 0 || vkc_copy(ch->pull, at, ch->ckv[i], (size_t)g0 * hd, (size_t)np * hd)) &&
+             vkc_copy(ch->pull, at + (size_t)np * cw, ch->ikey[i], (size_t)g0 * ihd, (size_t)np * ihd) &&
+             (r <= 1 || vkc_copy(ch->pull, at + (size_t)np * (cw + ihd), ch->ring[i], 0, (size_t)2 * r * hd));
+    }
+    return ok;
+}
+/* A prompt of more than one chunk layer by layer: each layer's chunks in order through the
+ * attention, the FFN's mix and the shared expert, every row's streams and mixes kept on the
+ * device between layers, then the layer's routed experts for all its rows in one step, so
+ * the tier copies each streamed expert once a layer, not once a chunk (a 4104-token prompt
+ * of V4.1-Flash UD-IQ1_S at 512-row chunks copied 150 GiB of the host pool's experts), and
+ * then each chunk's FFN sum into its streams. The same ops on the same rows as chunk by
+ * chunk, in another order. Only a whole chain's plain prompt (no verify, no DSpark targets,
+ * no split compressed rows). COLI_VK_V41_LAYERWISE=0: chunk by chunk. 1 done, 0 not taken
+ * (nothing recorded), -1 a frame failed, -2 the prompt was stopped. */
+static int v41c_prompt_lw(Model *m, V41Chain *ch, const float *h, int n, int start, int all, int rows, V41Fwd *f,
+                          const int *need, const size_t *pc, size_t pw, float *cs_, int *wl, float *er, float *outs, float *pres) {
+    const Cfg *c = &m->c;
+    const int L = c->n_layers, D = c->dim, H = c->hc_mult, HD = H * D, hr = 2 * H + H * H, rd = c->rope_dim;
+    const int LR = ch->W + ch->K, E = start + n, T = m->spec.active ? c->n_spec_targets : 0;
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("COLI_VK_V41_LAYERWISE"); on = !(e && *e == '0'); }
+    if (!on || f->spec || T || ch->lo != 0 || ch->n != L || ch->ks.on || n <= rows) return 0;
+    if (ch->lw_cap < (size_t)n) {
+        float *a = realloc(ch->lw_in, (size_t)n * D * sizeof(float)), *b = a ? realloc(ch->lw_out, (size_t)n * D * sizeof(float)) : NULL;
+        if (a) ch->lw_in = a;
+        if (b) ch->lw_out = b;
+        if (!a || !b) return 0;
+        ch->lw_cap = (size_t)n;
+    }
+    const int cand = v41c_cand_on(c), cs = c->candidate_source;
+    if (!v41c_res(&ch->lw_xs, (size_t)n * HD, VKC_DEV) || !v41c_res(&ch->lw_hp, (size_t)n * hr, VKC_DEV) ||
+        !v41c_res(&ch->lw_ds, (size_t)n * D, VKC_DEV) || !v41c_res(&ch->lw_list, (size_t)n * LR, VKC_DEV) ||
+        (cand && !v41c_res(&ch->lw_mask, (size_t)n * ch->wcap, VKC_DEV))) {
+        static int said;
+        if (!said++) fprintf(stderr, "[VK] %s chain: no device memory for a prompt of %d rows layer by layer; chunk by chunk\n", v41c_name(ch), n);
+        return 0;
+    }
+    float *hp0 = calloc((size_t)rows * hr, sizeof(float));
+    if (!hp0) return 0;
+    for (int s = 0; s < rows; s++) hp0[(size_t)s * hr] = 1.0f;   /* the first site collapses with [1, 0, ...] */
+    int ok = vkc_begin() && v41c_state_up(ch, m, start, need) && vkc_submit(1);
+    for (int c0 = 0; ok && c0 < n; c0 += rows) {   /* the rows' streams and their lists' window halves a chunk at a time */
+        int nr = n - c0 < rows ? n - c0 : rows;
+        v41c_chunk_tables(ch, m, start, start + c0, nr, f->csB, cs_, wl);
+        ok = vkc_begin() && vkc_write(ch->lw_xs, (size_t)c0 * HD, h + (size_t)c0 * HD, (size_t)nr * HD * sizeof(float)) &&
+             vkc_write(ch->lw_hp, (size_t)c0 * hr, hp0, (size_t)nr * hr * sizeof(float)) &&
+             vkc_write(ch->lw_list, (size_t)c0 * LR, wl, (size_t)nr * LR * sizeof(int)) && vkc_submit(1);
+    }
+    free(hp0);
+    if (!ok) return -1;
+    static int said_lw;
+    if (!said_lw++) fprintf(stderr, "[VK] %s chain: a prompt of more than one chunk layer by layer, each layer's routed experts in one step "
+                                    "(COLI_VK_V41_LAYERWISE=0: chunk by chunk)\n", v41c_name(ch));
+    for (int i = 0; i < L; i++) {
+        Layer *l = &m->L[i];
+        /* past the cross-layer source only the chunks of the prompt's tail (v41_prefill_tail) */
+        int first = 0;
+        if (m->ptail_rows > 0 && m->ptail_after < L - 1 && i > m->ptail_after)
+            while (first < n && first + (n - first < rows ? n - first : rows) <= n - m->ptail_rows) first += rows;
+        if (first >= n) continue;
+        double ta = now_s();
+        vkt_stream_prefetch(i, n - first);
+        for (int c0 = first; c0 < n; c0 += rows) {
+            if (coli_prompt_break()) return -2;
+            int nr = n - c0 < rows ? n - c0 : rows, pb = start + c0;
+            f->pb = pb; f->nr = nr;
+            v41c_chunk_tables(ch, m, start, pb, nr, f->csB, cs_, wl);
+            /* a chunk's rows keep, from one layer to the next, the selection the last index source made
+             * for them (the compressed layers after it attend to it) and the candidate source's mask:
+             * the chunk-by-chunk chain holds both for its chunk across the layers, here every chunk of a
+             * layer runs before the next layer */
+            const int sel = c->compress_ratio[i] > 0 && c->index_source[i];
+            ok = vkc_begin() && vkc_copy(ch->list, 0, ch->lw_list, (size_t)c0 * LR, (size_t)nr * LR) &&
+                 (!cand || !sel || cs >= i || vkc_copy(ch->mask, 0, ch->lw_mask, (size_t)c0 * ch->wcap, (size_t)nr * ch->wcap)) &&
+                 vkc_write(ch->cs, 0, cs_, (size_t)(f->csB + (nr + ch->rmax - 1) * rd) * sizeof(float)) &&
+                 vkc_copy(ch->xs, 0, ch->lw_xs, (size_t)c0 * HD, (size_t)nr * HD) &&
+                 vkc_copy(ch->hpf, 0, ch->lw_hp, (size_t)c0 * hr, (size_t)nr * hr);
+            if (ok && l->engram_index >= 0) ok = v41c_engram(ch, m, i, nr, pb, er);
+            ok = ok && v41c_pre(ch, m, ch->fna[i], ch->o_hca[i], ch->hpa, ch->hpf, ch->o_an[i], nr) &&
+                 v41c_attention(ch, m, i, f) &&
+                 (!sel || vkc_copy(ch->lw_list, (size_t)c0 * LR, ch->list, 0, (size_t)nr * LR)) &&
+                 (!cand || i != cs || vkc_copy(ch->lw_mask, (size_t)c0 * ch->wcap, ch->mask, 0, (size_t)nr * ch->wcap)) &&
+                 v41c_post(ch, m, ch->hpa, nr) &&
+                 v41c_pre(ch, m, ch->fnf[i], ch->o_hcf[i], ch->hpf, ch->hpa, ch->o_fn[i], nr) &&
+                 vkc_copy(ch->h2d, 0, ch->nrm, 0, (size_t)nr * D) && v41c_shared(ch, m, l, nr) &&
+                 vkc_copy(ch->lw_xs, (size_t)c0 * HD, ch->xs, 0, (size_t)nr * HD) &&
+                 vkc_copy(ch->lw_hp, (size_t)c0 * hr, ch->hpf, 0, (size_t)nr * hr) &&
+                 vkc_copy(ch->lw_ds, (size_t)c0 * D, ch->ds, 0, (size_t)nr * D) && vkc_submit(1);
+            if (!ok) return -1;
+            memcpy(ch->lw_in + (size_t)c0 * D, vkc_ptr(ch->h2d), (size_t)nr * D * sizeof(float));
+        }
+        m->t_attn += now_s() - ta;
+        double t1 = now_s();
+        moe_run_at(m, l, &m->cache[i], "layers", i, c->n_routed, c->n_activated, ch->lw_in + (size_t)first * D, n - first,
+                   ch->lw_out + (size_t)first * D, 0);
+        ch->host_ms += (now_s() - t1) * 1e3;
+        for (int c0 = first; c0 < n; c0 += rows) {   /* each chunk's FFN branch into its streams */
+            int nr = n - c0 < rows ? n - c0 : rows;
+            memcpy(vkc_ptr(ch->routed), ch->lw_out + (size_t)c0 * D, (size_t)nr * D * sizeof(float));
+            VkcEw add = {VKC_EW_ADD, nr * D, D, 1, 0, 1, 0, 0, 0, 0, 0, 1.f};
+            ok = vkc_begin() && vkc_copy(ch->xs, 0, ch->lw_xs, (size_t)c0 * HD, (size_t)nr * HD) &&
+                 vkc_copy(ch->hpf, 0, ch->lw_hp, (size_t)c0 * hr, (size_t)nr * hr) &&
+                 vkc_copy(ch->ds, 0, ch->lw_ds, (size_t)c0 * D, (size_t)nr * D) &&
+                 vkc_ew(ch->br, ch->routed, ch->ds, NULL, NULL, &add) && v41c_post(ch, m, ch->hpf, nr) &&
+                 vkc_copy(ch->lw_xs, (size_t)c0 * HD, ch->xs, 0, (size_t)nr * HD) && vkc_submit(1);
+            if (!ok) return -1;
+        }
+    }
+    /* the rows' streams and mixes (every row's, or the last's) and what the host's state gets back */
+    for (int c0 = 0; c0 < n; c0 += rows) {
+        int nr = n - c0 < rows ? n - c0 : rows, last = c0 + nr == n;
+        if (!all && !last) continue;
+        ok = vkc_begin() && vkc_copy(ch->xd, 0, ch->lw_xs, (size_t)c0 * HD, (size_t)nr * HD) &&
+             vkc_copy(ch->hpd, 0, ch->lw_hp, (size_t)c0 * hr, (size_t)nr * hr) &&
+             (!last || v41c_state_pull(ch, m, start, E, pc, pw)) && vkc_submit(1);
+        if (!ok) return -1;
+        const float *xd = (const float *)vkc_ptr(ch->xd), *hpd = (const float *)vkc_ptr(ch->hpd);
+        for (int s = 0; s < nr; s++) {
+            int t = c0 + s;
+            if (!all && t != n - 1) continue;
+            memcpy(outs + (size_t)(all ? t : 0) * HD, xd + (size_t)s * HD, (size_t)HD * sizeof(float));
+            memcpy(pres + (size_t)(all ? t : 0) * H, hpd + (size_t)s * hr, (size_t)H * sizeof(float));
+        }
+    }
+    return 1;
+}
 static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, int n, int start, int spec, int all, int *lost) {
     *lost = 0;
     Cfg *c = &m->c;
@@ -1001,8 +1430,8 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
         return 0;
     }
     /* A partial chain's handoff beyond the streams: the CPU's layers read the candidate
-     * mask a chain layer made (the candidate source is a chain layer, an index source
-     * after N reads it) and the index list the last chain index source published (a
+     * blocks a chain layer made (the candidate source is a chain layer, an index source
+     * after N reads them) and the index list the last chain index source published (a
      * compressed layer after N reads it before the next index source runs). */
     int cs = c->candidate_source, cand_out = 0, list_out = -1, list_w = 0;
     if (hi < L) {
@@ -1089,13 +1518,15 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
         v41c_off(ch);
         return 0;
     }
-    if (cand_out) {   /* the CPU's mask, as indexer_run sizes it */
+    if (cand_out) {   /* the CPU's candidate blocks, as indexer_run sizes them */
+        int topk = c->candidate_topk_blocks > 0 ? c->candidate_topk_blocks : 1;
         int width = E / c->compress_ratio[cs];
-        if (m->candidate_width != width || m->candidate_rows != n) {
+        if (m->candidate_topk != topk || m->candidate_rows != n) {
             free(m->candidates);
-            m->candidates = xmalloc((size_t)n * (width > 0 ? width : 1), "candidate mask");
-            m->candidate_width = width; m->candidate_rows = n;
+            m->candidates = xmalloc(v41_candidate_bytes(topk, n), "candidate blocks");
+            m->candidate_topk = topk; m->candidate_rows = n;
         }
+        m->candidate_width = width;   /* the device mask's reach, the paint bound: refreshed, not sized on */
     }
     if (list_out >= 0 && (m->shared_topk_rows != n || m->shared_topk_width != list_w)) {   /* the CPU's list, as attention_run sizes it */
         free(m->shared_topk);
@@ -1103,7 +1534,13 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
         m->shared_topk_rows = n; m->shared_topk_width = list_w;
     }
     vkc_gemm_rows(spec ? 0 : -1);                          /* a verify's rows get a decode step's bits */
-    for (int c0 = 0; c0 < n; c0 += rows) {
+    const int lwr = v41c_prompt_lw(m, ch, h, n, start, all, rows, &f, need, pc, pw, cs_, wl, er, outs, pres);
+    if (lwr == -1) goto lost;
+    if (lwr == -2) {   /* stopped between two chunks (prompt_break.h), as below */
+        free(f.keyl); free(f.praw); free(need); free(outs); free(pres); free(wl); free(cs_); free(er); free(pc);
+        return 0;
+    }
+    for (int c0 = 0; lwr == 0 && c0 < n; c0 += rows) {
         /* a served prompt's STOP or CANCEL between two chunks (prompt_break.h): the caller
          * starts the state over, on the host and on the device (model_reset, v41c_reset) */
         if (coli_prompt_break()) {
@@ -1112,30 +1549,7 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
         }
         int nr = n - c0 < rows ? n - c0 : rows, pb = start + c0, last = c0 + nr == n;
         f.pb = pb; f.nr = nr;
-        /* this chunk's RoPE rows (the CPU's own tables): window ones at 0, compress ones at
-         * csB from position pb - rmax + 1 */
-        for (int s = 0; s < nr; s++) memcpy(cs_ + (size_t)s * rd, m->rope_window + (size_t)(pb + s) * rd, rd * sizeof(float));
-        for (int s = 0; s < nr + ch->rmax - 1; s++) {
-            int p = pb - ch->rmax + 1 + s;
-            float *dst = cs_ + f.csB + (size_t)s * rd;
-            if (p < 0) memset(dst, 0, rd * sizeof(float));
-            else memcpy(dst, m->rope_compress + (size_t)p * rd, rd * sizeof(float));
-        }
-        /* the window half of each row's list (window_idxs): the positions of the last
-         * `window` the row reaches, oldest first, as device ring rows; -1 where the CPU's
-         * ring does not hold the position (window_pos: the chain's first layer's, which
-         * holds what every layer held when the forward began; the layers before it have
-         * written theirs by now). The selection half starts empty. */
-        const Layer *l0 = &m->L[lo];
-        for (int s = 0; s < nr; s++) {
-            int p = pb + s;
-            for (int k = 0; k < W; k++) {
-                int q = p - W + 1 + k, e = -1;
-                if (q >= 0 && (q >= start || l0->window_pos[q % W] == q)) e = q % ch->Wd;
-                wl[(size_t)s * LR + k] = e;
-            }
-            for (int k = W; k < LR; k++) wl[(size_t)s * LR + k] = -1;
-        }
+        v41c_chunk_tables(ch, m, start, pb, nr, f.csB, cs_, wl);
         if (!vkc_begin() || !vkc_write(ch->xs, 0, h + (size_t)c0 * HD, (size_t)nr * HD * sizeof(float)) ||
             !vkc_write(ch->list, 0, wl, (size_t)nr * LR * sizeof(int)) ||
             !vkc_write(ch->cs, 0, cs_, (size_t)(f.csB + (nr + ch->rmax - 1) * rd) * sizeof(float))) goto lost;
@@ -1151,28 +1565,7 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
             free(hp0);
             if (!ok) goto lost;
         }
-        if (c0 == 0) {   /* the device's copies made the host's, as the forward needs them */
-            for (int q = ch->win_valid > start - W + 1 ? ch->win_valid : start - W + 1; q < start && ok; q++) {
-                if (q < 0) continue;
-                for (int i = lo; i < hi && ok; i++) {
-                    const Layer *l = &m->L[i];
-                    if (l->window_pos[q % W] != q) continue;
-                    ok = vkc_write(ch->win[i], (size_t)(q % ch->Wd) * hd, l->window + (size_t)(q % W) * hd, (size_t)hd * sizeof(float));
-                }
-            }
-            for (int i = 0; i < L && ok; i++) {
-                int own = v41c_own(ch, i);
-                if (!c->kv_source[i] || (!own && !ch->ikey[i])) continue;
-                const Layer *l = &m->L[i];
-                int r = c->compress_ratio[i], ihd = c->index_head_dim, t0 = ch->kv_valid[i], t1 = need[i];
-                if (t1 > t0) ok = (!own || ch->ks.on || vkc_write(ch->ckv[i], (size_t)t0 * hd, l->ckv + (size_t)t0 * hd, (size_t)(t1 - t0) * hd * sizeof(float))) &&
-                                  vkc_write(ch->ikey[i], (size_t)t0 * ihd, l->ikey + (size_t)t0 * ihd, (size_t)(t1 - t0) * ihd * sizeof(float));
-                if (!own) { if (ok && t1 > t0) ch->kv_valid[i] = t1; continue; }
-                if (ok && r > 1) ok = vkc_write(ch->ring[i], 0, l->cstate_kv, (size_t)r * hd * sizeof(float)) &&
-                                      vkc_write(ch->ring[i], (size_t)r * hd, l->cstate_score, (size_t)r * hd * sizeof(float));
-            }
-            if (!ok) goto lost;
-        }
+        if (c0 == 0 && !v41c_state_up(ch, m, start, need)) goto lost;   /* the device's copies made the host's */
         for (int i = 0; ch->ks.on && i < L && ok; i++) {   /* the split: each table's window over this chunk's new rows */
             if (ch->sli[i] < 0) continue;
             int r = c->compress_ratio[i], g0 = pb / r;
@@ -1216,13 +1609,23 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
                 int r = c->compress_ratio[i], g0 = pb / r, np = (pb + nr) / r - g0;
                 if (np > 0) memcpy(l->ckv + (size_t)g0 * hd, vkc_ptr(ch->cdn), (size_t)np * hd * sizeof(float));
             }
-            if (cand_out && i == cs) {                     /* the candidate source's mask, for the CPU's readers */
+            if (cand_out && i == cs) {                     /* the candidate source's blocks, for the CPU's readers */
                 const int32_t *mk = (const int32_t *)vkc_ptr(ch->cmd);
                 int wc = (pb + nr) / c->compress_ratio[cs], wh = m->candidate_width;
+                /* the device's row, converted at its own reach `wc` and then read as blocks:
+                 * the ids name the blocks the device painted, and the repaint that follows at
+                 * `wh` also paints a straddling block's tail past `wc`. No reader consults it:
+                 * v41c_unsupported keeps every consumer on the source's ratio, so a reader's
+                 * reach is at most `wc`, and indexer_run has set the score past it to -INFINITY
+                 * before the mask runs (P3). */
+                uint8_t *keep = xmalloc((size_t)(wh > 0 ? wh : 1), "candidate row");
                 for (int s = 0; s < nr; s++) {
-                    uint8_t *keep = m->candidates + (size_t)(c0 + s) * wh;
-                    for (int j = 0; j < wh; j++) keep[j] = j < wc && mk[(size_t)s * ch->wcap + j] != 0;
+                    const int32_t *mrow = mk + (size_t)s * ch->wcap;
+                    for (int j = 0; j < wh; j++) keep[j] = j < wc && mrow[j] != 0;
+                    candidate_row_ids(keep, c->candidate_block_size, wh, m->candidate_topk,
+                                      m->candidates + (size_t)(c0 + s) * m->candidate_topk);
                 }
+                free(keep);
             }
             /* A2: the shared expert, while the host computes the routed experts */
             ok = vkc_begin() && v41c_shared(ch, m, l, nr) && vkc_submit(0);
@@ -1240,22 +1643,7 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
         }
         ok = ok && vkc_copy(ch->xd, 0, ch->xs, 0, (size_t)nr * HD) && vkc_copy(ch->hpd, 0, ch->hpf, 0, (size_t)nr * hr) &&
              (list_out < 0 || vkc_copy(ch->ld, 0, ch->list, 0, (size_t)nr * LR));
-        if (ok && last) {                                  /* what the host's state gets back */
-            for (int i = lo; i < hi && ok; i++) {
-                int q0 = E - W > start ? E - W : start, nq = E - q0;
-                VkcRegion *rg = malloc((size_t)nq * sizeof *rg);
-                if (!rg) { ok = 0; break; }
-                for (int q = q0; q < E; q++) rg[q - q0] = (VkcRegion){pc[i] + (size_t)(q - q0) * hd, (size_t)(q % ch->Wd) * hd, (size_t)hd};
-                ok = vkc_copy_regions(ch->pull, ch->win[i], rg, nq);
-                free(rg);
-                if (!ok || !c->kv_source[i]) continue;
-                int r = c->compress_ratio[i], g0 = start / r, np = E / r - g0, ihd = c->index_head_dim, cw = ch->ks.on ? 0 : hd;
-                size_t at = pc[i] + pw;
-                ok = (cw == 0 || vkc_copy(ch->pull, at, ch->ckv[i], (size_t)g0 * hd, (size_t)np * hd)) &&
-                     vkc_copy(ch->pull, at + (size_t)np * cw, ch->ikey[i], (size_t)g0 * ihd, (size_t)np * ihd) &&
-                     (r <= 1 || vkc_copy(ch->pull, at + (size_t)np * (cw + ihd), ch->ring[i], 0, (size_t)2 * r * hd));
-            }
-        }
+        if (ok && last) ok = v41c_state_pull(ch, m, start, E, pc, pw);   /* what the host's state gets back */
         ok = ok && vkc_submit(1);
         if (!ok) goto lost;
         const float *xd = (const float *)vkc_ptr(ch->xd), *hpd = (const float *)vkc_ptr(ch->hpd);
@@ -1335,7 +1723,7 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
     return ch->n;
 lost:   /* a frame failed: the device is gone (or would not take a command) */
     free(f.keyl); free(f.praw); free(need); free(outs); free(pres); free(wl); free(cs_); free(er); free(pc);
-    if (!vkc_lost()) { vkc_finish(); coli_vk_mark_lost_dev(ch->d); }
+    vkc_frame_failed("deepseek_v41", start, n);   /* the device lost only when it said so (#2793) */
     *lost = 1;
     return 0;
 }
@@ -1353,6 +1741,7 @@ static int v41c_forward(Model *m, float *h, float *pre_mix, int n, int start, in
     if (ch2) { vkc_device(1); lost2 = vkc_lost(); vkc_device(0); }
     if (vkc_lost() || lost2) {
         for (int d = 0; d < 2; d++) if (v41c_of(d)) v41c_of(d)->failed = 1;
+        if (g_vk_chain) g_v41c_mode = g_vk_chain;
         g_vk_chain = 0;
         return 0;
     }
@@ -1377,6 +1766,7 @@ static int v41c_forward(Model *m, float *h, float *pre_mix, int n, int start, in
     v41c_lower_one(m, ch2, start);
     if (lost) {
         for (int d = 0; d < 2; d++) if (v41c_of(d)) v41c_of(d)->failed = 1;
+        if (g_vk_chain) g_v41c_mode = g_vk_chain;
         g_vk_chain = 0;
         fprintf(stderr, "[VK] deepseek_v41 dev2 chain: the device was lost; the CPU runs its layers, and every layer from the next "
                         "forward on (the host's state is current: there is nothing to rebuild)\n");
@@ -1390,10 +1780,11 @@ static void v41c_report(void) {
         if (!ch || !ch->ok || !ch->forwards) continue;
         int was = vkc_device(d);
         VkcStats st; vkc_stats(&st);
-        fprintf(stderr, "[VK] %s chain: %llu forwards, %llu frames (%llu ops, %llu matmuls, %llu tiled GEMM), "
-                        "%.1f ms waiting for the device, %.1f ms of routed experts on the host, %.1f MiB on the device\n",
-                v41c_name(ch), ch->forwards, st.frames, st.ops, st.matmuls, st.gemms, st.wait_ms, ch->host_ms,
-                st.dev_bytes / 1048576.0);
+        fprintf(stderr, "[VK] %s chain: %llu forwards, %llu frames (%llu ops, %llu matmuls, %llu tiled GEMM, "
+                        "%llu indexer tiles), %.1f ms waiting for the device, %.1f ms of routed experts on "
+                        "the host, %.1f MiB on the device\n",
+                v41c_name(ch), ch->forwards, st.frames, st.ops, st.matmuls, st.gemms, st.dsa_tiled, st.wait_ms,
+                ch->host_ms, st.dev_bytes / 1048576.0);
         vkc_kv_report(&ch->ks);
         vkc_prof_print();
         vkc_device(was);
@@ -1408,11 +1799,7 @@ static int v41c_decide(Model *m) {   /* once: early when the trunk may live on t
     if (!g_vk_ready) return 0;
     int tier_on = vkt_wanted() && m->c.n_routed > 0;
     g_v41c_decision = coli_vk_chain_decide("deepseek_v41", tier_on, COLI_VK_CHAIN_UNMEASURED);
-    if (g_v41c_decision && g_v41_mux_slots > 1) {
-        g_v41c_decision = 0;
-        fprintf(stderr, "[VK] deepseek_v41: KV_SLOTS=%d: the dense chain is off (it keeps one conversation's state on the device); "
-                        "the expert tier runs every conversation's experts\n", g_v41_mux_slots);
-    }
+    /* KV_SLOTS > 1: a lone decode step of each conversation in turn on the chain, each on its place (v41c_mux_enter) */
     return g_v41c_decision;
 }
 static void v41c_start(Model *m) {

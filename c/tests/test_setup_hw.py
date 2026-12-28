@@ -127,6 +127,23 @@ class MemoryParsing(unittest.TestCase):
         self.assertEqual(mem["total"], 26673356 * 1024)
         self.assertEqual(mem["available"], 23465316 * 1024)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "reads /proc/meminfo")
+    def test_a_container_limit_bounds_the_total(self):
+        # 16 GiB of a 256 GB host: the model choice is sized by the total
+        meminfo = "MemTotal: 263860000 kB\nMemAvailable: 250000000 kB\n"
+        limit, left = 16 * 2**30, 16 * 2**30 - 300 * 2**20
+        for confined, total, available in ((limit, limit, left), (None, 263860000 * 1024, 250000000 * 1024)):
+            with self.subTest(confined=confined), \
+                    mock.patch("builtins.open", mock.mock_open(read_data=meminfo)), \
+                    mock.patch("resource_plan.memory_limit", return_value=confined), \
+                    mock.patch("resource_plan.memory_available",
+                               return_value=left if confined else 250000000 * 1024):
+                self.assertEqual(setup_hw.detect_memory(), {"total": total, "available": available})
+        with mock.patch("builtins.open", mock.mock_open(read_data=meminfo)), \
+                mock.patch("resource_plan.memory_limit", side_effect=ValueError("malformed cgroup")), \
+                mock.patch("resource_plan.memory_available", return_value=None):
+            self.assertEqual(setup_hw.detect_memory()["total"], 263860000 * 1024)   # as before
+
     def test_meminfo_without_available_is_unknown_not_zero(self):
         mem = setup_hw.memory_from_meminfo("MemTotal: 1000 kB\n")
         self.assertEqual(mem["total"], 1000 * 1024)
@@ -138,14 +155,36 @@ class MemoryParsing(unittest.TestCase):
         mem = setup_hw.memory_from_windows_status(32 * 2**30, 20 * 2**30, 40 * 2**30)
         self.assertEqual(mem["available"], 20 * 2**30)
 
+    def test_windows_status_preserves_zero_measured_headroom(self):
+        self.assertEqual(setup_hw.memory_from_windows_status(32 << 30, 20 << 30, 0)["available"], 0)
+        self.assertEqual(setup_hw.memory_from_windows_status(32 << 30, 0, 20 << 30)["available"], 0)
+        self.assertEqual(setup_hw.memory_from_windows_status(32 << 30, 20 << 30)["available"], 20 << 30)
+
     def test_darwin(self):
+        # free + file-backed + purgeable (resource_plan.darwin_available_bytes): not the
+        # inactive queue, and not Pages speculative (out of Pages free; in File-backed or
+        # not, depending on the macOS version)
         vm_stat = ("Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
                    "Pages free:                               10000.\n"
                    "Pages inactive:                           5000.\n"
-                   "Pages speculative:                        1000.\n")
+                   "Pages speculative:                        1000.\n"
+                   "Pages purgeable:                            500.\n"
+                   "File-backed pages:                         4000.\n")
         mem = setup_hw.memory_from_darwin("17179869184\n", vm_stat)
         self.assertEqual(mem["total"], 17179869184)
-        self.assertEqual(mem["available"], 16000 * 16384)
+        self.assertEqual(mem["available"], 14500 * 16384)
+
+    def test_freebsd(self):
+        # sysctl -n hw.physmem v_free_count v_inactive_count v_page_size: one per line
+        mem = setup_hw.memory_from_freebsd("910533877760\n39321600\n157286400\n4096\n")
+        self.assertEqual(mem["total"], 910533877760)
+        self.assertEqual(mem["available"], (39321600 + 157286400) * 4096)
+
+    def test_freebsd_unreadable_counters_are_unknown_not_zero(self):
+        mem = setup_hw.memory_from_freebsd("910533877760\n")
+        self.assertEqual(mem["total"], 910533877760)
+        self.assertIsNone(mem["available"])
+        self.assertEqual(setup_hw.memory_from_freebsd(""), {"total": None, "available": None})
 
 
 class CpuParsing(unittest.TestCase):
@@ -164,6 +203,14 @@ class CpuParsing(unittest.TestCase):
     def test_windows_feature_codes(self):
         present = {40}                                  # AVX2 only
         self.assertEqual(setup_hw.cpu_features_from_windows(lambda code: code in present), ["avx2"])
+
+    def test_windows_arm64_feature_codes(self):
+        # 43 is PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE (dot product), not base NEON (#3385).
+        self.assertEqual(setup_hw.cpu_features_from_windows(lambda code: code == 43, "ARM64"),
+                         ["asimd", "asimddp"])
+        # NEON is baseline on Arm64: reported even without the dot-product flag.
+        self.assertEqual(setup_hw.cpu_features_from_windows(lambda code: False, "ARM64"), ["asimd"])
+        self.assertEqual(setup_hw.cpu_features_from_windows(lambda code: False, "AMD64"), [])
 
 
 class SystemParsing(unittest.TestCase):
@@ -279,9 +326,30 @@ class NvidiaParsing(unittest.TestCase):
             with self.subTest(exe=exe):
                 gpus, seen, child = self.run_detect({query: NVIDIA_SMI_CC.splitlines()[0] + "\n"}, exe)
                 self.assertEqual(seen[0][:2], [exe, query])
-                self.assertEqual(len(seen), 1)
+                # one query for the cards (on Windows a second one reads the driver model)
+                self.assertEqual(len([cmd for cmd in seen if "driver_model" not in cmd[1]]), 1)
                 self.assertEqual(gpus[0]["compute_cap"], "7.0")
                 child.assert_not_called()                         # nvidia-smi answered
+
+    def test_the_driver_model_on_windows(self):
+        """#2846: on Windows a separate query reads each card's driver model, so the
+        setup can say that a card in TCC mode has no Vulkan device. Elsewhere, and when
+        the answer does not parse, nothing is asked or the model stays None."""
+        query = setup_hw.nvidia_smi_query()[0]
+        rows = ("0, NVIDIA A100-PCIE-40GB, 40960, 40000, 595.97, 8.0, 00000000:01:00.0\n"
+                "1, NVIDIA RTX A4000, 16376, 16000, 595.97, 8.6, 00000000:02:00.0\n")
+        answers = {query: rows, "--query-gpu=index,driver_model.current": "0, TCC\n1, WDDM\n"}
+        with mock.patch.object(setup_hw.sys, "platform", "win32"):
+            gpus, seen, _child = self.run_detect(answers, r"C:\Windows\System32\nvidia-smi.exe")
+        self.assertEqual([g["driver_model"] for g in gpus], ["TCC", "WDDM"])
+        self.assertEqual(seen[1][1:], ["--query-gpu=index,driver_model.current", "--format=csv,noheader"])
+        with mock.patch.object(setup_hw.sys, "platform", "linux"):
+            gpus, seen, _child = self.run_detect(answers, "/usr/bin/nvidia-smi")
+        self.assertEqual(len(seen), 1)
+        self.assertNotIn("driver_model", gpus[0])
+        self.assertEqual([g["driver_model"] for g in setup_hw.fill_driver_models(
+            [{"index": 0}, {"index": 1}, {"index": 2}], "0, [N/A]\nnot a row\n2, mcdm\n")],
+            [None, None, "MCDM"])
 
     def test_an_old_driver_is_asked_again_and_the_cuda_driver_fills_in(self):
         query = setup_hw.nvidia_smi_query()[0]
@@ -295,7 +363,8 @@ class NvidiaParsing(unittest.TestCase):
             {"name": "Tesla P40", "pci_bus_id": "0000:3B:00.0", "compute_cap": "6.1"},
             {"name": "Tesla V100-SXM2-16GB", "pci_bus_id": "0000:1a:00.0", "compute_cap": "7.0"}]}
         gpus, seen, child = self.run_detect(answers, "/usr/bin/nvidia-smi", probe)
-        self.assertEqual([cmd[1] for cmd in seen], [query, old_query])
+        # (on Windows a third query reads the driver model)
+        self.assertEqual([cmd[1] for cmd in seen if "driver_model" not in cmd[1]], [query, old_query])
         child.assert_called_once()
         self.assertEqual([(g["name"], g["compute_cap"]) for g in gpus],
                          [("Tesla V100-SXM2-16GB", "7.0"), ("Tesla P40", "6.1")])   # matched by slot
@@ -310,8 +379,10 @@ class NvidiaParsing(unittest.TestCase):
 
     def test_the_cuda_driver_probe(self):
         """_cuda_probe_inprocess against a stand-in for libcuda/nvcuda.dll: the
-        attribute numbers are the compute capability's (75, 76 in cuda.h)."""
-        cards = [("Tesla V100-SXM2-16GB", "0000:1A:00.0", 7, 0), ("NVIDIA GeForce RTX 3090", "0000:68:00.0", 8, 6)]
+        attribute numbers are the compute capability's (75, 76 in cuda.h), and the memory's clock
+        in kHz and bus in bits (36, 37), which model_fit turns into the card's bandwidth."""
+        cards = [("Tesla V100-SXM2-16GB", "0000:1A:00.0", 7, 0, 877000, 4096),
+                 ("NVIDIA GeForce RTX 3090", "0000:68:00.0", 8, 6, 9751000, 384)]
 
         class Driver:
             def cuInit(self, flags):
@@ -326,7 +397,8 @@ class NvidiaParsing(unittest.TestCase):
                 return 0
 
             def cuDeviceGetAttribute(self, value, attribute, device):
-                value._obj.value = {75: cards[device.value][2], 76: cards[device.value][3]}[attribute]
+                value._obj.value = {75: cards[device.value][2], 76: cards[device.value][3],
+                                    36: cards[device.value][4], 37: cards[device.value][5]}[attribute]
                 return 0
 
             def cuDeviceGetPCIBusId(self, buffer, size, device):
@@ -340,8 +412,10 @@ class NvidiaParsing(unittest.TestCase):
         with mock.patch.object(setup_hw, "_cuda_driver_library", return_value=Driver()):
             probe = setup_hw._cuda_probe_inprocess()
         self.assertEqual(probe["devices"], [
-            {"name": "Tesla V100-SXM2-16GB", "pci_bus_id": "0000:1A:00.0", "compute_cap": "7.0"},
-            {"name": "NVIDIA GeForce RTX 3090", "pci_bus_id": "0000:68:00.0", "compute_cap": "8.6"}])
+            {"name": "Tesla V100-SXM2-16GB", "pci_bus_id": "0000:1A:00.0", "compute_cap": "7.0",
+             "memory_clock_khz": 877000, "memory_bus_bits": 4096},
+            {"name": "NVIDIA GeForce RTX 3090", "pci_bus_id": "0000:68:00.0", "compute_cap": "8.6",
+             "memory_clock_khz": 9751000, "memory_bus_bits": 384}])
         with mock.patch.object(setup_hw, "_cuda_driver_library", return_value=None):
             self.assertEqual(setup_hw._cuda_probe_inprocess(), {"driver": False, "devices": []})
 
@@ -429,6 +503,26 @@ class VulkanParsing(unittest.TestCase):
         self.assertIsNone(summary["vulkan"])
         self.assertFalse(summary["has_gpu"])
 
+    def test_engine_device_follows_coli_vk_dev(self):
+        """#2127: backend_vulkan.c takes COLI_VK_DEV's entry of the enumeration (strtol,
+        base 10, the whole string) and ranks otherwise; the plan sized the ranking's."""
+        first = device("RTX 3050", "discrete")
+        second = device("RTX 5060 Ti", "discrete")
+        devices = [first, second]
+        pick = setup_hw.engine_vulkan_device
+        self.assertIs(pick(devices, {}), first)                         # unset: the ranking
+        self.assertIs(pick(devices, {"COLI_VK_DEV": "1"}), second)
+        self.assertIs(pick(devices, {"COLI_VK_DEV": " +1"}), second)    # strtol's own forms
+        self.assertIs(pick(devices, {"COLI_VK_DEV": "0"}), first)
+        for ignored in ("2", "-1", "1 ", "1,0", "x", ""):               # the engine's "ignored" line
+            with self.subTest(value=ignored):
+                self.assertIs(pick(devices, {"COLI_VK_DEV": ignored}), first)
+        cpu = device("llvmpipe", "cpu")
+        self.assertIs(pick([cpu, first], {"COLI_VK_DEV": "0"}), cpu)    # forced, even a CPU device
+        self.assertIs(pick([cpu] * 8 + [first], {"COLI_VK_DEV": "8"}), cpu)   # it reads eight
+        with mock.patch.dict(os.environ, {"COLI_VK_DEV": "1"}):
+            self.assertIs(pick(devices), second)                        # default: the process's
+
     def test_user_driver_manifests(self):
         with tempfile.TemporaryDirectory() as home:
             manifest = Path(home, "mesa-dzn", "install", "share", "vulkan", "icd.d",
@@ -471,6 +565,143 @@ class VulkanParsing(unittest.TestCase):
             result = setup_hw.detect_vulkan(wsl=False)
         self.assertEqual(result["source"], "vulkaninfo")
         self.assertEqual(len(result["devices"]), 2)
+
+
+#: `lspci -D -nn -mm -d 8086:` on a host with two Arc Pro B60 cards (the Arc machine's form)
+LSPCI_B60 = """0000:00:00.0 "Host bridge [0600]" "Intel Corporation [8086]" "Device [09a2]" -r04 "Intel Corporation [8086]" "Device [0000]"
+0000:42:00.0 "VGA compatible controller [0300]" "Intel Corporation [8086]" "Battlemage G21 [Arc Pro B60] [e211]" -p00 "Zycoo Co., Ltd [6688]" "Device [8071]"
+0000:46:00.0 "VGA compatible controller [0300]" "Intel Corporation [8086]" "Battlemage G21 [Arc Pro B60] [e211]" -p00 "Zycoo Co., Ltd [6688]" "Device [8072]"
+"""
+
+
+def pci(address, vendor, device, klass, driver=None, drm=()):
+    return {"address": address, "vendor": vendor, "device": device, "class": klass,
+            "driver": driver, "drm": list(drm)}
+
+
+def can_open(node):
+    return {"access": True, "group": "render"}
+
+
+class IntelParsing(unittest.TestCase):
+    """The SYCL backend's cards from the PCI list, without oneAPI: sysfs records as the kernel writes
+    them (vendor, device, class, the driver bound, the DRM nodes)."""
+
+    B60 = [pci("0000:46:00.0", "0x8086", "0xe211", "0x030000", "xe", ("card2", "renderD129")),
+           pci("0000:42:00.0", "0x8086", "0xe211", "0x030000", "xe", ("card1", "renderD128")),
+           pci("0000:03:00.0", "0x1a03", "0x2000", "0x030000", "ast", ("card0",)),       # the BMC's
+           pci("0000:00:00.0", "0x8086", "0x09a2", "0x060000")]                           # a bridge
+
+    def test_two_b60_cards_in_pci_order(self):
+        cards = setup_hw.intel_gpus_from_pci(self.B60, setup_hw.parse_lspci_names(LSPCI_B60), access=can_open)
+        self.assertEqual([c["pci_address"] for c in cards], ["0000:42:00.0", "0000:46:00.0"])
+        self.assertEqual([c["index"] for c in cards], [0, 1])
+        first = cards[0]
+        self.assertEqual((first["name"], first["family"], first["driver"], first["device_id"]),
+                         ("Arc Pro B60", "bmg", "xe", "0xe211"))
+        self.assertEqual(first["render_node"], "/dev/dri/renderD128")
+        self.assertTrue(first["render_access"])
+        self.assertEqual(first["total_bytes"], 24480 * 2**20)
+        self.assertFalse(first["integrated"])
+
+    def test_without_lspci_the_id_names_the_card(self):
+        cards = setup_hw.intel_gpus_from_pci(self.B60, {}, access=can_open)
+        self.assertEqual(cards[0]["name"], "Arc Pro B60")
+
+    def test_families(self):
+        self.assertEqual(setup_hw.intel_family(0xe211), "bmg")       # Arc Pro B60
+        self.assertEqual(setup_hw.intel_family(0xe223), "bmg")       # Arc Pro B70
+        self.assertEqual(setup_hw.intel_family(0xe20b), "bmg")       # Arc B580
+        self.assertEqual(setup_hw.intel_family(0x0bda), "pvc")       # Data Center GPU Max 1100
+        self.assertEqual(setup_hw.intel_family(0x0bd5), "pvc")       # Max 1550
+        self.assertIsNone(setup_hw.intel_family(0x56a0))             # Arc A770: no AOT family here
+        self.assertIsNone(setup_hw.intel_family(0x64a0))             # Lunar Lake's iGPU
+        self.assertIsNone(setup_hw.intel_family(None))
+
+    def test_a_max_and_an_unknown_part(self):
+        devices = [pci("0000:29:00.0", "0x8086", "0x0bda", "0x038000", "i915", ("card0", "renderD128")),
+                   pci("0000:00:02.0", "0x8086", "0x64a0", "0x030000", "xe", ("card1", "renderD129"))]
+        cards = setup_hw.intel_gpus_from_pci(devices, {}, access=can_open)
+        self.assertEqual([(c["family"], c["driver"]) for c in cards], [(None, "xe"), ("pvc", "i915")])
+        self.assertTrue(cards[0]["integrated"])                       # bus 0, device 2
+        self.assertEqual(cards[0]["name"], "Intel GPU 0x64a0")
+        self.assertEqual(cards[1]["name"], "Data Center GPU Max 1100")   # class 0x0380 is a display too
+
+    def test_no_driver_and_no_render_access(self):
+        devices = [pci("0000:42:00.0", "0x8086", "0xe211", "0x030000", None, ()),
+                   pci("0000:46:00.0", "0x8086", "0xe211", "0x030000", "xe", ("card2", "renderD129"))]
+        cards = setup_hw.intel_gpus_from_pci(devices, {}, access=lambda node: {"access": False, "group": "render"})
+        self.assertEqual((cards[0]["driver"], cards[0]["render_node"], cards[0]["render_access"]),
+                         (None, None, False))
+        self.assertFalse(cards[1]["render_access"])
+        self.assertEqual(cards[1]["render_group"], "render")
+
+    def test_the_lspci_names(self):
+        names = setup_hw.parse_lspci_names(LSPCI_B60)
+        self.assertEqual(names["0000:42:00.0"], "Arc Pro B60")
+        self.assertEqual(names["0000:00:00.0"], "Device")
+        self.assertEqual(setup_hw.parse_lspci_names('0000:03:00.0 "VGA" "Intel [8086]" "DG2 [e20b]"'),
+                         {"0000:03:00.0": "DG2"})
+        self.assertEqual(setup_hw.parse_lspci_names(""), {})
+
+    def test_sysfs_records(self):
+        with tempfile.TemporaryDirectory() as root:
+            # Windows forbids colons in filenames and may disallow directory symlinks.
+            address = "0000-42-00.0" if sys.platform == "win32" else "0000:42:00.0"
+            dev = Path(root, "devices", address)
+            (dev / "drm" / "renderD128").mkdir(parents=True)
+            (dev / "drm" / "card1").mkdir()
+            for name, value in (("vendor", "0x8086\n"), ("device", "0xe211\n"), ("class", "0x030000\n")):
+                (dev / name).write_text(value)
+            drivers = Path(root, "drivers", "xe")
+            drivers.mkdir(parents=True)
+            devices = str(Path(root, "devices"))
+            if sys.platform == "win32":
+                (dev / "driver").mkdir()
+                with mock.patch.object(os.path, "realpath", return_value=str(drivers)) as resolve:
+                    records = setup_hw.read_pci_devices(devices)
+                resolve.assert_called_once_with(str(dev / "driver"))
+            else:
+                (dev / "driver").symlink_to(drivers)
+                records = setup_hw.read_pci_devices(devices)
+        self.assertEqual(records, [{"address": address, "vendor": "0x8086", "device": "0xe211",
+                                    "class": "0x030000", "driver": "xe", "drm": ["card1", "renderD128"]}])
+        self.assertEqual(setup_hw.read_pci_devices(os.path.join(root, "gone")), [])
+
+    def test_detect_reports_them_under_gpu_intel(self):
+        with mock.patch.object(setup_hw, "host_os", return_value="linux"), \
+                mock.patch.object(setup_hw, "read_pci_devices", return_value=self.B60), \
+                mock.patch.object(setup_hw.shutil, "which", return_value="/usr/bin/lspci"), \
+                mock.patch.object(setup_hw, "_run", return_value=LSPCI_B60), \
+                mock.patch.object(setup_hw, "render_access", side_effect=can_open), \
+                mock.patch.object(setup_hw, "detect_vulkan", return_value={"devices": [], "icd": None, "source": None}), \
+                mock.patch.object(setup_hw, "detect_nvidia", return_value=[]), \
+                mock.patch.object(setup_hw, "detect_windows_video", return_value=[]):
+            report = setup_hw.detect(probe_gpu=True)
+        self.assertEqual(len(report["gpu"]["intel"]), 2)
+        self.assertEqual(report["intel"], report["gpu"]["intel"])
+        self.assertTrue(report["gpu"]["has_gpu"])
+        text = setup_hw.format_report(dict(report, disk=None))
+        self.assertIn("  GPU     Intel Arc Pro B60 (Intel, Battlemage, 25.7 GB, driver xe, 0000:42:00.0)", text)
+
+    def test_no_intel_card_and_not_linux(self):
+        with mock.patch.object(setup_hw, "host_os", return_value="linux"), \
+                mock.patch.object(setup_hw, "read_pci_devices", return_value=self.B60[2:3]):
+            self.assertEqual(setup_hw.detect_intel(), [])
+        with mock.patch.object(setup_hw, "host_os", return_value="win32"), \
+                mock.patch.object(setup_hw, "read_pci_devices", side_effect=AssertionError("probed")):
+            self.assertEqual(setup_hw.detect_intel(), [])
+
+    def test_the_report_notes_a_render_node_this_user_cannot_open(self):
+        card = setup_hw.intel_gpus_from_pci(self.B60[1:2], {}, access=lambda n: {"access": False, "group": "render"})[0]
+        report = {"os": {"platform": "linux", "pretty_name": "Ubuntu 26.04.1 LTS"},
+                  "cpu": {"name": "Test CPU", "features": [], "logical_cores": 16},
+                  "memory": {"total": 31.6e9, "available": 24.1e9}, "disk": None,
+                  "vulkan": {"devices": []}, "nvidia": [], "windows_video": [],
+                  "gpu": setup_hw.gpu_summary({"devices": []}, [], [dict(card, driver=None)])}
+        text = setup_hw.format_report(report)
+        self.assertIn("no kernel driver bound", text)
+        self.assertIn("note: /dev/dri/renderD128 is not open to this user (group render)", text)
 
 
 class Report(unittest.TestCase):
@@ -523,6 +754,24 @@ class Report(unittest.TestCase):
         self.assertIn("no AVX2: the prebuilt engines need it", setup_hw.format_report(report))
         report["cpu"]["features"] = ["avx2"]
         self.assertNotIn("no AVX2", setup_hw.format_report(report))
+
+    def test_features_that_were_not_read_are_not_reported_missing(self):
+        # FreeBSD lacks /proc/cpuinfo: detect_cpu finds no features there, and the
+        # report said "no AVX2" on a Xeon Gold 6230, which has it the feature
+        with mock.patch.object(setup_hw.sys, "platform", "freebsd15"), \
+             mock.patch("builtins.open", side_effect=FileNotFoundError("/proc/cpuinfo")), \
+             mock.patch.object(setup_hw.platform, "machine", return_value="amd64"):
+            cpu = setup_hw.detect_cpu()
+        self.assertEqual(cpu["features"], [])
+        self.assertIs(cpu["features_known"], False)
+        report = {"os": {"platform": "freebsd15", "pretty_name": "FreeBSD 15.1"}, "cpu": cpu,
+                  "memory": {"total": 910e9, "available": 512e9}, "disk": None,
+                  "vulkan": {"devices": []}, "nvidia": [], "windows_video": [],
+                  "gpu": setup_hw.gpu_summary({"devices": []}, [])}
+        self.assertNotIn("no AVX2", setup_hw.format_report(report))
+        # the processor of a host whose features were read still gets the note
+        cpu = dict(cpu, features_known=True)
+        self.assertIn("no AVX2", setup_hw.format_report(dict(report, cpu=cpu)))
 
     def test_detect_without_gpu_probe_is_plain_data(self):
         import json

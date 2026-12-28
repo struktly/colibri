@@ -64,6 +64,37 @@ without closing is noticed by TCP keepalive in about two deadlines. Raise the
 deadline for a worker whose disk needs more than two minutes per prefill
 chunk.
 
+The `colibri` and `deepseek_v41` workers and coordinators have the same
+deadline as `CLUSTER_TIMEOUT` (seconds, default 120): a message that stops
+making progress, or a worker's reply that does not come, is an error instead of
+a wait without end, and a peer that vanished is noticed by TCP keepalive. Their
+coordinators speak first only with their first request (v1), which can come
+long after they connect, so a worker gives no client a deadline to speak:
+instead a connection that has sent nothing yet gives way to the next one that
+connects, and a client that connects and says nothing no longer keeps the
+worker from its coordinator. `CLUSTER_WORKER_BIND` sets their listening address
+too. A v2 request's items (rows named by their index in the batch) together ask
+for at most the batch's rows times the model's top-k plus one, what a batch
+routes, as each item's rows are copied out of it.
+
+## Registration token
+
+Registration is open by default, and `--host 0.0.0.0` (above) lets any host that can reach the
+port register as an expert worker: the coordinator then hands its address to `coli serve`, which
+sends it each layer's rows and adds its replies to the output. On a network you do not fully
+control, set a shared secret on the coordinator and on every worker:
+
+```bash
+export COLI_CLUSTER_TOKEN=$(openssl rand -hex 24)   # the same value on each machine
+```
+
+With it set, `register` and `heartbeat` need `Authorization: Bearer <token>`; the workers' calls
+send it from the same variable, so no flag changes. The coordinator warns at start when it listens
+beyond this machine with no token. Reading the topology (`/health`, `/v1/cluster/topology`) stays
+open. The token covers registration only: it travels over plain HTTP, and it does not protect the
+workers' own data port. It stops an unauthenticated host from joining, not an eavesdropper on the
+network, so keep the cluster on a private network or a VPN.
+
 ## Protocol v2
 
 The wire protocol (`COLIEX01` in `c/colibri.c`) has two versions. v1, the

@@ -34,6 +34,10 @@
  *            with a budget of four (the smaller form's experts take the rooms the bigger
  *            form's give up, no upload refused), and streamed through slots that change
  *            format between the layers' steps;
+ *   rooms    three layers in three forms of three sizes: every expert sits in a room of
+ *            its own form's size (a budget of the experts' own bytes holds them all), a
+ *            smaller form's experts take the rooms the two bigger forms' give up and a
+ *            bigger form's never a smaller one's, no upload refused;
  *   timeout  a batch's wait gives up (COLI_VK_WAIT_FAULT): the tier stops and the experts
  *            that batch names keep their device memory until the device is idle;
  *   promote  a host pool that holds every expert (COLI_VK_TIER_HOST=1), the device four:
@@ -44,6 +48,10 @@
  *            the dense chain's books (vkt_dev_count, then vkt_settle at a frame's start)
  *            move them the same way, the table whole at every read; with a pool short of
  *            one expert the device keeps the warm start's set;
+ *   promote partial  that pool short of one expert with COLI_VK_TIER_PROMOTE_PARTIAL=4 on a
+ *            staged device: the routed pool experts move up and the residents they displace
+ *            come down into the places they left (the copy engine's way down), read from there
+ *            after, every device row the reference's;
  *   hybrid   GGUF block types (Q4_K, Q6_K down), then colibri's int4-g64 and int8, every
  *            expert in the host pool, the device
  *            four: in steps of up to 8 rows the pool's experts outside the device's share are
@@ -67,6 +75,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <math.h>
 #include <unistd.h>
 #include "../backend_vulkan.h"
@@ -76,7 +85,7 @@
 static int fails;
 #define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
-enum { L = 2, E = 10, K = 3, HF_MAX = 512 };
+enum { L = 2, LX = 3, E = 10, K = 3, HF_MAX = 512 };   /* LX: rooms() adds a layer */
 static int H = 192, F = 128;   /* hidden and expert width; grouped() widens H */
 static unsigned rng = 7;
 static unsigned rnd(void) { rng = rng * 1103515245u + 12345u; return rng >> 8; }
@@ -166,7 +175,8 @@ static void mat_free(Mat *m) { free(m->codes); free(m->scales); free(m->w); }
 
 /* ---- the synthetic model ---------------------------------------------------------- */
 typedef struct { Mat g, u, d; } Ex;
-static Ex ex[L][E];
+static Ex ex[LX][E];
+static int g_layers = L;
 static int g_act; static float g_limit;
 static void expert_ref(const Ex *e, const float *x, float *y) {
     float h[HF_MAX];
@@ -244,7 +254,7 @@ static void route(int S, int lo, int span, int *idx, float *w) {
 }
 
 static VktConfig cfg_of(VktFmt gu, VktFmt dn, int act, float limit) {
-    return (VktConfig){.engine = "test", .layers = L, .experts = E, .hidden = H, .inter = F, .topk = K,
+    return (VktConfig){.engine = "test", .layers = g_layers, .experts = E, .hidden = H, .inter = F, .topk = K,
                        .gate_up = gu, .down = dn, .act = act, .act_limit = limit, .act_a = 4.f, .act_b = 25.f,
                        .max_rows = 1 << 20};
 }
@@ -615,6 +625,45 @@ static void sync_evict(void) {
     vkt_shutdown(); model_free();
 }
 
+/* #2705: vkt_give_back waits for the uploader's queue first. An upload the pool refused for
+ * room waited (a minute an entry) for a free that only the engine thread makes at a quiescent
+ * point, and the engine thread was the one waiting in vkt_give_back: a turn stalled in it. A
+ * budget of six experts and the pool's limit cut to three before any upload: a step routes six,
+ * three go up and three meet the full pool; the give-back that follows returns at once, the
+ * three given up and back on the CPU, none counted failed, the budget standing. */
+static double mono_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+static void give_back_wait(void) {
+    VktFmt f = {VKT_SRC_I8_ROW, 0};
+    model_make(f, f); g_act = VKT_ACT_SWIGLU; g_limit = 0;
+    set_budget(6, f, f);
+    setenv("COLI_VK_TIER_RATE", "64", 1);
+    VktConfig vc = cfg_of(f, f, VKT_ACT_SWIGLU, 0);
+    int on = vkt_init(&vc, NULL);
+    CHECK(on, "give back: the tier did not start");
+    if (!on) { model_free(); return; }
+    const size_t eb = vkt_expert_bytes(H, F, f, f);
+    coli_vk_tier_pool_limit(3 * eb);
+    Books bk = {0, 0};
+    int idx[2 * K] = {0, 1, 2, 3, 4, 5}; float w[2 * K] = {0.5f, 0.3f, 0.2f, 0.5f, 0.3f, 0.2f};
+    vkt_begin_forward(); step(0, 2, idx, w, &bk);
+    for (int k = 0; k < 50; k++) {   /* the uploader at work: three in, a refused one waiting for room */
+        int res = 0; for (int e = 0; e < 6; e++) res += vkt_resident(0, e);
+        if (res >= 3) break;
+        struct timespec ts = {0, 20 * 1000000L}; nanosleep(&ts, NULL);
+        vkt_begin_forward();
+    }
+    const double t0 = mono_s();
+    vkt_give_back(eb);
+    const double dt = mono_s() - t0;
+    unsigned long long ev, failed;
+    report_counts(&ev, &failed);
+    int res = 0; for (int l = 0; l < L; l++) for (int e = 0; e < E; e++) res += vkt_resident(l, e);
+    printf("  give back: %.2f s with refused uploads queued, resident %d, failed %llu\n", dt, res, failed);
+    CHECK(dt < 10.0, "give back: %.1f s with refused uploads queued (the uploader waited for room only this thread makes)", dt);
+    CHECK(failed == 0, "give back: %llu uploads counted failed (a give-back's are given up, the budget stands)", failed);
+    vkt_shutdown(); model_free();
+}
+
 /* An extra layer: layer 0 is the model's (int4 v+8 gs64), layer 1 an MTP head's held
  * as f32 (VktConfig.extra_layers), eight times the bytes. Its experts sit in a pool of
  * their own with the extra layer's share of the budget; uploads awaited throughout. */
@@ -879,6 +928,60 @@ static double stream_step(int layer, int S, const int *idx, const float *w, int 
     free(x); free(xq); free(cpu); free(out); free(ref); free(y); free(taken); free(dev); free(res);
     return worst;
 }
+/* vkt_give_back's books. The streaming slots are the tier's pool's too and are in no expert's
+ * place, so a block that holds them cannot be emptied: its experts leave and the block stays.
+ * The pool's limit came down by every block picked while vkt_take_back gives back only what
+ * was released, so each give-back that met such a block cost the tier that block for the rest
+ * of the process, and its places with it. Four warm experts and four slots in one block: a
+ * give-back releases nothing, and the limit and the places must then stand as they were. */
+static void give_back_ledger(void) {
+    VktFmt f = {VKT_SRC_I8_ROW, 0};
+    model_make(f, f); g_act = VKT_ACT_SWIGLU; g_limit = 0;
+    set_budget(12, f, f);
+    setenv("COLI_VK_TIER_RATE", "64", 1);
+    setenv("COLI_VK_TIER_STREAM_SLOTS", "4", 1);
+    setenv("COLI_VK_TIER_STREAM_ROWS", "3", 1);
+    setenv("COLI_VK_TIER_FILL", "0", 1);
+    VktConfig vc = cfg_of(f, f, VKT_ACT_SWIGLU, 0);
+    vc.load = load_cb; vc.release = release_cb;
+    uint32_t hist[L][E], *rows[L];
+    for (int l = 0; l < L; l++) { rows[l] = hist[l]; for (int e = 0; e < E; e++) hist[l][e] = e < 2 ? 100 - e : 0; }
+    int on = vkt_init(&vc, rows);
+    CHECK(on, "ledger: the tier did not start");
+    if (on) {
+        int pl[L * E], pe[L * E], np = vkt_plan(pl, pe, L * E);
+        for (int i = 0; i < np; i++) { VktExpertSrc s = src_of(&ex[pl[i]][pe[i]]); vkt_put(pl[i], pe[i], &s); }
+        vkt_put_done();
+        enum { S = 32 };
+        int idx[S * K]; float w[S * K];
+        for (int i = 0; i < S * K; i++) { idx[i] = 4 + i % 2; w[i] = 1.0f / K; }   /* cold experts: the slots are made */
+        Books bk = {0, 0}; unsigned long long streamed = 0, kept = 0;
+        vkt_begin_forward(); stream_step(0, S, idx, w, 0, &bk, &streamed, &kept, 0);
+        vkt_begin_forward();
+        int res0 = 0; for (int l = 0; l < L; l++) for (int e = 0; e < E; e++) res0 += vkt_resident(l, e);
+        ColiVkPoolStats p0, p1, p2; coli_vk_pool_stats(1, &p0);
+        const size_t eb = vkt_expert_bytes(H, F, f, f);
+        const size_t gave = vkt_give_back(eb);
+        coli_vk_pool_stats(1, &p1);
+        const size_t back = vkt_take_back(gave ? gave : eb);
+        coli_vk_pool_stats(1, &p2);
+        /* the places are the tier's still: the experts that left come back as they are routed */
+        int again[K] = {0, 1, 2}; Books b = {0, 0};
+        for (int t = 0; t < 40; t++) { vkt_begin_forward(); step(0, 1, again, w, &b); }
+        int res1 = 0; for (int l = 0; l < L; l++) for (int e = 0; e < E; e++) res1 += vkt_resident(l, e);
+        printf("  ledger: streamed %llu rows; %d resident, pool limit %zu in %d blocks; gave back %zu, limit %zu; took back %zu, limit %zu; %d resident again\n",
+               streamed, res0, p0.limit, p0.blocks, gave, p1.limit, back, p2.limit, res1);
+        CHECK(streamed > 0, "ledger: nothing streamed, the slots were not made");
+        CHECK(res0 > 0 && res1 >= 3, "ledger: %d experts resident before, %d after the tier was routed again (its places went with the give-back)", res0, res1);
+        CHECK(p0.limit - p1.limit <= gave + 4096,
+              "ledger: the pool's limit came down by %zu for %zu bytes given back", p0.limit - p1.limit, gave);
+        CHECK(p2.limit + 4096 >= p0.limit && p2.limit <= p0.limit + 4096,
+              "ledger: after giving back %zu and taking back %zu the pool's limit is %zu, was %zu", gave, back, p2.limit, p0.limit);
+    }
+    vkt_shutdown(); model_free();
+    unsetenv("COLI_VK_TIER_STREAM_SLOTS"); unsetenv("COLI_VK_TIER_STREAM_ROWS"); unsetenv("COLI_VK_TIER_FILL");
+}
+
 static void stream(void) {
     struct { VktFmt gu, dn; int act; const char *name; } cs[] = {
         {{VKT_SRC_I4U_PLANAR64, 64}, {VKT_SRC_I4U_PLANAR64, 64}, VKT_ACT_SWIGLU, "planar int4-g64"},
@@ -940,6 +1043,42 @@ static void stream(void) {
         vkt_shutdown(); model_free();
         unsetenv("COLI_VK_TIER_STREAM_SLOTS"); unsetenv("COLI_VK_TIER_STREAM_ROWS"); unsetenv("COLI_VK_TIER_FILL");
     }
+}
+
+/* An empty prefetch must not allocate the reserved streaming slots. The
+ * resident count/budget stays unchanged; stream() above covers real cold work. */
+static void empty_prefetch(void) {
+    VktFmt f = {VKT_SRC_MXFP4_E8M0, 32};
+    model_make(f, f); g_act = VKT_ACT_SWIGLU; g_limit = 0;
+    set_budget(L * E + 4, f, f);
+    setenv("COLI_VK_TIER_STREAM", "1", 1);
+    setenv("COLI_VK_TIER_STREAM_SLOTS", "4", 1);
+    VktConfig vc = cfg_of(f, f, VKT_ACT_SWIGLU, 0);
+    vc.load = load_cb; vc.release = release_cb;
+    int on = vkt_init(&vc, NULL);
+    CHECK(on, "empty prefetch: the tier did not start");
+    if (on) {
+        for (int l = 0; l < L; l++) for (int e = 0; e < E; e++) {
+            VktExpertSrc src = src_of(&ex[l][e]); vkt_put(l, e, &src);
+        }
+        vkt_put_done();
+        int resident = 0;
+        for (int l = 0; l < L; l++) for (int e = 0; e < E; e++) resident += vkt_resident(l, e) != 0;
+        CHECK(resident == L * E, "empty prefetch: only %d of %d experts resident", resident, L * E);
+        ColiVkXbStats xs; coli_vk_xb_stats(&xs);
+        CHECK(xs.gemm_rows > 0 && xs.gemm_rows <= 64, "empty prefetch: streaming guard would skip the call (%d rows)", xs.gemm_rows);
+        ColiVkPoolStats before, after; coli_vk_pool_stats(1, &before);
+        for (int l = 0; l < L; l++) CHECK(vkt_stream_prefetch(l, 64) == 0, "empty prefetch: unexpected cold expert");
+        coli_vk_pool_stats(1, &after);
+        CHECK(before.used == after.used && before.allocs == after.allocs && before.live == after.live,
+              "empty prefetch allocated slots: used %zu -> %zu, allocations %llu -> %llu, live %d -> %d",
+              before.used, after.used, (unsigned long long)before.allocs, (unsigned long long)after.allocs, before.live, after.live);
+        printf("  all %d experts resident: empty prefetch %zu -> %zu bytes, %llu extra tier allocations\n",
+               resident, before.used, after.used, (unsigned long long)(after.allocs - before.allocs));
+        vkt_shutdown();
+    }
+    model_free();
+    unsetenv("COLI_VK_TIER_STREAM"); unsetenv("COLI_VK_TIER_STREAM_SLOTS");
 }
 
 /* formats by layer: layer 0 Q4_K gate/up and Q5_K down (the main form), layer 1 the
@@ -1013,6 +1152,84 @@ static void layers(void) {
         unsetenv("COLI_VK_TIER_STREAM_SLOTS"); unsetenv("COLI_VK_TIER_STREAM_ROWS");
     }
     H = H0; F = F0;
+}
+
+/* three layers in three forms of three sizes (Q4_K/Q5_K, Q5_K/Q6_K, Q6_K/Q6_K): a room
+ * for each size, not one of the biggest form's for every form but the most common */
+static void rooms(void) {
+    const int H0 = H, F0 = F;
+    H = 512; F = 256; g_layers = LX;
+    const VktFmt q4 = {(VktSrc)(VKT_SRC_GGML + GQ_Q4_K), 0}, q5 = {(VktSrc)(VKT_SRC_GGML + GQ_Q5_K), 0},
+                 q6 = {(VktSrc)(VKT_SRC_GGML + GQ_Q6_K), 0};
+    VktFmt lgu[LX] = {q4, q5, q6}, ldn[LX] = {q5, q6, q6};
+    size_t own[LX];
+    for (int l = 0; l < LX; l++) own[l] = vkt_expert_bytes(H, F, lgu[l], ldn[l]);
+    for (int mode = 0; mode < 2; mode++) {   /* resident, evicting */
+        for (int l = 0; l < LX; l++) for (int e = 0; e < E; e++) {
+            mat_make_block(&ex[l][e].g, lgu[l], H, F); mat_make_block(&ex[l][e].u, lgu[l], H, F);
+            mat_make_block(&ex[l][e].d, ldn[l], F, H);
+        }
+        g_act = VKT_ACT_SWIGLU; g_limit = 0;
+        /* every expert's own bytes; or two of each bigger form's, four experts on average */
+        const double bytes = (mode == 0 ? (double)E * (own[0] + own[1] + own[2]) : 2.0 * (own[1] + own[2])) + 0.5 * own[0];
+        char b[64]; snprintf(b, sizeof b, "%.12f", bytes / 1073741824.0);
+        setenv("COLI_VK_TIER_GB", b, 1);
+        setenv("COLI_VK_TIER_RATE", "64", 1);
+        setenv("COLI_VK_TIER_SYNC", "1", 1);
+        VktConfig vc = cfg_of(lgu[0], ldn[0], VKT_ACT_SWIGLU, 0);
+        vc.layer_gate_up = lgu; vc.layer_down = ldn;
+        int on = vkt_init(&vc, NULL);
+        unsetenv("COLI_VK_TIER_SYNC");
+        CHECK(on, "rooms: the tier did not start");
+        if (on) {
+            Books bk = {0, 0}; double worst = 0;
+            int res[LX] = {0, 0, 0}, mid[LX] = {0, 0, 0};
+            if (mode == 0)
+                for (int t = 0; t < 6; t++)
+                    for (int l = 0; l < LX; l++) {
+                        int idx[24 * K]; float w[24 * K];
+                        route(24, 0, E, idx, w);
+                        vkt_begin_forward();
+                        double r = step(l, 24, idx, w, &bk);
+                        if (!(r <= worst)) worst = r;
+                    }
+            else   /* two experts of layers 1 and 2 settle; layer 0's take their rooms (LFRU: a few hundred
+                    * steps); then layer 2's, the biggest, are routed again and take none of layer 0's */
+                for (int t = 0; t < 480; t++) {
+                    int lay = t < 60 ? 1 + t % 2 : t < 360 ? 0 : 2, idx[4 * K]; float w[4 * K];
+                    route(4, 0, t < 60 ? K : 5, idx, w);
+                    vkt_begin_forward();
+                    double r = step(lay, 4, idx, w, &bk);
+                    if (!(r <= worst)) worst = r;
+                    if (t == 59 || t == 359) for (int l = 0; l < LX; l++) { mid[l] = res[l]; res[l] = 0; for (int e = 0; e < E; e++) res[l] += vkt_resident(l, e); }
+                    if (t == 59) CHECK(res[0] == 0 && res[1] > 0 && res[2] > 0, "rooms: layers 1 and 2 did not settle (%d, %d, %d resident)", res[0], res[1], res[2]);
+                }
+            int end[LX] = {0, 0, 0};
+            for (int l = 0; l < LX; l++) for (int e = 0; e < E; e++) end[l] += vkt_resident(l, e);
+            printf("  Q4_K/Q5_K, Q5_K/Q6_K and Q6_K/Q6_K layers, %-10s device %4llu of %4llu, resident %d %d %d",
+                   mode ? "evicting" : "resident", bk.dev, bk.routed, end[0], end[1], end[2]);
+            if (mode) printf(" (%d %d %d, then %d %d %d)", mid[0], mid[1], mid[2], res[0], res[1], res[2]);
+            printf(", worst %.2e\n", worst);
+            unsigned long long ev, failed;
+            report_counts(&ev, &failed);
+            int counted = failed != ~0ull;
+            CHECK(bk.dev > 0, "rooms: nothing ran on the device");
+            CHECK(!counted || failed == 0, "rooms: %llu uploads refused", failed);
+            CHECK(worst < 2e-3, "rooms: device rows off the reference (%.3g)", worst);
+            if (mode == 0) CHECK(end[0] + end[1] + end[2] == LX * E, "rooms: %d of %d experts resident in a budget of their own bytes",
+                                 end[0] + end[1] + end[2], LX * E);
+            else {
+                CHECK(res[0] > 0 && res[1] + res[2] < mid[1] + mid[2] && (!counted || ev > 0),
+                      "rooms: the smallest form's experts did not take the bigger forms' rooms (%d %d %d resident)", res[0], res[1], res[2]);
+                CHECK(end[0] == res[0] && end[2] <= res[2], "rooms: a bigger form's expert took a smaller one's room (%d %d %d resident)",
+                      end[0], end[1], end[2]);
+            }
+            vkt_shutdown();
+        }
+        for (int l = 0; l < LX; l++) for (int e = 0; e < E; e++) { mat_free(&ex[l][e].g); mat_free(&ex[l][e].u); mat_free(&ex[l][e].d); }
+        memset(ex, 0, sizeof ex);
+    }
+    H = H0; F = F0; g_layers = L;
 }
 
 /* A large requested step under a deliberately tiny scratch budget: reserve a
@@ -1277,6 +1494,10 @@ static void promote_case(void) {
         vkt_put_done();
         unsigned m0 = dev_mask(0), m1 = dev_mask(1);
         CHECK(m0 == 3u && m1 == 3u, "promote: the warm start's device set is %#x / %#x, not the history's 0 and 1", m0, m1);
+        /* the dashboard's tiers: the device's four in VRAM, the host pool's in RAM */
+        int map[3] = {0}, mapped = 1;
+        for (int l = 0; l < L; l++) for (int e = 0; e < E; e++) { int v = vkt_map_tier(l, e); map[v]++; mapped &= v == (e < 2 ? 2 : 1); }
+        CHECK(mapped, "promote: the dashboard has %d experts in VRAM and %d in RAM, not 4 and %d", map[2], map[1], L * E - 4);
         /* phase A: batch steps on experts 5..9 (5 and 6 the hottest) */
         Books bk = {0, 0}; double worst = 0;
         int idx[8 * K]; float w[8 * K];
@@ -1326,6 +1547,74 @@ static void promote_case(void) {
     model_free();
 }
 
+/* A host pool short of every expert with partial promotions (COLI_VK_TIER_PROMOTE_PARTIAL=4), on a
+ * device with staged uploads: batch steps on experts 5..9 move 5 and 6 up from the pool, and the device
+ * residents they displace go down into the pool places they left by the copy engine
+ * (coli_vk_tensor_copy's way down); then steps on 0..3, which read those places, and every device row
+ * is the reference's throughout. Without staged uploads the tier keeps them off (no way down). */
+static void promote_partial_case(const char *spv) {
+    const char *th = getenv("COLI_VK_TIER_HOST");
+    char keep[16]; snprintf(keep, sizeof keep, "%s", th ? th : "");
+    setenv("COLI_VK_TIER_HOST", "1", 1);   /* Lavapipe's host pool type, at the device's start */
+    setenv("COLI_VK_STAGED", "1", 1);
+    int ready = coli_vk_init(spv);
+    CHECK(ready && coli_vk_staged() && coli_vk_tier_copies_down(), "promote partial: a staged device did not start");
+    if (!ready) { unsetenv("COLI_VK_STAGED"); if (keep[0]) setenv("COLI_VK_TIER_HOST", keep, 1); else unsetenv("COLI_VK_TIER_HOST"); return; }
+    VktFmt f = {VKT_SRC_I8_ROW, 0};
+    model_make(f, f); g_act = VKT_ACT_SWIGLU; g_limit = 0;
+    const double eb = (double)vkt_expert_bytes(H, F, f, f) / 1073741824.0;
+    char gb[64];
+    setenv("COLI_VK_TIER_SYNC", "1", 1);
+    setenv("COLI_VK_TIER_PROMOTE_PARTIAL", "4", 1);
+    set_budget(4, f, f);
+    snprintf(gb, sizeof gb, "%.12f", (L * E - 0.5) * eb);   /* every expert the device leaves, not all of them */
+    setenv("COLI_VK_TIER_HOST_GB", gb, 1);
+    uint32_t hist[L][E], *rows[L];
+    for (int l = 0; l < L; l++) { rows[l] = hist[l]; for (int e = 0; e < E; e++) hist[l][e] = e < 2 ? 100 : 1; }
+    VktConfig vc = cfg_of(f, f, VKT_ACT_SWIGLU, 0);
+    int on = vkt_init(&vc, rows);
+    CHECK(on, "promote partial: the tier did not start");
+    if (on) {
+        int pl[L * E], pe[L * E], n = vkt_plan(pl, pe, L * E);
+        for (int i = 0; i < n; i++) { VktExpertSrc src = src_of(&ex[pl[i]][pe[i]]); vkt_put(pl[i], pe[i], &src); }
+        vkt_put_done();
+        unsigned m0 = dev_mask(0), m1 = dev_mask(1);
+        Books bk = {0, 0}; double worst = 0, worst_c = 0;
+        int idx[8 * K]; float w[8 * K];
+        for (int t = 0; t < 40; t++) {
+            vkt_begin_forward();
+            for (int l = 0; l < L; l++) { route(4, 5, 5, idx, w); double r = step(l, 4, idx, w, &bk); if (!(r <= worst)) worst = r; }
+        }
+        unsigned a0 = dev_mask(0), a1 = dev_mask(1);
+        Books bc = {0, 0};
+        for (int t = 0; t < 10; t++) {   /* the places the victims came down into, read by the device */
+            vkt_begin_forward();
+            for (int l = 0; l < L; l++) { route(4, 0, 4, idx, w); double r = step(l, 4, idx, w, &bc); if (!(r <= worst_c)) worst_c = r; }
+        }
+        char line[4096]; report_line(line, sizeof line);
+        /* "..., failed U | ... , X moved up, D went down in their place, T left the tier, P failed" */
+        unsigned long long up = after(line, ", failed "), downs = after(line, " moved up, "),
+                           left = after(line, " went down in their place, "), ppf = after(line, " left the tier, ");
+        printf("  promote partial: device sets %#x / %#x after the warm start, %#x / %#x after batch steps on 5..9 "
+               "(relative error %.2e), then steps on 0..3 read from the pool places (the device %llu of %llu routed, relative "
+               "error %.2e); %llu went down, %llu left the tier, %llu ways down failed, %llu uploads failed\n", m0, m1, a0, a1,
+               worst, bc.dev, bc.routed, worst_c, downs, left, ppf, up);
+        CHECK(bc.dev * 2 > bc.routed, "promote partial: the device took %llu of the %llu routed on 0..3", bc.dev, bc.routed);
+        CHECK(m0 == 3u && m1 == 3u, "promote partial: the warm start's device set is %#x / %#x, not the history's 0 and 1", m0, m1);
+        CHECK(strstr(line, "went down in their place") != NULL, "promote partial: the tier ran without them (%s)", line);
+        CHECK(worst < 2e-3 && worst_c < 2e-3, "promote partial: relative error %.3g / %.3g", worst, worst_c);
+        CHECK((a0 & 0x60u) && (a1 & 0x60u) && !(a0 & 3u) && !(a1 & 3u),   /* a place kept for the next newcomer (VKT_PP_SLACK) */
+              "promote partial: after the batch steps on 5..9 the device holds %#x / %#x", a0, a1);
+        CHECK(downs != ~0ull && downs >= 2 && ppf == 0, "promote partial: %llu went down, %llu failed", downs, ppf);
+        vkt_shutdown();
+        ColiVkPoolStats ph; coli_vk_pool_stats(5, &ph);
+        CHECK(ph.live == 0, "promote partial: %d host pool ranges still live after the shutdown", ph.live);
+    }
+    model_free(); coli_vk_shutdown();
+    unsetenv("COLI_VK_TIER_HOST_GB"); unsetenv("COLI_VK_TIER_SYNC"); unsetenv("COLI_VK_TIER_PROMOTE_PARTIAL"); unsetenv("COLI_VK_STAGED");
+    if (keep[0]) setenv("COLI_VK_TIER_HOST", keep, 1); else unsetenv("COLI_VK_TIER_HOST");
+}
+
 /* the report's "hybrid: N steps, P host pool pairs": P, ~0 without the part */
 static unsigned long long hy_pairs(const char *line) {
     const char *p = strstr(line, "| hybrid: ");
@@ -1333,12 +1622,14 @@ static unsigned long long hy_pairs(const char *line) {
     p = strstr(p, "steps, ");
     return p ? strtoull(p + 7, NULL, 10) : ~0ull;
 }
-/* vkt_host_pairs alone: 12 pairs of three experts over five rows, all at once (an expert's
- * pairs grouped, its rows read once) and one by one; the same bits, and the float reference
- * within tol (the float form's or the integer form's error, whichever vk_tier.c computes) */
+/* vkt_host_pairs alone: 12 pairs of three experts over eight rows, all at once (an expert's
+ * pairs grouped, its rows read once: 7, 3 and 2 rows, so a kernel's paths for one to four rows
+ * and past four run) and one by one; the same bits, and the float reference within tol (the
+ * float form's or the integer form's error, whichever vk_tier.c computes; FP8 has only the float
+ * form, so 1e-5 for it) */
 static void host_pairs_case(double tol) {
-    enum { HP = 512, FP = 256, NE = 3, NR = 5, NP = 12 };
-    static const int pe[NP] = {0, 1, 2, 0, 1, 0, 2, 1, 0, 2, 2, 1}, pr[NP] = {0, 0, 0, 1, 1, 2, 2, 3, 3, 3, 4, 4};
+    enum { HP = 512, FP = 256, NE = 3, NR = 8, NP = 12 };
+    static const int pe[NP] = {0, 1, 2, 0, 1, 0, 2, 0, 0, 1, 0, 0}, pr[NP] = {0, 0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 7};
     /* a GGUF's block types, and colibri's int4-g64 pairs (fmt 4) and int8 a row (fmt 1), the
      * host pool's layouts of VKT_SRC_I4U_PAIRS_GS and VKT_SRC_I8_ROW */
     static const int ty[7][2] = {{GQ_Q4_K, GQ_Q6_K}, {GQ_IQ2_XXS, GQ_IQ3_XXS}, {-4, -4}, {-1, -1}, {-5, -5}, {-7, -7}, {-12, -12}};
@@ -1388,7 +1679,9 @@ static void host_pairs_case(double tol) {
         printf("  %-16s %d pairs of %d experts: grouped %s one by one, worst relative error %.2e against the float reference\n",
                nm[c], NP, NE, diff ? "DIFFERS from" : "the same bits as", worst);
         CHECK(!diff, "host pairs %s: the grouped pairs are not the bits of each on its own", nm[c]);
-        CHECK(worst < tol, "host pairs %s: relative error %.3g", nm[c], worst);
+        /* FP8: the float form only; IQ2_XXS: the Q8_K dot (COLI_VK_HOST_Q8K, on), the integer form's error whichever form */
+        const double tc = ty[c][0] == -12 && tol > 1e-5 ? 1e-5 : ty[c][0] == GQ_IQ2_XXS && tol < 5e-2 ? 5e-2 : tol;
+        CHECK(worst < tc, "host pairs %s: relative error %.3g", nm[c], worst);
         free(x); free(gs); free(hs); free(all); free(one); free(hr);
         for (int e = 0; e < NE; e++) { mat_free(&xe[e].g); mat_free(&xe[e].u); mat_free(&xe[e].d); }
     }
@@ -1665,11 +1958,15 @@ int main(int argc, char **argv) {
     printf("adapt:\n"); adapt();
     printf("partial:\n"); partial();
     printf("sync:\n"); sync_evict();
+    printf("give back:\n"); give_back_wait();
     printf("extra:\n"); extra();
     printf("fill:\n"); fill();   /* after extra: its exact pool capacities assume no tier came before with more experts */
     printf("DeepSeek V4:\n"); v4_act();
     printf("stream:\n"); stream();
+    printf("give back, the books:\n"); give_back_ledger();
+    printf("empty prefetch:\n"); empty_prefetch();
     printf("layers:\n"); layers();
+    printf("rooms:\n"); rooms();
     printf("promote:\n"); promote_case();
     printf("hybrid:\n");
     hybrid_case((VktFmt){(VktSrc)(VKT_SRC_GGML + GQ_Q4_K), 0}, (VktFmt){(VktSrc)(VKT_SRC_GGML + GQ_Q6_K), 0}, "Q4_K/Q6_K");
@@ -1682,6 +1979,7 @@ int main(int argc, char **argv) {
     CHECK(ps.live == 0 && px.live == 0, "%d + %d tier ranges still live after every shutdown", ps.live, px.live);
     coli_vk_shutdown();   /* with staged uploads: where the experts were ("[VK] memory at exit") */
     stream_commit_failure(spv);
+    printf("promote partial:\n"); promote_partial_case(spv);
     printf("wait timeout:\n"); wait_timeout(spv);
     printf("window:\n"); window_case(spv);
     printf(fails ? "FAIL (%d)\n" : "PASS\n", fails);

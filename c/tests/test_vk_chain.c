@@ -128,6 +128,16 @@ static void test_matmul(int fmt, int S, int I, int O, size_t xo, size_t yo) {
             W[(size_t)o * I + i] = (v - 8) * sc[o * ng + i / 64];
         }
         codes = q;
+    } else if (fmt == 7) {               /* MXFP4: E2M1 nibbles (bit 3 the sign, low = even column), an f32 scale per 32 */
+        static const float e2m1[8] = {0.f, .5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f};
+        gs = 32; int ng = (I + 31) / 32;
+        uint8_t *q = calloc((size_t)O * ((I + 1) / 2), 1); sc = malloc((size_t)O * ng * sizeof *sc);
+        for (int o = 0; o < O; o++) for (int g = 0; g < ng; g++) sc[o * ng + g] = ldexpf(1.f, (int)(rnd() % 5) - 6);
+        for (int o = 0; o < O; o++) for (int i = 0; i < I; i++) {
+            int v = (int)(rnd() % 16); q[(size_t)o * ((I + 1) / 2) + i / 2] |= (uint8_t)(v << ((i & 1) * 4));
+            W[(size_t)o * I + i] = (v & 8 ? -e2m1[v & 7] : e2m1[v & 7]) * sc[o * ng + i / 32];
+        }
+        codes = q;
     } else if (fmt == 10) {
         float *w = fvec((size_t)O * I, 0.05f); memcpy(W, w, (size_t)O * I * sizeof(float)); codes = w;
     } else {                             /* 11 bf16 */
@@ -249,6 +259,35 @@ static void test_chunk_rows(void) {
 }
 
 /* ---- attention ---------------------------------------------------------------------- */
+/* chain_attnb's pipelines with the head dims fixed (by default with Xe2 under ANV and on
+ * Lavapipe, anywhere with COLI_VK_ATTN_BLOCK_FIXED=1) agree with its generic pipeline:
+ * fixed_off() switches to the generic one for a rerun (0 when the variable keeps them off:
+ * nothing to compare), and fixed_back() restores the setting. */
+static int g_fixed_set;
+static int fixed_off(void) {
+    const char *e = getenv("COLI_VK_ATTN_BLOCK_FIXED");
+    if (e && *e && strcmp(e, "1")) return 0;
+    g_fixed_set = e && *e;
+    setenv("COLI_VK_ATTN_BLOCK_FIXED", "0", 1);
+    return 1;
+}
+static void fixed_back(void) {
+    if (g_fixed_set) setenv("COLI_VK_ATTN_BLOCK_FIXED", "1", 1);
+    else unsetenv("COLI_VK_ATTN_BLOCK_FIXED");
+}
+
+/* Mesa 26.0.8's Lavapipe gives identical bytes, but 26.2.6 rounds the specialized
+ * and generic shaders differently. Keep the exact comparison first, then the
+ * float32 attention reference's 2e-5 bound. Reject nonfinite values explicitly:
+ * relerr alone would ignore a NaN difference. Other byte-identity tests stay exact. */
+static int fixed_equivalent(const float *a, const float *b, size_t n) {
+    if (bad(a, n) || bad(b, n)) return 0;
+    if (!memcmp(a, b, n * sizeof(float))) return 1;
+    double e = relerr(a, b, n, 1e-3);
+    printf("  fixed/generic attention: rounded, relative error %.3e (limit 2e-5)\n", e);
+    return e < 2e-5;
+}
+
 /* a verify's S rows: each the bits of a decode step of that row alone (chain_attn_dec.comp's
  * blocks from each row's own positions, the rows before VKC_ATTN_DEC_MIN as theirs run) */
 static void test_attn_rows_bits(int S, int pos_base, int H, int KVH, int hd) {
@@ -314,9 +353,19 @@ static void test_attn_hk(int S, int pos_base, int H, int KVH, int hd, int use_li
     /* chain_attn_flash's operands are f16: its bound where it may have run */
     int fl = vkc_attn_flash_rows();
     double e = relerr(o, ref, (size_t)S * H * hd, 1e-3);
-    double tol = fl > 0 && S >= fl && !use_list && hd % 64 == 0 && 64 % (H / KVH) == 0 ? 2e-3 : 2e-5;
+    double tol = fl > 0 && S >= fl && !use_list && hd % 64 == 0 ? 2e-3 : 2e-5;   /* any grouping: fa_group */
     CHECK(ok && e < tol, "attn S %d pos %d H %d/%d hd %d list %d (block from %d, flash from %d): err %.2e", S, pos_base, H, KVH, hd,
           use_list, vkc_attn_block_rows(), fl, e);
+    if (S >= 16 && fixed_off()) {
+        size_t bytes = (size_t)S * H * hd * sizeof(float);
+        float *was = malloc(bytes); memcpy(was, o, bytes);
+        vkc_begin(); ok = vkc_attn(qb, kb, vb, ob, qb, lb, &p);
+        ok = vkc_submit(1) && ok;
+        fixed_back();
+        CHECK(ok && fixed_equivalent(was, vkc_ptr(ob), bytes / sizeof(float)), "attn S %d pos %d H %d/%d hd %d list %d: "
+              "fixed/generic blocked pipelines disagree", S, pos_base, H, KVH, hd, use_list);
+        free(was);
+    }
     vkc_free(qb); vkc_free(kb); vkc_free(vb); vkc_free(ob); vkc_free(lb);
     free(q); free(kc); free(vc); free(sel); free(ref);
 }
@@ -374,6 +423,27 @@ static void test_ew_gate(void) {
 /* A diffusion step's attention (vkc_attn_full, Qwen-Image's DiT): S query rows, each over
  * all T key rows, token-major in one buffer (q, then k and v at their offsets), heads of
  * hd; S and T away from the shader's tiles of 64. */
+/* #2793: a scratch buffer grown (vkc_reserve) after the open frame has used it. Freeing the old one submits that
+ * frame; the caller goes on recording, so the frame must be open again: the op after it is recorded and run. */
+static void test_reserve_in_frame(void) {
+    int n = 512;
+    float *a = fvec(n, 2.f), *b = fvec(n, 2.f), *ref = malloc(n * sizeof *ref);
+    for (int i = 0; i < n; i++) ref[i] = a[i] + 2.f * b[i];
+    VkcBuf *ab = up(a, n), *bb = up(b, n), *s = NULL;
+    VkcEw p = {VKC_EW_ADD, n, n, 1, 0, 0, 0, 0, 0, 0, 0, 1.f};
+    int ok = vkc_reserve(&s, (size_t)n * 4, VKC_DEV) && vkc_begin();
+    ok = ok && vkc_ew(s, ab, bb, NULL, NULL, &p);                 /* the frame has used s */
+    int grown = ok && vkc_reserve(&s, (size_t)4 * n * 4, VKC_DEV);   /* frees it: the frame goes off */
+    int op1 = grown && vkc_ew(ab, ab, bb, NULL, NULL, &p);        /* the caller's next ops */
+    int op2 = op1 && vkc_ew(s, ab, bb, NULL, NULL, &p);
+    vkc_submit(1);
+    float *y = down(s, 0, n);
+    double err = relerr(y, ref, n, 1e-3);
+    CHECK(ok && grown && op1 && op2 && vkc_bytes(s) >= (size_t)4 * n * 4 && err < 1e-6,
+          "reserve in an open frame: ok %d grown %d ops %d %d, err %.2e", ok, grown, op1, op2, err);
+    free(y); vkc_free(ab); vkc_free(bb); vkc_free(s); free(a); free(b); free(ref);
+}
+
 static void test_attn_full_k(int S, int T, int H, int hd, int coop);
 static void test_attn_full(int S, int T, int H, int hd) { test_attn_full_k(S, T, H, hd, 0); }
 static void test_attn_full_k(int S, int T, int H, int hd, int coop) {
@@ -446,7 +516,7 @@ static void test_attn_win(int S, int pos_base, int H, int KVH, int hd, int vd, i
     double e = relerr(o, ref, (size_t)S * H * vd, 1e-3);
     /* chain_attn_flash's operands are f16: its bound where it may have run */
     int fl = vkc_attn_flash_rows();
-    double tol = fl > 0 && S >= fl && !kv_pm && vd == hd && hd % 64 == 0 && 64 % (H / KVH) == 0 ? 2e-3 : 2e-5;
+    double tol = fl > 0 && S >= fl && !kv_pm && vd == hd && hd % 64 == 0 ? 2e-3 : 2e-5;   /* any grouping: fa_group */
     CHECK(ok && e < tol, "attn window S %d pos %d hd %d vd %d win %d ring %d sink %d pm %d: err %.2e",
           S, pos_base, hd, vd, win, ring, sink, kv_pm, e);
     if (S >= 16 && !getenv("COLI_VK_ATTN_SLICE")) {
@@ -457,33 +527,86 @@ static void test_attn_win(int S, int pos_base, int H, int KVH, int hd, int vd, i
         ok = vkc_submit(1) && ok;
         CHECK(ok && memcmp(whole, vkc_ptr(ob), bytes) == 0,
               "attention slices changed bytes S %d H %d/%d win %d sink %d", S, H, KVH, win, sink);
-        unsetenv("COLI_VK_ATTN_SLICE"); free(whole);
+        unsetenv("COLI_VK_ATTN_SLICE");
+        if (fixed_off()) {
+            vkc_begin(); ok = vkc_attn_w(qb, kb, vb, ob, NULL, NULL, sink ? sb : NULL, &p);
+            ok = vkc_submit(1) && ok;
+            fixed_back();
+            CHECK(ok && fixed_equivalent(whole, vkc_ptr(ob), bytes / sizeof(float)), "attention's fixed/generic blocked pipelines disagree S %d hd %d vd %d "
+                  "win %d ring %d sink %d pm %d", S, hd, vd, win, ring, sink, kv_pm);
+        }
+        free(whole);
     }
     vkc_free(qb); vkc_free(kb); vkc_free(vb); vkc_free(sb); vkc_free(ob);
     free(q); free(kc); free(vc); free(snk); free(ref);
 }
+/* COLI_VK_ATTN_SLICE_WG as the run has it (NULL: unset), saved by a case that sets it and
+ * given back after, so the slice cases after it run as the run asked */
+static char *slice_wg_save(void) { const char *e = getenv("COLI_VK_ATTN_SLICE_WG"); return e ? strdup(e) : NULL; }
+static void slice_wg_back(char *was) {
+    if (was) setenv("COLI_VK_ATTN_SLICE_WG", was, 1);
+    else unsetenv("COLI_VK_ATTN_SLICE_WG");
+    free(was);
+}
+/* The slice rule (COLI_VK_ATTN_SLICE_WG, `wg`; NULL: the default): a slice of the blocked
+ * attention is cut to keep that many workgroups, as far as 4x the budget, a chunk's rows in
+ * slices of one size; the bytes of one dispatch every time. Qwen3.6's heads (16 over 2, hd 256:
+ * a workgroup a KV head and 4 rows), 72 rows after 7 positions, the budget `per` rows' work. */
+static void test_attn_slice_wg(int per, const char *wg, unsigned long long want) {
+    char *wg_was = slice_wg_save();
+    const int S = 72, pb = 7, H = 16, KVH = 2, hd = 256, T = pb + S;
+    size_t qn = (size_t)S * H * hd, kn = (size_t)KVH * T * hd, bytes = qn * 4;
+    float *q = fvec(qn, 1.f), *kc = fvec(kn, 1.f), *vc = fvec(kn, 1.f);
+    VkcBuf *qb = up(q, qn), *kb = up(kc, kn), *vb = up(vc, kn), *o1 = vkc_buf(bytes, VKC_DOWN), *o2 = vkc_buf(bytes, VKC_DOWN);
+    VkcAttn p = {S, H, KVH, hd, pb, T, 0, H * hd, hd, 0, 0, 0, 0, 0, H * hd, 0, 0, 1.f / 16, 0, 0};
+    char b[32];
+    snprintf(b, sizeof b, "%lld", (long long)per * T * H * hd);
+    setenv("COLI_VK_ATTN_SLICE", "0", 1);
+    vkc_begin(); int ok = vkc_attn(qb, kb, vb, o1, NULL, NULL, &p); ok = vkc_submit(1) && ok;
+    setenv("COLI_VK_ATTN_SLICE", b, 1);
+    if (wg) setenv("COLI_VK_ATTN_SLICE_WG", wg, 1);
+    else unsetenv("COLI_VK_ATTN_SLICE_WG");
+    VkcStats s0, s1; vkc_stats(&s0);
+    vkc_begin(); ok = vkc_attn(qb, kb, vb, o2, NULL, NULL, &p) && ok; ok = vkc_submit(1) && ok;
+    vkc_stats(&s1);
+    int same = !memcmp(vkc_ptr(o1), vkc_ptr(o2), bytes);
+    CHECK(ok && same && s1.attn_slices - s0.attn_slices == want && s1.attn_blocked > s0.attn_blocked,
+          "attn slices: a budget of %d rows, COLI_VK_ATTN_SLICE_WG %s: %llu extra submissions (%llu wanted), the bytes of one dispatch %d",
+          per, wg ? wg : "unset", s1.attn_slices - s0.attn_slices, want, same);
+    unsetenv("COLI_VK_ATTN_SLICE"); slice_wg_back(wg_was);
+    vkc_free(qb); vkc_free(kb); vkc_free(vb); vkc_free(o1); vkc_free(o2);
+    free(q); free(kc); free(vc);
+}
 
 /* A float16 KV cache (vkc_attn_wh): K and V of float16 values in halves give the bits of a
- * float32 cache of the same values, on the path the call takes (the counters say which) */
-static void test_attn_kvh(int S, int pos_base, int H, int KVH, int hd, int win, int ring, int sink) {
+ * float32 cache of the same values, on the path the call takes (the counters say which); V's
+ * head dim vd (the output's too) */
+static void test_attn_kvh(int S, int pos_base, int H, int KVH, int hd, int vd, int win, int ring, int sink) {
     int rows = ring ? ring : pos_base + S + 3, koff = 32, voff = 16;
-    size_t kn = (size_t)koff + (size_t)rows * KVH * hd, vn = (size_t)voff + (size_t)rows * KVH * hd;
+    size_t kn = (size_t)koff + (size_t)rows * KVH * hd, vn = (size_t)voff + (size_t)rows * KVH * vd;
     float *q = fvec((size_t)S * H * hd, 1.f), *kc = fvec(kn, 1.f), *vc = fvec(vn, 1.f), *snk = fvec(H + 5, 2.f);
     kv16_round(kc, (int64_t)kn); kv16_round(vc, (int64_t)vn);
     uint16_t *kh = malloc(kn * 2), *vh = malloc(vn * 2);
     kv16_pack(kh, kc, (int64_t)kn); kv16_pack(vh, vc, (int64_t)vn);
     VkcBuf *qb = up(q, (size_t)S * H * hd), *kb = up(kc, kn), *vb = up(vc, vn), *sb = up(snk, H + 5);
     VkcBuf *khb = vkc_buf(kn * 2, VKC_DEV), *vhb = vkc_buf(vn * 2, VKC_DEV);
-    VkcBuf *o32 = vkc_buf((size_t)S * H * hd * 4, VKC_DOWN), *o16 = vkc_buf((size_t)S * H * hd * 4, VKC_DOWN);
+    VkcBuf *o32 = vkc_buf((size_t)S * H * vd * 4, VKC_DOWN), *o16 = vkc_buf((size_t)S * H * vd * 4, VKC_DOWN);
     vkc_begin(); vkc_write(khb, 0, kh, kn * 2); vkc_write(vhb, 0, vh, vn * 2); vkc_submit(1);
-    VkcAttnW p = {{S, H, KVH, hd, pos_base, rows, 0, H * hd, hd, 0, 0, 0, 0, 0, H * hd, 0, 0, 1.f / sqrtf((float)hd), koff, voff},
-                  win, ring, hd, 0, sink, 5};
+    VkcAttnW p = {{S, H, KVH, hd, pos_base, rows, 0, H * hd, hd, 0, 0, 0, 0, 0, H * vd, 0, 0, 1.f / sqrtf((float)hd), koff, voff},
+                  win, ring, vd, 0, sink, 5};
     vkc_begin();
     int ok = vkc_attn_w(qb, kb, vb, o32, NULL, NULL, sink ? sb : NULL, &p) && vkc_attn_wh(qb, khb, vhb, o16, NULL, NULL, sink ? sb : NULL, &p);
     ok = vkc_submit(1) && ok;
-    size_t bytes = (size_t)S * H * hd * 4;
-    CHECK(ok && memcmp(vkc_ptr(o32), vkc_ptr(o16), bytes) == 0, "attn float16 cache S %d pos %d H %d/%d hd %d win %d ring %d sink %d: "
-          "a float32 cache's bits", S, pos_base, H, KVH, hd, win, ring, sink);
+    size_t bytes = (size_t)S * H * vd * 4;
+    CHECK(ok && memcmp(vkc_ptr(o32), vkc_ptr(o16), bytes) == 0, "attn float16 cache S %d pos %d H %d/%d hd %d vd %d win %d ring %d "
+          "sink %d: a float32 cache's bits", S, pos_base, H, KVH, hd, vd, win, ring, sink);
+    if (S >= 16 && fixed_off()) {   /* and the generic blocked pipeline's, a half a load */
+        vkc_begin(); ok = vkc_attn_wh(qb, khb, vhb, o32, NULL, NULL, sink ? sb : NULL, &p);
+        ok = vkc_submit(1) && ok;
+        fixed_back();
+        CHECK(ok && fixed_equivalent(vkc_ptr(o32), vkc_ptr(o16), bytes / sizeof(float)), "attn float16 cache S %d pos %d H %d/%d hd %d vd %d win %d "
+              "ring %d sink %d: fixed/generic blocked pipelines disagree", S, pos_base, H, KVH, hd, vd, win, ring, sink);
+    }
     vkc_free(qb); vkc_free(kb); vkc_free(vb); vkc_free(sb); vkc_free(khb); vkc_free(vhb); vkc_free(o32); vkc_free(o16);
     free(q); free(kc); free(vc); free(snk); free(kh); free(vh);
 }
@@ -649,7 +772,8 @@ static void test_ew(void) {
         {VKC_EW_ADD, 0, R * D, "add"}, {VKC_EW_COMBINE, 1 | 2 | 4, R * D, "combine"}, {VKC_EW_COMBINE, 2 | 8, R * D, "combine-noresid"},
         {VKC_EW_COMBINE, 1, R * D, "combine-routed"}, {VKC_EW_SWIGLU, 0, R * D, "swiglu"}, {VKC_EW_HC_LOW, 0, R * D, "hc-low"},
         {VKC_EW_HC_MIX, 0, R * D, "hc-mix"}, {VKC_EW_HC_INJ, 0, R * C, "hc-inj"}, {VKC_EW_HC_APPLY, 0, R * W, "hc-apply"},
-        {VKC_EW_SCALE, 0, R * D, "scale"}, {VKC_EW_HEADGATE, 0, R * D, "headgate"}};
+        {VKC_EW_SCALE, 0, R * D, "scale"}, {VKC_EW_HEADGATE, 0, R * D, "headgate"}, {VKC_EW_LOOPGATE, 0, R * D, "loopgate"},
+        {VKC_EW_RELU2, 0, R * D, "relu2"}, {VKC_EW_RESGATE, 0, R * D, "resgate"}};
     for (size_t k = 0; k < sizeof ops / sizeof *ops; k++) {
         int n = ops[k].n, op = ops[k].op, f = ops[k].flags;
         for (int i = 0; i < n; i++) {
@@ -667,11 +791,17 @@ static void test_ew(void) {
                 ref[i] = c[i] + a[rr * C + s] * b[rr * D + dd]; break; }
             case VKC_EW_SCALE: ref[i] = a[i] * (float)C; break;
             case VKC_EW_HEADGATE: ref[i] = a[i] * sigm(b[i / D]); break;
+            /* Inkling-2-Mini's gate, the message from a here: tanh as the shader writes it */
+            case VKC_EW_LOOPGATE: { float tf = 1.f - 2.f / (expf(2.f * a[i]) + 1.f), tg = 1.f - 2.f / (expf(2.f * b[i]) + 1.f);
+                ref[i] = (1.f - tf) * c[i] + tg * a[i]; break; }
+            case VKC_EW_RELU2: ref[i] = a[i] > 0.f ? a[i] * a[i] : 0.f; break;
+            /* the residual gate (Muse Spark, Ergo), alpha and beta a column each: both c's here */
+            case VKC_EW_RESGATE: ref[i] = c[d] * a[i] + c[d] * b[i]; break;
             }
         }
         if (op == VKC_EW_HC_APPLY) { vkc_begin(); vkc_write(yb, 0, c, nw * 4); vkc_submit(1); }
         VkcEw p = {op, n, D, C, f, 1, 0, 0, 0, 0, 0, (float)C};
-        vkc_begin(); int ok = vkc_ew(yb, ab, bb, cb, eb, &p); vkc_submit(1);
+        vkc_begin(); int ok = vkc_ew(yb, ab, bb, cb, op == VKC_EW_LOOPGATE ? ab : op == VKC_EW_RESGATE ? cb : eb, &p); vkc_submit(1);
         float *y = down(yb, 0, n);
         double err = relerr(y, ref, n, 1e-3);
         CHECK(ok && err < 1e-6, "ew %s: err %.2e", ops[k].name, err);
@@ -733,10 +863,14 @@ static void test_sconv(int C, int CK) {
  * ([T][KVH*hd]), r [S][H*dr], relp [dr][ext], tau [S]; the device sees the positions
  * before pos_base through a ring of cap rows (t % cap, the latest such t < pos_base)
  * and the step's own rows in a scratch, k at ks, v at vs, kvd floats a row. */
-static void test_relattn(int S, int pos_base, int window, int cap, int hd, int dr, int ext) {
-    int H = 4, KVH = 2, kvd = KVH * hd, T = pos_base + S, koff = 32, roff = 16, poff = 24, toff = 8;
+/* sink (Inkling-2): a logit per (row, head) after the tau rows, in the softmax's denominator only */
+/* H, KVH: the heads; every case runs on chain_relattn_tile.comp (H / KVH <= 4) and on mode 0, the
+ * two the same bits */
+static void test_relattn_h(int S, int pos_base, int window, int cap, int hd, int dr, int ext, int sink, int H, int KVH) {
+    int kvd = KVH * hd, T = pos_base + S, koff = 32, roff = 16, poff = 24, toff = 8, soff = toff + S + 3;
     float *q = fvec((size_t)S * H * hd, 1.f), *kt = fvec((size_t)T * kvd, 1.f), *vt = fvec((size_t)T * kvd, 1.f);
     float *r = fvec((size_t)S * H * dr, 0.5f), *relp = fvec((size_t)dr * ext, 0.5f), *tau = malloc(S * sizeof *tau);
+    float *snk = fvec((size_t)S * H, 3.f);
     for (int s = 0; s < S; s++) tau[s] = 1.f + (rnd() % 1000) / 2000.f;
     float scale = 1.f / (float)hd;
     float *ref = malloc((size_t)S * H * hd * sizeof *ref);
@@ -750,6 +884,9 @@ static void test_relattn(int S, int pos_base, int window, int cap, int hd, int d
             double b = 0; if (dist < ext) for (int k = 0; k < dr; k++) b += (double)r[((size_t)s * H + h) * dr + k] * relp[k * ext + dist];
             sc[j] = tau[s] * (a * scale + b); if (sc[j] > mx) mx = sc[j];
         }
+        double sk = snk[s * H + h];
+        if (sink && sk > mx) mx = sk;
+        if (sink) sum = exp(sk - mx);
         for (int j = 0; j < n; j++) { sc[j] = exp(sc[j] - mx); sum += sc[j]; }
         for (int d = 0; d < hd; d++) {
             double a = 0; for (int j = 0; j < n; j++) a += sc[j] / sum * vt[(size_t)(t0 + j) * kvd + kvh * hd + d];
@@ -768,18 +905,201 @@ static void test_relattn(int S, int pos_base, int window, int cap, int hd, int d
     float *scr = calloc(nsc, sizeof *scr);
     memcpy(scr + ks, kt + (size_t)pos_base * kvd, (size_t)S * kvd * sizeof(float));
     memcpy(scr + vs, vt + (size_t)pos_base * kvd, (size_t)S * kvd * sizeof(float));
-    float *rbuf = calloc(roff + (size_t)S * H * dr, sizeof *rbuf), *pbuf = calloc(poff + (size_t)dr * ext, sizeof *pbuf), *tbuf = calloc(toff + S, sizeof *tbuf);
+    size_t nt = (size_t)soff + (size_t)S * H;
+    float *rbuf = calloc(roff + (size_t)S * H * dr, sizeof *rbuf), *pbuf = calloc(poff + (size_t)dr * ext, sizeof *pbuf), *tbuf = calloc(nt, sizeof *tbuf);
     memcpy(rbuf + roff, r, (size_t)S * H * dr * sizeof(float)); memcpy(pbuf + poff, relp, (size_t)dr * ext * sizeof(float));
     memcpy(tbuf + toff, tau, S * sizeof(float));
+    memcpy(tbuf + soff, snk, (size_t)S * H * sizeof(float));
     VkcBuf *qb = up(q, (size_t)S * H * hd), *kb = up(kr, nr), *vb = up(vr, nr), *sb = up(scr, nsc), *rb = up(rbuf, roff + (size_t)S * H * dr);
-    VkcBuf *pb = up(pbuf, poff + (size_t)dr * ext), *tb = up(tbuf, toff + S), *ob = vkc_buf((size_t)S * H * hd * 4, VKC_DOWN);
+    VkcBuf *pb = up(pbuf, poff + (size_t)dr * ext), *tb = up(tbuf, nt), *ob = vkc_buf((size_t)S * H * hd * 4, VKC_DOWN);
     VkcRelAttn p = {S, H, KVH, hd, pos_base, cap, window, ext, dr, 0, H * hd, 0, H * hd, koff, koff, (int)ks, (int)vs, kvd,
-                    roff, H * dr, poff, toff, scale};
+                    roff, H * dr, poff, toff, scale, sink, sink ? soff : 0};
+    size_t no = (size_t)S * H * hd;
+    float *tile = malloc(no * sizeof *tile);
+    const int was = vkc_relattn_tile_rows(1);
+    VkcStats st0; vkc_stats(&st0);
     vkc_begin(); int ok = vkc_relattn(qb, kb, vb, ob, sb, rb, pb, tb, &p); vkc_submit(1);
-    double e = relerr((float *)vkc_ptr(ob), ref, (size_t)S * H * hd, 1e-3);
-    CHECK(ok && e < 2e-5, "relattn S %d pos %d window %d cap %d hd %d d_rel %d ext %d: err %.2e", S, pos_base, window, cap, hd, dr, ext, e);
+    VkcStats st1; vkc_stats(&st1);
+    const int tiled = st1.relattn_tile > st0.relattn_tile;
+    memcpy(tile, vkc_ptr(ob), no * sizeof *tile);
+    vkc_relattn_tile_rows(0);
+    vkc_begin(); ok = ok && vkc_relattn(qb, kb, vb, ob, sb, rb, pb, tb, &p); vkc_submit(1);
+    vkc_relattn_tile_rows(was);
+    double e = relerr((float *)vkc_ptr(ob), ref, no, 1e-3), et = relerr(tile, ref, no, 1e-3);
+    size_t diff = 0;
+    for (size_t i = 0; i < no; i++) diff += memcmp(tile + i, (float *)vkc_ptr(ob) + i, 4) != 0;
+    CHECK(ok && e < 2e-5 && et < 2e-5 && (H / KVH > 4 || (tiled && !diff)),
+          "relattn S %d pos %d window %d cap %d hd %d d_rel %d ext %d sink %d heads %d/%d: err %.2e, tiles %.2e (%s), %zu of %zu differ",
+          S, pos_base, window, cap, hd, dr, ext, sink, H, KVH, e, et, tiled ? "ran" : "did not run", diff, no);
+    free(tile);
+    /* the ring in float16 (vkc_relattn_kv16): mode 0 and the tiles the same bits again, the values within the halves'
+     * rounding of the reference */
+    if (vkc_relattn_kv16_ready() && hd % 2 == 0 && koff % 2 == 0) {
+        uint16_t *kh = calloc(nr, sizeof *kh), *vh = calloc(nr, sizeof *vh);
+        kv16_pack(kh, kr, (int64_t)nr); kv16_pack(vh, vr, (int64_t)nr);
+        VkcBuf *khb = vkc_buf((nr + 1) / 2 * 4, VKC_UP), *vhb = vkc_buf((nr + 1) / 2 * 4, VKC_UP);
+        memcpy(vkc_ptr(khb), kh, nr * 2); memcpy(vkc_ptr(vhb), vh, nr * 2);
+        float *t16 = malloc(no * sizeof *t16);
+        const int w16 = vkc_relattn_kv16(1), wt = vkc_relattn_tile_rows(1);
+        vkc_begin(); int ok16 = vkc_relattn(qb, khb, vhb, ob, sb, rb, pb, tb, &p); vkc_submit(1);
+        memcpy(t16, vkc_ptr(ob), no * sizeof *t16);
+        vkc_relattn_tile_rows(0);
+        vkc_begin(); ok16 = ok16 && vkc_relattn(qb, khb, vhb, ob, sb, rb, pb, tb, &p); vkc_submit(1);
+        vkc_relattn_tile_rows(wt); vkc_relattn_kv16(w16);
+        double e16 = relerr((float *)vkc_ptr(ob), ref, no, 1e-3), et16 = relerr(t16, ref, no, 1e-3);
+        size_t d16 = 0;
+        for (size_t i = 0; i < no; i++) d16 += memcmp(t16 + i, (float *)vkc_ptr(ob) + i, 4) != 0;
+        CHECK(ok16 && e16 < 4e-3 && et16 < 4e-3 && (H / KVH > 4 || !d16),
+              "relattn KV16 S %d pos %d window %d hd %d heads %d/%d: err %.2e, tiles %.2e, %zu of %zu differ",
+              S, pos_base, window, hd, H, KVH, e16, et16, d16, no);
+        free(t16); free(kh); free(vh); vkc_free(khb); vkc_free(vhb);
+    }
+    /* a decode-sized step over more than a tile: the split (mode 1's partials, mode 2's join) on
+     * chain_relattn_tile.comp's SPLIT and on mode 1, the same bits */
+    int nmax = pos_base + S;
+    if (window > 0 && nmax > window) nmax = window;
+    const int nc = (nmax + 127) / 128;
+    if (S <= 8 && nc >= 2 && H / KVH <= 4) {
+        VkcBuf *part = vkc_buf((size_t)S * H * nc * (hd + 2) * 4, VKC_DEV);
+        float *dec = malloc(no * sizeof *dec);
+        vkc_relattn_part(part);
+        const int wd = vkc_relattn_tile_dec(1);
+        VkcStats d0; vkc_stats(&d0);
+        vkc_begin(); int okd = vkc_relattn(qb, kb, vb, ob, sb, rb, pb, tb, &p); vkc_submit(1);
+        VkcStats d1; vkc_stats(&d1);
+        memcpy(dec, vkc_ptr(ob), no * sizeof *dec);
+        vkc_relattn_tile_dec(0);
+        vkc_begin(); okd = okd && vkc_relattn(qb, kb, vb, ob, sb, rb, pb, tb, &p); vkc_submit(1);
+        vkc_relattn_tile_dec(wd);
+        vkc_relattn_part(NULL);
+        double es = relerr((float *)vkc_ptr(ob), ref, no, 1e-3), ed = relerr(dec, ref, no, 1e-3);
+        size_t dd = 0;
+        for (size_t i = 0; i < no; i++) dd += memcmp(dec + i, (float *)vkc_ptr(ob) + i, 4) != 0;
+        CHECK(okd && es < 2e-5 && ed < 2e-5 && d1.relattn_tile > d0.relattn_tile && !dd,
+              "relattn split S %d pos %d window %d hd %d heads %d/%d, %d tiles: err %.2e, on the KV heads %.2e (%s), %zu of %zu differ",
+              S, pos_base, window, hd, H, KVH, nc, es, ed, d1.relattn_tile > d0.relattn_tile ? "ran" : "did not run", dd, no);
+        free(dec); vkc_free(part);
+    }
     vkc_free(qb); vkc_free(kb); vkc_free(vb); vkc_free(sb); vkc_free(rb); vkc_free(pb); vkc_free(tb); vkc_free(ob);
-    free(q); free(kt); free(vt); free(r); free(relp); free(tau); free(ref); free(kr); free(vr); free(scr); free(rbuf); free(pbuf); free(tbuf);
+    free(q); free(kt); free(vt); free(r); free(relp); free(tau); free(snk); free(ref); free(kr); free(vr); free(scr); free(rbuf); free(pbuf); free(tbuf);
+}
+static void test_relattn_s(int S, int pos_base, int window, int cap, int hd, int dr, int ext, int sink) {
+    test_relattn_h(S, pos_base, window, cap, hd, dr, ext, sink, 4, 2);
+}
+static void test_relattn(int S, int pos_base, int window, int cap, int hd, int dr, int ext) {
+    test_relattn_s(S, pos_base, window, cap, hd, dr, ext, 0);
+}
+/* chain_relattn_tile.comp's blocks: Inkling-2-Mini's heads (24 over 8, a block of 8 rows), one, two and four
+ * heads a KV head, rows that end a block short, a window that slides inside a block and a wrapped ring */
+static void test_relattn_tiles(void) {
+    const unsigned saved = rng;   /* the later cases' inputs as before these */
+    test_relattn_h(37, 0, 0, 64, 128, 16, 64, 1, 24, 8);          /* a first chunk, global */
+    test_relattn_h(70, 1100, 1024, 1024, 128, 16, 1024, 1, 6, 2);  /* Inkling-2-Mini's window over a full ring */
+    test_relattn_h(45, 200, 64, 64, 128, 16, 64, 0, 3, 1);         /* t0 sliding by one a row, a wrapped ring */
+    test_relattn_h(29, 5, 0, 64, 24, 4, 16, 1, 2, 2);              /* one head a KV head, odd dims, past ext */
+    test_relattn_h(30, 300, 0, 400, 32, 8, 100, 0, 8, 4);          /* two heads a KV head */
+    test_relattn_h(19, 140, 100, 100, 64, 16, 100, 1, 8, 2);       /* four */
+    test_relattn_h(17, 40, 0, 64, 256, 64, 32, 1, 3, 1);           /* the largest head and bank */
+    test_relattn_h(9, 600, 0, 700, 128, 16, 512, 1, 24, 8);        /* a decode-sized step over five tiles */
+    /* the split decode on the KV heads: one row and a verify's rows, a window over a wrapped ring, four heads a KV
+     * head (two blocks of rows), the largest head */
+    test_relattn_h(1, 1500, 0, 1501, 128, 16, 1024, 1, 24, 8);
+    test_relattn_h(4, 2000, 1024, 1024, 128, 16, 1024, 1, 24, 8);
+    test_relattn_h(8, 700, 0, 708, 64, 8, 64, 0, 8, 2);
+    test_relattn_h(3, 300, 0, 303, 256, 64, 32, 1, 3, 1);
+    rng = saved;
+}
+/* Inkling-2's residual mix (inkling2.h's ink2_attn_res): nb block states and the stream, each
+ * RMS-normalised without a weight, mixed by softmax((q . n_e) / sqrt(D)) */
+static void test_ink2_mix(int S, int D, int nb) {
+    int bro = (nb + 2) * D, xo = 5, bo = 7, wo = 3, yo = 2;
+    float *x = fvec((size_t)xo + (size_t)S * D, 2.f), *blk = fvec((size_t)bo + (size_t)S * bro, 2.f), *q = fvec((size_t)wo + D, 1.f);
+    float *ref = malloc((size_t)S * D * sizeof *ref), eps = 1e-6f, scale = 1.f / sqrtf((float)D);
+    for (int s = 0; s < S; s++) {
+        double w[16], r[16], mx = -1e300, sum = 0;
+        for (int e = 0; e <= nb; e++) {
+            const float *v = e < nb ? blk + bo + (size_t)s * bro + (size_t)e * D : x + xo + (size_t)s * D;
+            double ms = 0, dt = 0;
+            for (int d = 0; d < D; d++) { ms += (double)v[d] * v[d]; dt += (double)v[d] * q[wo + d]; }
+            r[e] = 1.0 / sqrt(ms / D + eps); w[e] = dt * r[e] * scale; if (w[e] > mx) mx = w[e];
+        }
+        for (int e = 0; e <= nb; e++) { w[e] = exp(w[e] - mx); sum += w[e]; }
+        for (int d = 0; d < D; d++) {
+            double a = 0;
+            for (int e = 0; e <= nb; e++) {
+                const float *v = e < nb ? blk + bo + (size_t)s * bro + (size_t)e * D : x + xo + (size_t)s * D;
+                a += w[e] / sum * v[d] * r[e];
+            }
+            ref[(size_t)s * D + d] = (float)a;
+        }
+    }
+    VkcBuf *xb = up(x, (size_t)xo + (size_t)S * D), *bb = up(blk, (size_t)bo + (size_t)S * bro), *wb = up(q, (size_t)wo + D);
+    VkcBuf *yb = vkc_buf(((size_t)yo + (size_t)S * D) * 4, VKC_DOWN);
+    VkcInk2Mix p = {S, D, nb, xo, D, bo, bro, wo, yo, D, eps, scale};
+    vkc_begin(); int ok = vkc_ink2_mix(xb, bb, wb, yb, &p); vkc_submit(1);
+    double e = relerr((float *)vkc_ptr(yb) + yo, ref, (size_t)S * D, 1e-3);
+    CHECK(ok && e < 2e-5, "ink2 mix S %d D %d nb %d: err %.2e", S, D, nb, e);
+    vkc_free(xb); vkc_free(bb); vkc_free(wb); vkc_free(yb); free(x); free(blk); free(q); free(ref);
+}
+/* Inkling-2's L2 clips (ink2_l2clip): per segment, times a learned scale, then down to thr */
+static void test_ink2_clip(int rows, int per_row, int n, int has_w, float thr) {
+    int xo = 4, row = per_row * n + 3, wo = 6, nseg = rows * per_row;
+    float *x = fvec((size_t)xo + (size_t)rows * row, 3.f), *w = fvec((size_t)wo + (size_t)per_row * n, 2.f);
+    float *ref = malloc(((size_t)xo + (size_t)rows * row) * sizeof *ref);
+    memcpy(ref, x, ((size_t)xo + (size_t)rows * row) * sizeof *ref);
+    for (int g = 0; g < nseg; g++) {
+        float *v = ref + xo + (size_t)(g / per_row) * row + (size_t)(g % per_row) * n;
+        if (has_w) for (int i = 0; i < n; i++) v[i] *= w[wo + (g % per_row) * n + i];
+        double ss = 0; for (int i = 0; i < n; i++) ss += (double)v[i] * v[i];
+        float f = thr / ((float)sqrt(ss) + 1e-6f);
+        if (f < 1.f) for (int i = 0; i < n; i++) v[i] *= f;
+    }
+    VkcBuf *xb = up(x, (size_t)xo + (size_t)rows * row), *wb = up(w, (size_t)wo + (size_t)per_row * n);
+    VkcInk2Clip p = {nseg, n, per_row, xo, row, has_w, wo, thr};
+    vkc_begin(); int ok = vkc_ink2_clip(xb, has_w ? wb : NULL, &p); vkc_submit(1);
+    float *y = down(xb, 0, (size_t)xo + (size_t)rows * row);
+    double e = relerr(y, ref, (size_t)xo + (size_t)rows * row, 1e-3);
+    CHECK(ok && e < 2e-6, "ink2 clip rows %d x %d of %d, scale %d, thr %g: err %.2e", rows, per_row, n, has_w, thr, e);
+    vkc_free(xb); vkc_free(wb); free(x); free(w); free(ref); free(y);
+}
+/* a global layer's dynamic short convolution (ink2_dsconv_rows) over two steps, its state carried */
+static void test_ink2_dconv(int KV, int hd, int K, int S1, int S2) {
+    int C = KV * hd, P = K - 1, S = S1 + S2, xo = 3, dro = KV * K + 2, wo = 5, ro = 4;
+    float *x = fvec((size_t)xo + (size_t)S * C, 1.f), *dyn = fvec((size_t)S * dro, 0.5f), *st = fvec((size_t)wo + (size_t)K * C, 0.5f);
+    float *ring0 = fvec((size_t)ro + (size_t)C * P, 1.f), *ref = malloc((size_t)S * C * sizeof *ref);
+    float fc = sqrtf((float)(2 * K + 1));
+    for (int c = 0; c < C; c++) {
+        int h = c / hd;
+        float *col = malloc((size_t)(P + S) * sizeof *col);
+        for (int j = 0; j < P; j++) col[j] = ring0[ro + c * P + j];
+        for (int t = 0; t < S; t++) col[P + t] = x[xo + (size_t)t * C + c];
+        for (int t = 0; t < S; t++) {
+            float acc = 0.f;
+            for (int lag = 0; lag < K; lag++) acc += col[P + t - lag] * (st[wo + lag * C + c] + dyn[(size_t)t * dro + h * K + lag]);
+            ref[(size_t)t * C + c] = (acc + col[P + t]) / fc;
+        }
+        free(col);
+    }
+    VkcBuf *xb = up(x, (size_t)xo + (size_t)S * C), *db = up(dyn, (size_t)S * dro), *wb = up(st, (size_t)wo + (size_t)K * C);
+    VkcBuf *rb = up(ring0, (size_t)ro + (size_t)C * P);
+    VkcInk2Dconv p1 = {S1, C, K, hd, xo, C, 0, dro, wo, ro, fc}, p2 = {S2, C, K, hd, xo + S1 * C, C, S1 * dro, dro, wo, ro, fc};
+    vkc_begin(); int ok = vkc_ink2_dconv(xb, db, wb, rb, &p1); vkc_submit(1);
+    vkc_begin(); ok = ok && vkc_ink2_dconv(xb, db, wb, rb, &p2); vkc_submit(1);
+    float *y = down(xb, xo, (size_t)S * C);
+    double e = relerr(y, ref, (size_t)S * C, 1e-3);
+    CHECK(ok && e < 2e-6, "ink2 dconv %d heads of %d, %d taps, rows %d + %d: err %.2e", KV, hd, K, S1, S2, e);
+    vkc_free(xb); vkc_free(db); vkc_free(wb); vkc_free(rb); free(x); free(dyn); free(st); free(ring0); free(ref); free(y);
+}
+static void test_inkling2(void) {
+    if (!vkc_ink2_ready()) { printf("skip: chain_ink2.spv\n"); return; }
+    test_relattn_s(1, 0, 0, 64, 16, 4, 32, 1);          /* the first position: the sink and one key */
+    test_relattn_s(1, 40, 16, 16, 32, 4, 16, 1);        /* decode over a wrapped ring */
+    test_relattn_s(130, 3, 0, 200, 24, 4, 200, 1);      /* two tiles, and sliced rows keep their sinks */
+    test_relattn_s(3, 513, 512, 512, 128, 16, 512, 1);  /* Inkling-2-Small's window, hd 128 */
+    test_relattn_tiles();
+    test_ink2_mix(1, 64, 0); test_ink2_mix(3, 4608, 8); test_ink2_mix(2, 300, 15);
+    test_ink2_clip(3, 4, 128, 1, 2.f); test_ink2_clip(2, 2, 16, 0, 0.5f); test_ink2_clip(1, 48, 300, 1, 22.6f);
+    test_ink2_dconv(2, 16, 4, 3, 1); test_ink2_dconv(8, 128, 4, 1, 1); test_ink2_dconv(1, 8, 9, 5, 4); test_ink2_dconv(3, 4, 1, 2, 2);
 }
 /* the shared experts joining the routed sum: y = routed; y += w_j[r] * sh_j[r] in order */
 static void test_weighted_add(void) {
@@ -962,12 +1282,29 @@ static void test_qsa(void) {
         {.what = "first blocks", .rows = 8, .pos_base = 0},   /* 0 to 2 blocks: every block taken */
     };
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) test_qsa_select(&QSA_MODEL, &cases[i]);
+    if (!getenv("COLI_VK_ATTN_SLICE")) {
+        /* sliced QSA (64-row alignment + non-multiple tail): exact same selection as unsliced */
+        VkcStats s0, s1; vkc_stats(&s0);
+        setenv("COLI_VK_ATTN_SLICE", "1", 1);
+        static const QsaCase sliced = {.what = "sliced 150 rows", .rows = 150, .pos_base = 8000, .key_count = 97, .min_rows_with_cut_ties = 1};
+        test_qsa_select(&QSA_MODEL, &sliced);
+        unsetenv("COLI_VK_ATTN_SLICE");
+        vkc_stats(&s1);
+#ifndef COLI_METAL   /* vk_metal.c runs the selection whole: the same rows, no slices to count */
+        CHECK(s1.attn_slices >= s0.attn_slices + 2, "qsa sliced: %llu extra submissions", s1.attn_slices - s0.attn_slices);
+        printf("  qsa selection in slices: %llu extra submissions\n", s1.attn_slices - s0.attn_slices);
+#else
+        (void)s0; (void)s1;
+#endif
+    }
 }
 
 /* ---- PLE ---------------------------------------------------------------------------- */
 static void test_ple(void) {
     int S = 4, C = 3, H = 20, W = C * H, CK = 4, NG = 3, SL = (CK - 1) * NG;
     float *keys = fvec((size_t)S * W, 1.f), *hyp = fvec((size_t)S * W, 1.f), *val = fvec((size_t)S * H, 1.f);
+    memset(keys, 0, (size_t)H * sizeof *keys);
+    val[0] = 2.f;   /* zero dot in the first stream */
     float *prm = fvec((size_t)3 * W, 0.3f), *conv = fvec((size_t)W * CK, 0.5f), *ring = fvec((size_t)W * SL, 0.5f);
     float *ring0 = malloc((size_t)W * SL * sizeof *ring0); memcpy(ring0, ring, (size_t)W * SL * sizeof *ring0);
     float *href = malloc((size_t)S * W * sizeof *href); memcpy(href, hyp, (size_t)S * W * sizeof *href);
@@ -979,7 +1316,7 @@ static void test_ple(void) {
         float rk = 1.f / sqrtf((float)(sk / H) + 1e-6f), rq = 1.f / sqrtf((float)(sq / H) + 1e-6f);
         for (int d = 0; d < H; d++) { kn[d] = keys[s * W + b * H + d] * rk * (1.f + prm[b * H + d]); qn[d] = hyp[s * W + b * H + d] * rq * (1.f + prm[W + b * H + d]); }
         float dot = 0; for (int d = 0; d < H; d++) dot += kn[d] * qn[d]; dot /= sqrtf((float)H);
-        float g = sigm(copysignf(sqrtf(fmaxf(fabsf(dot), 1e-6f)), dot));
+        float g = dot == 0.f ? 0.5f : sigm(copysignf(sqrtf(fmaxf(fabsf(dot), 1e-6f)), dot));
         double sg = 0;
         for (int d = 0; d < H; d++) { gated[s * W + b * H + d] = g * val[s * H + d]; sg += (double)gated[s * W + b * H + d] * gated[s * W + b * H + d]; }
         float rg = 1.f / sqrtf((float)(sg / H) + 1e-6f);
@@ -1263,7 +1600,7 @@ static void test_mla(MlaCase c) {
         for (int o = 0; o < D; o++) { double t = 0; for (int i = 0; i < H * V; i++) t += (double)Wo[(size_t)o * H * V + i] * ctx[i]; ref[(size_t)s * D + o] = (float)t; }
     }
     /* the device */
-    VkcMlaCache cc = {up(lat, (size_t)cap * K), R ? up(rope, (size_t)cap * R) : NULL, cap};
+    VkcMlaCache cc = {up(lat, (size_t)cap * K), R ? up(rope, (size_t)cap * R) : NULL, cap, 0};
     VkcMlaScratch scr = {0};
     VkcBuf *xb = vkc_buf((size_t)(S * D + 16) * 4, VKC_DEV), *csb = R ? up(cs, (size_t)S * R) : NULL;
     VkcBuf *gb = up(gate, (size_t)S * H * V), *ob = vkc_buf((size_t)S * D * 4, VKC_DEV);
@@ -1287,6 +1624,35 @@ static void test_mla(MlaCase c) {
           "ok %d err %.2e latent %.2e rope %.2e", H, Q, R, V, K, c.q_lora, S, pb, c.kv_start, c.style, c.split, c.list, c.gate,
           c.fq, c.fkv, c.fo, ok, e, el, er);
     if (getenv("VKC_TEST_VERBOSE")) printf("mla case H %d K %d S %d: err %.2e latent %.2e rope %.2e\n", H, K, S, e, el, er);
+    /* the same layer over float16 caches (a VkcMlaCache with h: GLM-5.3's KV16 mirror): the earlier rows the host's
+     * rounded (kv16_pack), the step's rows rounded on the device to the same halves, the host's copy of them the
+     * float32 path's bits, the output within the halves' rounding of the reference */
+    if (!(K % 2) && !(R % 2) && vkc_mla_lat16_ready()) {
+        uint16_t *lh = malloc((size_t)cap * K * 2), *rh = malloc((size_t)cap * (R ? R : 1) * 2);
+        kv16_pack(lh, lat, (int64_t)cap * K);
+        if (R) kv16_pack(rh, rope, (int64_t)cap * R);
+        VkcMlaCache hc = {vkc_buf((size_t)cap * K * 2, VKC_DEV), R ? vkc_buf((size_t)cap * R * 2, VKC_DEV) : NULL, cap, 1};
+        VkcBuf *ob3 = vkc_buf((size_t)S * D * 4, VKC_DEV), *dn3 = vkc_buf((size_t)S * KR * 4, VKC_DOWN);
+        int ok3 = hc.lat && (!R || hc.rope) && vkc_begin() && vkc_write(hc.lat, 0, lh, (size_t)cap * K * 2) &&
+                  (!R || vkc_write(hc.rope, 0, rh, (size_t)cap * R * 2)) && vkc_write(xb, 16, x, (size_t)S * D * 4) &&
+                  vkc_mla_qkv(&m, &scr, xb, 16, S, pb, csb, &hc, dn3, 0) && vkc_submit(0) &&
+                  vkc_begin() && vkc_write(sb, 0, sel, (size_t)S * selrow * 4) &&
+                  vkc_mla_attn(&m, &scr, S, pb, c.kv_start, &hc, c.list ? sb : NULL, 0, selrow, c.gate ? gb : NULL, 0, ob3, 0) &&
+                  vkc_submit(1);
+        float *y3 = down(ob3, 0, (size_t)S * D), *nl3 = (float *)vkc_ptr(dn3);
+        double e3 = relerr(y3, ref, (size_t)S * D, 1e-3);
+        size_t dd = 0, dh = 0;
+        for (size_t i = 0; i < (size_t)S * KR; i++) dd += memcmp(&nl3[i], &nl[i], 4) != 0;
+        uint16_t *got = malloc((size_t)S * K * 2);
+        if (ok3 && vkc_read(hc.lat, (size_t)pb * K / 2, got, (size_t)S * K * 2))
+            for (size_t i = 0; i < (size_t)S * K; i++) dh += got[i] != kv16_from(nl3[i]);
+        else ok3 = 0;
+        CHECK(ok3 && e3 < 5e-3 && !dd && !dh && !bad(y3, (size_t)S * D),
+              "mla H %d K %d R %d S %d pos %d list %d, float16 caches: ok %d err %.2e, %zu host rows' floats differ from float32's, "
+              "%zu mirror halves from the host's rounding", H, K, R, S, pb, c.list, ok3, e3, dd, dh);
+        if (getenv("VKC_TEST_VERBOSE")) printf("mla float16 caches H %d K %d R %d S %d: err %.2e, host rows %zu, mirror %zu\n", H, K, R, S, e3, dd, dh);
+        vkc_free(hc.lat); vkc_free(hc.rope); vkc_free(ob3); vkc_free(dn3); free(y3); free(lh); free(rh); free(got);
+    }
     /* the same layer over the split cache (vk_kvsplit.h): a device of a few blocks of 4,
      * the positions before them in the host's rows (lat, rope as given) */
     if (vkc_kvs_ready()) {
@@ -1296,8 +1662,8 @@ static void test_mla(MlaCase c) {
         int plan = vkc_kv_plan(&ks, "test", 1, (size_t)KR * 4, cap, S, c.list, 0);
         unsetenv("COLI_VK_KV_DEVICE_ROWS"); unsetenv("COLI_VK_KV_BLOCK");
         if (plan == 2) {
-            VkcMlaCache dc = {vkc_buf((size_t)ks.rows * K * 4, VKC_DEV), R ? vkc_buf((size_t)ks.rows * R * 4, VKC_DEV) : NULL, ks.rows};
-            VkcMlaCache tc = {vkc_buf((size_t)S * K * 4, VKC_DEV), R ? vkc_buf((size_t)S * R * 4, VKC_DEV) : NULL, S};
+            VkcMlaCache dc = {vkc_buf((size_t)ks.rows * K * 4, VKC_DEV), R ? vkc_buf((size_t)ks.rows * R * 4, VKC_DEV) : NULL, ks.rows, 0};
+            VkcMlaCache tc = {vkc_buf((size_t)S * K * 4, VKC_DEV), R ? vkc_buf((size_t)S * R * 4, VKC_DEV) : NULL, S, 0};
             VkcKvPart pt[2] = {{1, K, lat, 0, dc.lat, 0, 0}, {1, R ? R : 1, rope, 0, dc.rope, 0, 0}};
             VkcBuf *ob2 = vkc_buf((size_t)S * D * 4, VKC_DEV), *dn2 = vkc_buf((size_t)S * KR * 4, VKC_DOWN);
             vkc_kv_place(&ks, 0, pb, S);
@@ -2026,6 +2392,18 @@ static void test_ds_attn(int S, int H, int hd, int nwin, int ncmp, int cnt, int 
         CHECK(z, "dsv4 attn: a row with no entry is not zero");
     }
     printf("  dsv4 attn S %d H %d hd %d cnt %d flags %d: rel err %.2e\n", S, H, hd, cnt, flags, e);
+    if (S >= 8 && hd % 64 == 0) {   /* a prompt chunk's passes (chain_dsv4_pa.comp) against mode 0, bit for bit */
+        VkcBuf *o0 = vkc_buf((size_t)S * orow * 4, VKC_DEV);
+        setenv("COLI_VK_DSV4_PA", "0", 1);
+        vkc_begin(); int ok0 = vkc_dsv4_attn(qb, wb, cb, lb, sb, o0, &p); vkc_submit(1);
+        unsetenv("COLI_VK_DSV4_PA");
+        float *g0 = down(o0, 0, (size_t)S * orow);
+        int same = 1;
+        for (int s = 0; s < S; s++) same &= !memcmp(got + (size_t)s * orow + 2, g0 + (size_t)s * orow + 2, (size_t)H * hd * 4);
+        CHECK(ok0 && same, "dsv4 attn S %d H %d hd %d cnt %d flags %d: the prompt passes are not mode 0's bits", S, H, hd, cnt, flags);
+        printf("  dsv4 attn S %d H %d hd %d cnt %d flags %d: the prompt passes give mode 0's bits\n", S, H, hd, cnt, flags);
+        vkc_free(o0); free(g0);
+    }
     vkc_free(qb); vkc_free(wb); vkc_free(cb); vkc_free(sb); vkc_free(ob); vkc_free(lb);
     free(q); free(win); free(cmp); free(sink); free(ref); free(sc); free(list); free(kvall); free(got);
 }
@@ -2203,6 +2581,52 @@ static void test_ds_index(int S, int pos_base, int ratio, int IH, int ID, int to
           "scores %d mask %d list %d masked list %d", S, pos_base, ratio, IH, ID, topk, block, topb, order, same_sc, same_m, same_l, same_l2);
     vkc_free(qb); vkc_free(kb); vkc_free(wb); vkc_free(scb); vkc_free(mb); vkc_free(lb); vkc_free(lb2); vkc_free(scb2);
     free(q); free(k); free(w); free(ref); free(refm); free(keep); free(lst); free(lstm); free(gs); free(gm); free(gl); free(gl2);
+}
+
+/* vkc_dsv4_score's two paths on the same inputs: mode 10's column grid (COLI_VK_DSA_TILED=0)
+ * and mode 11's tiles of 16 rows x 32 columns (chain_dsv4_idx.comp). The score buffers must
+ * be equal bit for bit: the selection compares their raw bits (mode 5's topk), so a choice
+ * of path can never change a pick, and there is no tolerance here. The inputs are random
+ * floats, not the 0.25 grid above (exact on both sides whatever a compiler fuses): a
+ * compiler that contracts one kernel's dot product and not the other's shows up as a
+ * mismatch. Ties are equal key rows (equal scores, which the selection breaks by column);
+ * past a row's reach, and the mask's zero words, are the -inf columns; S below 16, a width
+ * below 32 and an odd head count stay on mode 10. */
+static void test_ds_index_tiled(int S, int pos_base, int ratio, int IH, int width, int masked) {
+    int ID = 128, qrow = IH * ID + 1, krow = ID + 3, wrow = IH + 2, scrow = width + 3;
+    size_t nn = (size_t)S * qrow, kn = (size_t)width * krow, wn = (size_t)S * wrow, sn = (size_t)S * scrow;
+    float *q = malloc(nn * 4), *k = malloc(kn * 4), *w = malloc(wn * 4);
+    for (size_t i = 0; i < nn; i++) q[i] = (float)(int)(rnd() % 2001) * 1e-3f - 1.0f;
+    for (size_t i = 0; i < kn; i++) k[i] = (float)(int)(rnd() % 2001) * 1e-3f - 1.0f;
+    for (size_t i = 0; i < wn; i++) w[i] = (float)(int)(rnd() % 401) * 1e-3f - 0.2f;
+    for (int t = 4; t < width; t += 5) for (int i = 0; i < ID; i++) k[3 + (size_t)t * krow + i] = k[3 + (size_t)(t - 1) * krow + i];   /* ties */
+    /* the mask's words: nonzero keeps a column (the shader reads them as ints) */
+    float *mk = calloc(sn, 4);
+    for (size_t i = 0; i < sn; i++) mk[i] = (rnd() & 1u) ? 1.f : 0.f;
+    VkcBuf *qb = up(q, nn), *kb = up(k, kn), *wb = up(w, wn), *mbb = masked ? up(mk, sn) : NULL;
+    VkcBuf *s10 = vkc_buf(sn * 4, VKC_DEV), *s11 = vkc_buf(sn * 4, VKC_DEV);
+    VkcDsScore sp = {S, pos_base, ratio, IH, ID, width, 1, qrow, 2, wrow, 3, krow, masked ? scrow : 0, scrow, 0.375f, 0, 0};
+    float *zero = calloc(sn, 4);   /* the padding of a row's stride too: a whole-buffer compare */
+    VkcStats c0, c1;
+    vkc_stats(&c0);
+    vkc_begin(); vkc_write(s10, 0, zero, sn * 4); vkc_write(s11, 0, zero, sn * 4);
+    int ok = vkc_submit(1);
+    setenv("COLI_VK_DSA_TILED", "0", 1);
+    ok = ok && vkc_begin() && vkc_dsv4_score(qb, wb, kb, mbb, s10, &sp);
+    unsetenv("COLI_VK_DSA_TILED");
+    ok = vkc_dsv4_score(qb, wb, kb, mbb, s11, &sp) && ok;
+    ok = vkc_submit(1) && ok;
+    vkc_stats(&c1);
+    float *g10 = down(s10, 0, sn), *g11 = down(s11, 0, sn);
+    int want = S >= 16 && width >= 32 && !(IH & 1);   /* ID is 128 here */
+    int tiles = (int)(c1.dsa_tiled - c0.dsa_tiled), same = !memcmp(g10, g11, sn * 4), finite = 0, dead = 0;
+    for (size_t i = 0; i < sn; i++) { finite += g10[i] > -INFINITY; dead += g10[i] == -INFINITY; }
+    CHECK(ok && same && tiles == want && finite > 0 && dead > 0,
+          "dsv4 index S %d pos %d ratio %d IH %d width %d%s: %s, %d tiles (want %d), %d finite %d -inf", S, pos_base, ratio, IH,
+          width, masked ? " masked" : "", same ? "same bits" : "DIFFERS", tiles, want, finite, dead);
+    vkc_free(qb); vkc_free(kb); vkc_free(wb); if (mbb) vkc_free(mbb);
+    vkc_free(s10); vkc_free(s11);
+    free(q); free(k); free(w); free(mk); free(zero); free(g10); free(g11);
 }
 
 /* deepseek_v41.c's engram_run gate, in place on the streams */
@@ -2934,6 +3358,26 @@ static void test_kvs_cold(void) {
     test_kvs_gqa(50, 2, 4, 2, 256, 256, 4, 16, 0, 0, 0, 1, 1, 1);
     test_kvs_gqa(60, 2, 4, 2, 32, 24, 4, 16, 20, 1, 1, 0, 0, 0);
     test_kvs_gqa(48, 12, 4, 2, 32, 32, 4, 40, 0, 0, 0, 1, 0, 0);
+    {   /* the host's part through chain_attnb's part mode (attn_part_rec), with V's head dim apart:
+         * its pipeline with the head dims fixed (where that is the default) agrees with
+         * the generic one within the float32 attention bound */
+        const int Tp = 70, Hp = 4, vdp = 32;
+        size_t n = (size_t)Tp * Hp * vdp;
+        float *fx = calloc(n, sizeof(float)), *gn = calloc(n, sizeof(float));
+        kvs_keep_row = (size_t)Hp * vdp;
+        VkcStats p0, p1, p2; vkc_stats(&p0);
+        kvs_keep = fx; test_kvs_gqa(Tp, 7, Hp, 2, 48, vdp, 8, 32, 0, 1, 1, 0, 0, 0);
+        vkc_stats(&p1);
+        if (fixed_off()) {
+            kvs_keep = gn; test_kvs_gqa(Tp, 7, Hp, 2, 48, vdp, 8, 32, 0, 1, 1, 0, 0, 0);
+            fixed_back();
+            vkc_stats(&p2);
+            CHECK(p1.attn_blocked > p0.attn_blocked && p2.attn_blocked > p1.attn_blocked && fixed_equivalent(fx, gn, n),
+                  "kvs cold: the part mode's fixed/generic pipelines disagree (%llu and %llu calls in blocks)",
+                  p1.attn_blocked - p0.attn_blocked, p2.attn_blocked - p1.attn_blocked);
+        }
+        kvs_keep = NULL; free(fx); free(gn);
+    }
     /* T step H K R B rows kv_start lists */
     test_kvs_mla(40, 1, 4, 32, 8, 4, 12, 0, 0);
     test_kvs_mla(90, 5, 2, 64, 16, 8, 40, 0, 1);
@@ -2997,6 +3441,8 @@ static void bench_gemv(void) {
     if (fe && *fe) { fmts[0] = atoi(fe); nf = 1; }
     for (int f = 0; f < nf; f++) for (int k = 0; k < nsh; k++) {
         int I = shapes[k][0], O = shapes[k][1], fmt = fmts[f], gs = fmt == 4 ? 64 : 0, nm = 24;
+        const char *ne = getenv("COLI_VK_BENCH_N");      /* matrices back to back (24): fewer for a big one */
+        if (ne && atoi(ne) > 0) nm = atoi(ne);
         size_t rb = fmt == 1 ? (size_t)I : fmt == 4 ? (size_t)I / 2 : fmt == 10 ? (size_t)I * 4 : (size_t)I * 2;
         ColiVkTensor **t = calloc(nm, sizeof *t);
         uint8_t *w = malloc(rb * O); float *sc = malloc((size_t)O * (I / 64 + 1) * sizeof(float));
@@ -3004,7 +3450,7 @@ static void bench_gemv(void) {
         for (size_t i = 0; i < (size_t)O * (I / 64 + 1); i++) sc[i] = 0.01f;
         for (int j = 0; j < nm; j++) coli_vk_tensor_ensure(&t[j], w, sc, fmt, I, O, gs);
         const char *se = getenv("COLI_VK_BENCH_S"); int S = se && *se ? atoi(se) : 1;
-        if (S < 1 || S > 4) S = 1;
+        if (S < 1 || S > 32) S = 1;
         vkc_gemm_rows(S > 1 ? 0 : -1);
         float *x = fvec((size_t)I * S, 1.f);
         VkcBuf *xb = up(x, (size_t)I * S), *yb = vkc_buf((size_t)O * 4 * nm * S, VKC_DEV);
@@ -3044,15 +3490,17 @@ static void test_verify_rows(int fmt, int I, int O) {
     for (size_t i = 0; i < (size_t)O * (I / 64 + 1); i++) sc[i] = 0.005f + (rnd() % 100) / 10000.f;
     ColiVkTensor *t = NULL;
     if (!coli_vk_tensor_ensure(&t, w, sc, fmt, I, O, fmt == 4 ? 64 : 0)) { CHECK(0, "verify rows fmt %d: upload", fmt); free(w); free(sc); return; }
-    float *x = fvec((size_t)4 * I, 1.f), *one = malloc((size_t)4 * O * 4);
-    VkcBuf *xb = up(x, (size_t)4 * I), *yb = vkc_buf((size_t)4 * O * 4, VKC_DOWN);
+    float *x = fvec((size_t)8 * I, 1.f), *one = malloc((size_t)8 * O * 4);
+    VkcBuf *xb = up(x, (size_t)8 * I), *yb = vkc_buf((size_t)8 * O * 4, VKC_DOWN);
     vkc_gemm_rows(0);
     int ok = 1;
-    for (int s = 0; s < 4 && ok; s++) {   /* each row alone: a decode step's */
+    for (int s = 0; s < 8 && ok; s++) {   /* each row alone: a decode step's */
         ok = vkc_begin() && vkc_matmul(t, xb, (size_t)s * I, yb, (size_t)s * O, 1) && vkc_submit(1);
         memcpy(one + (size_t)s * O, (float *)vkc_ptr(yb) + (size_t)s * O, (size_t)O * 4);
     }
-    for (int S = 2; S <= 4 && ok; S++) {
+    int ss[] = {2, 3, 4, 5, 6, 8};
+    for (int k = 0; k < 6 && ok; k++) {
+        int S = ss[k];
         ok = vkc_begin() && vkc_matmul(t, xb, 0, yb, 0, S) && vkc_submit(1);
         int same = ok && !memcmp(vkc_ptr(yb), one, (size_t)S * O * 4) && !bad(one, (size_t)S * O);
         CHECK(same, "verify rows fmt %d I %d O %d: the %d rows have a decode step's bits", fmt, I, O, S);
@@ -3381,6 +3829,52 @@ static void test_matmul_bd(int t, int S, int I, int O) {
     coli_vk_tensor_free(tt); vkc_free(xb); vkc_free(yb);
     free(w); free(W); free(x); free(y); free(ref);
 }
+/* DeepSeek V4.1's wo_a as deepseek_v41_chain.h runs a GGUF's (v41c_wo_a): og groups of ol
+ * rows, each group's rows a matrix of its own in the file's blocks. One row multiplies its
+ * groups' slices in place; more rows go to group-major order (vkc_copy_regions), a GEMM a
+ * group, and back to [nr][og x ol]. Against the CPU's dequantized rows. */
+static void test_woa_groups(int t, int nr, int og, int ol, int I) {
+    int fmt = 100 + t, bl = GQ_TYPES[t].blck, by = GQ_TYPES[t].bytes, O = og * ol;
+    size_t rb = (size_t)gq_row_bytes(t, I);
+    uint8_t *w = malloc(rb * O); float *W = malloc((size_t)O * I * sizeof(float));
+    for (size_t i = 0; i < rb * O; i++) w[i] = (uint8_t)rnd();
+    for (int o = 0; o < O; o++) {
+        for (int b = 0; b < I / bl; b++) bd_fix(t, w + (size_t)o * rb + (size_t)b * by);
+        gq_dequant_row(t, w + (size_t)o * rb, W + (size_t)o * I, I);
+    }
+    float *x = fvec((size_t)nr * og * I, 1.f);
+    ColiVkTensor *tg[16] = {0};
+    int ok = og <= 16;
+    for (int g = 0; ok && g < og; g++) ok = coli_vk_tensor_ensure(&tg[g], w + (size_t)g * ol * rb, NULL, fmt, I, ol, 0);
+    VkcBuf *heads = up(x, (size_t)nr * og * I), *q = vkc_buf((size_t)nr * og * I * 4, VKC_DEV), *grp = vkc_buf((size_t)nr * O * 4, VKC_DEV);
+    VkcRegion *rg = malloc((size_t)nr * og * sizeof *rg);
+    vkc_moe_set_idot(0);   /* the float form, against the float dequantization */
+    ok = ok && vkc_begin();
+    if (ok && nr == 1) for (int g = 0; ok && g < og; g++) ok = vkc_matmul(tg[g], heads, (size_t)g * I, grp, (size_t)g * ol, 1);
+    else if (ok) {
+        for (int r = 0; r < nr; r++) for (int g = 0; g < og; g++)
+            rg[r * og + g] = (VkcRegion){(size_t)g * nr * I + (size_t)r * I, (size_t)r * og * I + (size_t)g * I, (size_t)I};
+        ok = vkc_copy_regions(q, heads, rg, nr * og);
+        for (int g = 0; ok && g < og; g++) ok = vkc_matmul(tg[g], q, (size_t)g * nr * I, heads, (size_t)g * nr * ol, nr);
+        for (int r = 0; r < nr; r++) for (int g = 0; g < og; g++)
+            rg[r * og + g] = (VkcRegion){(size_t)r * O + (size_t)g * ol, (size_t)g * nr * ol + (size_t)r * ol, (size_t)ol};
+        ok = ok && vkc_copy_regions(grp, heads, rg, nr * og);
+    }
+    ok = vkc_submit(1) && ok;
+    vkc_moe_set_idot(-1);
+    float *y = down(grp, 0, (size_t)nr * O), *ref = malloc((size_t)nr * O * sizeof *ref);
+    for (int r = 0; r < nr; r++) for (int o = 0; o < O; o++) {
+        int g = o / ol;
+        double a = 0; for (int i = 0; i < I; i++) a += (double)x[(size_t)r * og * I + (size_t)g * I + i] * W[(size_t)o * I + i];
+        ref[(size_t)r * O + o] = (float)a;
+    }
+    double e = relerr(y, ref, (size_t)nr * O, 1e-6);
+    CHECK(ok && !bad(y, (size_t)nr * O) && e < 3e-3, "wo_a groups %s rows %d, %d groups of %d x %d: err %.2e", gq_type_name(t), nr, og, ol, I, e);
+    printf("  wo_a groups %s rows %d, %d groups of %d x %d: err %.2e\n", gq_type_name(t), nr, og, ol, I, e);
+    for (int g = 0; g < og && g < 16; g++) coli_vk_tensor_free(tg[g]);
+    vkc_free(heads); vkc_free(q); vkc_free(grp);
+    free(w); free(W); free(x); free(y); free(ref); free(rg);
+}
 /* The dense GEMV in the CPU's integer form (chain_gemv_bd_i8: vkc_moe_set_idot(1)) against
  * gq_matmul's integer path (gq_quant_act's int8 rows, gq_dot's integer sums) */
 static void test_matmul_bd_i8(int t, int S, int I, int O) {
@@ -3431,6 +3925,10 @@ static void test_bd(void) {
         if ((int)k < nstep) { test_matmul_bd_i8(t, 1, 2560, 130); test_matmul_bd_i8(t, 3, 1280, 33); test_matmul_bd_i8(t, 4, 256, 70); }
     }
     printf("matmul_bd: %zu block types\n", sizeof types / sizeof *types);
+    /* DeepSeek V4.1's wo_a (Q6_K in unsloth's GGUFs): its groups' shape, one row and a chunk's */
+    test_matmul_bd(GQ_Q6_K, 1, 4096, 1024); test_matmul_bd(GQ_Q6_K, 40, 4096, 1024);
+    test_woa_groups(GQ_Q6_K, 1, 8, 1024, 4096); test_woa_groups(GQ_Q6_K, 24, 8, 1024, 4096);
+    test_woa_groups(GQ_Q6_K, 300, 4, 128, 512); test_woa_groups(GQ_Q4_K, 70, 8, 64, 256);
 }
 
 /* COLI_VK_CHAIN_BENCH=mla: the MLA attention core (vkc_mla_core: GLM-5.2/5.3's, Kimi K3's,
@@ -3508,6 +4006,54 @@ static void bench_dsa(void) {
     }
     vkc_free(sb2);
     vkc_free(qb); vkc_free(wb); vkc_free(kb); vkc_free(scb); vkc_free(sb); free(q); free(w); free(k);
+}
+
+/* COLI_VK_CHAIN_BENCH=dsv4: a prompt chunk's indexer scores (vkc_dsv4_score) at DeepSeek
+ * V4.1 Flash's shape, S rows (COLI_VK_BENCH_S, 256) over W compressed columns
+ * (COLI_VK_BENCH_WIDTH, 8192), IH index heads (COLI_VK_BENCH_VH, 32) of ID 128, masked or
+ * not (COLI_VK_BENCH_MASK=1). Both paths on the same inputs: mode 10's column grid
+ * (COLI_VK_DSA_TILED=0) and mode 11's tiles, the buffers then compared bit for bit. */
+static void bench_dsv4(void) {
+    int S = 256, W = 8192, IH = 32, ID = 128, mask = 0;
+    const char *se = getenv("COLI_VK_BENCH_S"), *we = getenv("COLI_VK_BENCH_WIDTH");
+    const char *he = getenv("COLI_VK_BENCH_VH"), *me = getenv("COLI_VK_BENCH_MASK");
+    if (se && atoi(se) > 0) S = atoi(se);
+    if (we && atoi(we) > 0) W = atoi(we);
+    if (he && atoi(he) > 0) IH = atoi(he);
+    if (me && *me == '1') mask = 1;
+    size_t nn = (size_t)S * IH * ID, wn = (size_t)S * IH, kn = (size_t)W * ID, sn = (size_t)S * W;
+    float *q = fvec(nn, 1.f), *w = fvec(wn, 1.f), *k = fvec(kn, 1.f), *mk = mask ? fvec(sn, 1.f) : NULL;
+    for (size_t i = 0; mask && i < sn; i++) mk[i] = (rnd() & 1u) ? 1.f : 0.f;
+    VkcBuf *qb = up(q, nn), *wb = up(w, wn), *kb = up(k, kn), *mbb = mask ? up(mk, sn) : NULL;
+    VkcBuf *sc[2] = {vkc_buf(sn * 4, VKC_DEV), vkc_buf(sn * 4, VKC_DEV)};
+    int ok = qb && wb && kb && sc[0] && sc[1] && (!mask || mbb);
+    VkcDsScore sp = {S, W, 1, IH, ID, W, 0, IH * ID, 0, IH, 0, ID, mask ? W : 0, W, 0.5f, 0, 0};
+    double best[2] = {1e9, 1e9};
+    int used[2] = {0, 0};
+    double macs = (double)S * W * IH * ID;
+    for (int m = 0; m < 2 && ok; m++) {
+        if (m == 0) setenv("COLI_VK_DSA_TILED", "0", 1); else unsetenv("COLI_VK_DSA_TILED");
+        for (int r = 0; r < 4 && ok; r++) {
+            VkcStats s0, s1; vkc_stats(&s0);
+            ok = vkc_begin() && vkc_dsv4_score(qb, wb, kb, mbb, sc[m], &sp);
+            double t0 = bnow(); ok = vkc_submit(1) && ok; double dt = bnow() - t0;
+            vkc_stats(&s1);
+            used[m] += (int)(s1.dsa_tiled - s0.dsa_tiled);
+            if (r && dt < best[m]) best[m] = dt;
+        }
+    }
+    unsetenv("COLI_VK_DSA_TILED");
+    float *g0 = down(sc[0], 0, sn), *g1 = down(sc[1], 0, sn);
+    int same = ok && !memcmp(g0, g1, sn * 4);
+    if (same)
+        printf("bench dsv4 score S %d W %d IH %d ID %d%s: mode 10 grid %.2f ms (%.0f GMAC/s), %d tiles %.2f ms "
+               "(%.0f GMAC/s), %.2fx, same bits\n", S, W, IH, ID, mask ? " masked" : "", best[0] * 1e3,
+               macs / best[0] / 1e9, used[1], best[1] * 1e3, macs / best[1] / 1e9, best[0] / best[1]);
+    else printf("bench dsv4 score S %d W %d IH %d ID %d: failed %s (modes used %d/%d)\n", S, W, IH, ID, ok ? "DIFFERS" : "",
+                used[0], used[1]);
+    vkc_free(qb); vkc_free(wb); vkc_free(kb); if (mbb) vkc_free(mbb);
+    vkc_free(sc[0]); vkc_free(sc[1]);
+    free(q); free(w); free(k); free(mk); free(g0); free(g1);
 }
 
 /* COLI_VK_CHAIN_BENCH=dn: the DeltaNet recurrence at Qwen3.6's decode shape (32 value heads,
@@ -4056,6 +4602,62 @@ static void test_gemv_rows(int fmt, int S, int I, int O) {
     vkc_free(xb); vkc_free(ya); vkc_free(y1); coli_vk_tensor_free(t);
     free(x); free(codes); free(sc);
 }
+/* chain_moe's pipelines, each a compile of its own (20 minutes on a Radeon RX 580): the
+ * prewarm makes those of the experts' formats alone (moe_fmts), and a layer whose formats
+ * have pipelines of their own makes no other at first use. Run before any other test makes
+ * one, so the counts are the pipelines made; the staging sizes are test_moe's (256 x 88)
+ * and the gv tests' (1024 x 128), whose runs then reuse them. */
+static void test_prewarm_moe(void) {
+    if (!vkc_moe_ready()) { printf("prewarm moe: no bufferDeviceAddress on this device, skipped\n"); return; }
+    setenv("COLI_VK_CHAIN_PREWARM", "1", 1);   /* a discrete card's default, on any device */
+    VkcStats s0, s1, s2, s3; vkc_stats(&s0);
+    VkcPrewarm pw = {.moe = 1, .moe_d = 256, .moe_i = 88, .moe_fmts = 1u << 2};
+    int n = vkc_prewarm(&pw);
+    vkc_stats(&s1);
+    CHECK(n > 0 && s1.moe_pipes - s0.moe_pipes == 1, "prewarm moe: int4 rows' experts: %d launches, %llu chain_moe pipelines made, not 1",
+          n, s1.moe_pipes - s0.moe_pipes);
+    pw.moe_fmts = 1u | 1u << 2 | 1u << 4;   /* and int4 in groups, and a format of no pipeline of its own: every format's */
+    n = vkc_prewarm(&pw);
+    vkc_stats(&s2);
+    CHECK(n > 0 && s2.moe_pipes - s1.moe_pipes == 2, "prewarm moe: formats 0, 2, 4: %d launches, %llu more pipelines, not 2",
+          n, s2.moe_pipes - s1.moe_pipes);
+    unsetenv("COLI_VK_CHAIN_PREWARM");
+    /* at first use, int8 rows at a staging size not made yet: their pipeline alone */
+    VkcBuf *x = vkc_buf(64 * 4, VKC_DEV), *ids = vkc_buf(16, VKC_DEV), *w = vkc_buf(16, VKC_DEV),
+           *tab = vkc_buf(COLI_VK_XB_ENTRY * 4, VKC_DEV), *hid = vkc_buf(2 * 64 * 4, VKC_DEV), *y = vkc_buf(64 * 4, VKC_DEV);
+    VkcMoe p = {.S = 1, .K = 1, .D = 64, .I = 64, .x_row = 64, .i_row = 1, .w_row = 1, .y_row = 64, .gfmt = 1, .dfmt = 1, .stage_n = 1024};
+    int ok = x && ids && w && tab && hid && y && vkc_begin() && vkc_moe(x, ids, w, tab, hid, y, &p) && vkc_submit(1);
+    vkc_stats(&s3);
+    CHECK(ok && s3.moe_pipes - s2.moe_pipes == 1, "moe at first use: int8 rows: %llu pipelines made, not 1", s3.moe_pipes - s2.moe_pipes);
+    VkcBuf *all[] = {x, ids, w, tab, hid, y};
+    for (size_t k = 0; k < sizeof all / sizeof *all; k++) if (all[k]) vkc_free(all[k]);
+    printf("prewarm moe: chain_moe pipelines made: %llu, %llu, then %llu at first use\n", s1.moe_pipes - s0.moe_pipes,
+           s2.moe_pipes - s1.moe_pipes, s3.moe_pipes - s2.moe_pipes);
+}
+#include "../omp_tune.h"
+#include "../vk_dmoe.h"
+/* The places of the hybrid steps' CPU sums (vk_dmoe.h, vkc_hyb_slot): a decode step's the next
+ * of VKC_HYB_SLOTS in turn, a prompt chunk's after them, and a place the frame being recorded
+ * has read already sends that frame off first. A device keeps host memory a frame has read in
+ * its caches: an RTX PRO 4000's second step of a frame to read one place read the step
+ * before's sum. */
+static void test_hyb_slots(void) {
+    VkcDmoe d; memset(&d, 0, sizeof d); d.D = 64;
+    int ok = vkc_begin(), own = 1;
+    const unsigned long long f0 = vkc_serial();
+    size_t at[VKC_HYB_SLOTS];
+    for (int k = 0; k < VKC_HYB_SLOTS && ok; k++) {
+        at[k] = vkc_hyb_slot(&d, 0);
+        own &= at[k] == (size_t)k * VKC_DMOE_ROWS * 64;
+    }
+    CHECK(ok && own && vkc_serial() == f0, "hyb slots: a frame's first %d decode steps take places of their own, the frame open", VKC_HYB_SLOTS);
+    CHECK(vkc_hyb_slot(&d, 0) == 0 && vkc_serial() == f0 + 1, "hyb slots: a place the frame read already sends it off first");
+    const size_t b0 = vkc_hyb_slot(&d, 1);
+    CHECK(b0 == (size_t)VKC_HYB_SLOTS * VKC_DMOE_ROWS * 64 && vkc_serial() == f0 + 1, "hyb slots: a prompt chunk's place after the decode's");
+    CHECK(vkc_hyb_slot(&d, 1) == b0 && vkc_serial() == f0 + 2, "hyb slots: the chunk's place again in one frame: the frame off first");
+    CHECK(vkc_hyb_slot(&d, 0) == (size_t)VKC_DMOE_ROWS * 64 && vkc_serial() == f0 + 2, "hyb slots: the next decode place, read in an earlier frame");
+    CHECK(vkc_submit(1), "hyb slots: the frames done");
+}
 int main(int argc, char **argv) {
     test_hyb_gate();   /* no device needed */
     const char *spv = argc > 1 ? argv[1] : "shaders/qmatmul.spv";
@@ -4077,6 +4679,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "xb")) bench_xb();
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "dn")) bench_dn();
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "dsa")) bench_dsa();
+        else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "dsv4")) bench_dsv4();
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "mla")) bench_mla();
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "rows")) bench_rows();
         else if (!strcmp(getenv("COLI_VK_CHAIN_BENCH"), "kda")) bench_kda();
@@ -4086,6 +4689,8 @@ int main(int argc, char **argv) {
         else bench_gemv();
         vkc_shutdown(); coli_vk_shutdown(); return 0;
     }
+    test_prewarm_moe();   /* first: no chain_moe pipeline made before it */
+    test_hyb_slots();
     int fmts[4] = {1, 4, 10, 11};
     VkcStats sv0; vkc_stats(&sv0);
     for (int k = 0; k < 4; k++) {
@@ -4163,6 +4768,15 @@ int main(int argc, char **argv) {
         test_attn_win(200, 0, 32, 4, 128, 128, 513, 0, 1, 0); test_attn_win(48, 260, 32, 4, 128, 128, 0, 0, 1, 0);
         VkcStats s1; vkc_stats(&s1);
         printf("  attention on the matrix units: %llu calls\n", s1.attn_flash - s0.attn_flash);
+        /* a kv head's query heads in several workgroups (fa_group): Qwen3.8-27B's 24 over 4 (three pairs
+         * a kv head), twelve (three of four), three (three of one), and the 27B's with a window and sinks;
+         * where the cases above ran on the matrix units these must too (they took chain_attnb) */
+        test_attn_hk(40, 0, 24, 4, 256, 0); test_attn_hk(70, 33, 24, 4, 256, 0); test_attn_hk(37, 5, 48, 4, 256, 0);
+        test_attn_hk(50, 10, 6, 2, 128, 0); test_attn_win(70, 120, 24, 4, 256, 256, 100, 0, 1, 0);
+        VkcStats s2; vkc_stats(&s2);
+        CHECK(s1.attn_flash == s0.attn_flash || s2.attn_flash - s1.attn_flash >= 5,
+              "six, twelve and three query heads a kv head on the matrix units: %llu of 5 calls", s2.attn_flash - s1.attn_flash);
+        printf("  six, twelve and three query heads a kv head: %llu calls on the matrix units\n", s2.attn_flash - s1.attn_flash);
     }
     setenv("COLI_VK_CHAIN_FLASH", "0", 1);   /* the blocked and plain cases below: their own shaders */
     /* MiMo: a prompt's rows through a window (from position 0, and past it), a decode row
@@ -4188,10 +4802,12 @@ int main(int argc, char **argv) {
     { VkcStats st; vkc_stats(&st); CHECK(st.attn_blocked >= 9, "attn: %llu calls took the blocked attention", st.attn_blocked);
       printf("  blocked attention: %llu calls\n", st.attn_blocked); }
     /* a long attention cut over several submissions (COLI_VK_ATTN_SLICE): the same cases,
-     * the blocked attention and chain_attn, slices of a few rows each */
+     * the blocked attention and chain_attn, slices of a few rows each (the budget alone) */
     {
         VkcStats s0; vkc_stats(&s0);
+        char *wg_was = slice_wg_save();
         setenv("COLI_VK_ATTN_SLICE", "60000", 1);
+        setenv("COLI_VK_ATTN_SLICE_WG", "0", 1);
         for (int pass = 0; pass < 2; pass++) {
             setenv("COLI_VK_ATTN_BLOCK", pass ? "0" : "16", 1);
             test_attn_hk(40, 7, 16, 2, 256, 0); test_attn_hk(37, 5, 16, 2, 128, 1); test_attn_hk(64, 100, 4, 4, 32, 0);
@@ -4201,7 +4817,16 @@ int main(int argc, char **argv) {
         VkcStats s1; vkc_stats(&s1);
         CHECK(s1.attn_slices > s0.attn_slices + 10, "attn: %llu slices", s1.attn_slices - s0.attn_slices);
         printf("  attention in slices: %llu extra submissions\n", s1.attn_slices - s0.attn_slices);
-        unsetenv("COLI_VK_ATTN_SLICE");
+        unsetenv("COLI_VK_ATTN_SLICE"); slice_wg_back(wg_was);
+    }
+    {   /* the slice rule's floor (COLI_VK_ATTN_SLICE_WG; the random stream as before it) */
+        unsigned rng_was = rng;
+        test_attn_slice_wg(7, "0", 17);   /* the budget alone: 18 slices of 4 rows */
+        test_attn_slice_wg(7, "64", 2);   /* 64 workgroups as far as 4x the budget, 28 rows: 3 slices of 24 */
+        test_attn_slice_wg(7, NULL, coli_vk_device_integrated() ? 17 : 2);   /* the default: 64, 0 on an integrated GPU */
+        test_attn_slice_wg(7, "8", 4);    /* 8 workgroups, 16 rows: 5 slices */
+        test_attn_slice_wg(20, "64", 0);  /* 4x the budget, 80 rows, takes the 72 whole */
+        rng = rng_was;
     }
     unsetenv("COLI_VK_CHAIN_FLASH");
     /* a decode's or a verify's rows over many positions (chain_attn_dec.comp's blocks, where a prompt of
@@ -4213,24 +4838,49 @@ int main(int argc, char **argv) {
         test_attn_win(4, 900, 8, 2, 128, 128, 0, 0, 1, 0); test_attn_win(1, 2000, 4, 2, 64, 64, 512, 512, 0, 1);
         test_attn_win(2, 3000, 16, 4, 64, 96, 0, 0, 0, 0);
         /* Flint's: full layers with a sink, a window with a sink, linear and in a ring; in blocks
-         * where the device has the matrix units */
+         * where the device has the matrix units, and on any device under COLI_VK_ATTN_DEC=2 set for
+         * the run (read as the engine reads it: a leading '0' is off, and COLI_VK_CHAIN_FLASH=0
+         * turns it off with the rest of attn_dec's rule) */
         VkcStats f0; vkc_stats(&f0);
         test_attn_win(1, 17000, 32, 4, 128, 128, 0, 0, 1, 0); test_attn_win(3, 5000, 32, 4, 128, 128, 128, 0, 1, 0);
         test_attn_win(1, 4000, 32, 4, 128, 128, 200, 236, 1, 0); test_attn_win(4, 2000, 16, 2, 256, 256, 0, 0, 1, 0);
         VkcStats f1; vkc_stats(&f1);
-        if (f1.attn_flash > 0) {
+        const char *adv = getenv("COLI_VK_ATTN_DEC");
+        const int optin = adv && *adv != '0' && atoi(adv) == 2 && vkc_attn_flash_rows() > 0;
+        const char *ge = getenv("COLI_VK_ATTN_DEC_GQA");
+        const int gqa = !(ge && *ge == '0');
+        if (f1.attn_flash > 0 || optin) {
             CHECK(f1.attn_dec >= f0.attn_dec + 4, "attn: a window's or a sink's decode in blocks (%llu of 4)", f1.attn_dec - f0.attn_dec);
-            const char *ge = getenv("COLI_VK_ATTN_DEC_GQA");
-            if (!(ge && *ge == '0'))
+            if (gqa)
                 CHECK(f1.attn_dec_gqa >= f0.attn_dec_gqa + 4, "attn: %llu of 4 decodes a KV head's query heads a workgroup",
                       f1.attn_dec_gqa - f0.attn_dec_gqa);
+        }
+        /* two of them again under COLI_VK_ATTN_DEC=2, which the chain reads on each call: in
+         * blocks on any device, one without the flash module too (the CI's Lavapipe, Xe2); the
+         * random stream and the variable as before them */
+        {
+            unsigned rng_dec = rng;
+            char was[32];
+            const int had = adv != NULL;
+            if (had) snprintf(was, sizeof was, "%s", adv);
+            setenv("COLI_VK_ATTN_DEC", "2", 1);
+            VkcStats d0; vkc_stats(&d0);
+            test_attn_win(1, 17000, 32, 4, 128, 128, 0, 0, 1, 0); test_attn_win(4, 2000, 16, 2, 256, 256, 0, 0, 1, 0);
+            VkcStats d1; vkc_stats(&d1);
+            if (had) setenv("COLI_VK_ATTN_DEC", was, 1);
+            else unsetenv("COLI_VK_ATTN_DEC");
+            CHECK(d1.attn_dec >= d0.attn_dec + 2, "attn: COLI_VK_ATTN_DEC=2: %llu of 2 decodes in blocks", d1.attn_dec - d0.attn_dec);
+            if (gqa)   /* the head dims of 128 at least: their grouped pipeline's 14.5 KiB of shared memory fits any device */
+                CHECK(d1.attn_dec_gqa >= d0.attn_dec_gqa + 1, "attn: COLI_VK_ATTN_DEC=2: %llu of 2 decodes a KV head's query heads a "
+                      "workgroup", d1.attn_dec_gqa - d0.attn_dec_gqa);
+            rng = rng_dec;
         }
         /* OLMoE's: one query head a KV head, by KV head too (mode 2 at a GQ of 1) */
         VkcStats o0; vkc_stats(&o0);
         test_attn_hk(1, 299, 16, 16, 128, 0); test_attn_hk(3, 250, 16, 16, 128, 0);
         test_attn_win(2, 3000, 16, 16, 128, 128, 0, 0, 0, 0);
         VkcStats o1; vkc_stats(&o1);
-        if (o1.attn_flash > 0 && !(getenv("COLI_VK_ATTN_DEC_GQA") && *getenv("COLI_VK_ATTN_DEC_GQA") == '0'))
+        if ((o1.attn_flash > 0 || optin) && !(getenv("COLI_VK_ATTN_DEC_GQA") && *getenv("COLI_VK_ATTN_DEC_GQA") == '0'))
             CHECK(o1.attn_dec_gqa >= o0.attn_dec_gqa + 3, "attn: %llu of 3 decodes of one query head a KV head by KV head",
                   o1.attn_dec_gqa - o0.attn_dec_gqa);
         test_attn_rows_bits(6, 700, 16, 16, 128);
@@ -4242,16 +4892,18 @@ int main(int argc, char **argv) {
     }
     /* a float16 KV cache on every path: chain_attn (a few rows over few positions), the decode's
      * blocks a head and by KV head, the matrix units and the blocked shader for a prompt chunk,
-     * a window and sinks, linear and in a ring */
+     * a window and sinks, linear and in a ring, and V's head dim apart from K's */
     if (vkc_kvh_ready()) {
         unsigned rng_was = rng;
         VkcStats k0; vkc_stats(&k0);
-        test_attn_kvh(2, 50, 16, 2, 256, 0, 0, 0); test_attn_kvh(3, 2500, 16, 2, 256, 0, 0, 0); test_attn_kvh(2, 700, 8, 8, 128, 0, 0, 0);
-        test_attn_kvh(70, 33, 16, 2, 256, 0, 0, 0); test_attn_kvh(40, 300, 32, 4, 128, 129, 0, 1); test_attn_kvh(1, 4000, 32, 4, 128, 200, 236, 1);
-        test_attn_kvh(90, 900, 32, 4, 128, 129, 230, 1);
+        test_attn_kvh(2, 50, 16, 2, 256, 256, 0, 0, 0); test_attn_kvh(3, 2500, 16, 2, 256, 256, 0, 0, 0);
+        test_attn_kvh(2, 700, 8, 8, 128, 128, 0, 0, 0); test_attn_kvh(70, 33, 16, 2, 256, 256, 0, 0, 0);
+        test_attn_kvh(40, 300, 32, 4, 128, 128, 129, 0, 1); test_attn_kvh(1, 4000, 32, 4, 128, 128, 200, 236, 1);
+        test_attn_kvh(90, 900, 32, 4, 128, 128, 129, 230, 1);
         setenv("COLI_VK_CHAIN_FLASH", "0", 1);
-        test_attn_kvh(40, 300, 16, 2, 256, 0, 0, 0); test_attn_kvh(33, 20, 32, 4, 128, 16, 0, 1);
+        test_attn_kvh(40, 300, 16, 2, 256, 256, 0, 0, 0); test_attn_kvh(33, 20, 32, 4, 128, 128, 16, 0, 1);
         unsetenv("COLI_VK_CHAIN_FLASH");
+        test_attn_kvh(40, 100, 8, 2, 64, 48, 0, 0, 0);   /* the blocked shader's uvec4 loads with V's head dim apart */
         test_copy_regions_h();
         VkcStats k1; vkc_stats(&k1);
         printf("  a float16 cache: %llu on the matrix units, %llu blocked, %llu decodes in blocks\n", k1.attn_flash - k0.attn_flash,
@@ -4333,8 +4985,11 @@ int main(int argc, char **argv) {
         test_kpool(1, 2, 4, 16, 2, 4, 0); test_kpool(2, 30, 16, 16, 2, 6, 1);
         {   /* many pools: their scores on a grid first (the random stream kept); the pooled keys are
              * softmax means made on the device, so a run with many pools can meet a near tie that
-             * a software device's exp settles otherwise than the CPU's */
+             * a software device's exp settles otherwise than the CPU's. Its own seed, the state the
+             * stream had here when Lavapipe agreed: #3099's verify rows drew more numbers before it and
+             * moved it onto such a tie */
             unsigned rng_was = rng;
+            rng = 3897331057u;
             test_kpool(2, 1000, 4, 32, 4, 128, 1);
             rng = rng_was;
         }
@@ -4459,9 +5114,11 @@ int main(int argc, char **argv) {
     rng = rng_routed;
     if (vkc_sconv_ready() && vkc_relattn_ready()) {
         test_inkling();
+        test_inkling2();
         VkcStats s0; vkc_stats(&s0);
         setenv("COLI_VK_ATTN_SLICE", "30000", 1);   /* the relative attention over slices of rows */
         test_relattn(20, 30, 16, 16, 16, 4, 16); test_relattn(130, 3, 0, 200, 24, 4, 200); test_relattn(40, 10, 0, 64, 32, 16, 64);
+        test_relattn_s(130, 3, 0, 200, 24, 4, 200, 1);   /* Inkling-2's sinks follow their rows over the slices */
         unsetenv("COLI_VK_ATTN_SLICE");
         VkcStats s1; vkc_stats(&s1);
         CHECK(s1.attn_slices > s0.attn_slices, "relattn: no slice");
@@ -4473,6 +5130,10 @@ int main(int argc, char **argv) {
     else {
         test_ds_attn(1, 4, 64, 8, 5, 13, 0); test_ds_attn(3, 2, 512, 128, 40, 300, 0); test_ds_attn(2, 3, 100, 6, 9, 20, 0);
         test_ds_attn(2, 2, 64, 8, 12, 2900, 0); test_ds_attn(3, 4, 64, 8, 5, 13, 1);
+        /* a prompt chunk's rows (chain_dsv4_pa.comp): V4.1-Flash's 64 heads of 512, a window and
+         * 512 selected; heads past a group of 64, a list longer than a tile, bf16 roundings */
+        test_ds_attn(40, 64, 512, 128, 700, 640, 0); test_ds_attn(9, 70, 128, 8, 90, 200, 0);
+        test_ds_attn(12, 8, 64, 8, 40, 2900, 0); test_ds_attn(40, 64, 512, 128, 700, 640, 1);
         test_ds_rope(0); test_ds_rope(1);
         test_ds_compress(2, 0, 0); test_ds_compress(1, 0, 0); test_ds_compress(4, 0, 0); test_ds_compress(4, 1, 1);
         test_ds_compress(3, 0, 1);
@@ -4484,6 +5145,16 @@ int main(int argc, char **argv) {
             unsigned rng_was = rng;
             test_ds_index(2, 600, 4, 64, 128, 16, 2, 2, 1); test_ds_index(1, 2000, 4, 96, 64, 64, 4, 4, 0);
             test_ds_index(3, 500, 2, 16, 64, 32, 2, 3, 0);
+            rng = rng_was;
+        }
+        {   /* the two score paths on the same inputs, bit for bit: a tile, partial row and
+             * column tiles, DeepSeek V4's 64 heads, the S < 16, width < 32 and odd-head
+             * fallbacks (mode 10 both ways) */
+            unsigned rng_was = rng;
+            test_ds_index_tiled(16, 0, 4, 32, 32, 0); test_ds_index_tiled(40, 1005, 2, 32, 131, 1);
+            test_ds_index_tiled(17, 30, 1, 64, 100, 1); test_ds_index_tiled(33, 7, 2, 2, 96, 0);
+            test_ds_index_tiled(1, 30, 1, 32, 100, 0); test_ds_index_tiled(32, 0, 1, 16, 31, 0);
+            test_ds_index_tiled(17, 30, 1, 3, 96, 0);
             rng = rng_was;
         }
         printf("dsv4 done\n");
@@ -4516,6 +5187,7 @@ int main(int argc, char **argv) {
         printf("attn full coop done\n");
     } else printf("attn full coop: no matrix units here\n");
     test_ew_gate();
+    test_reserve_in_frame();
     test_vae_ops(5, 7, 3, 0, 0, 5); test_vae_ops(5, 7, 3, 1, 3, 4); test_vae_ops(4, 4, 16, 1, 0, 8);
     printf("vae ops done\n");
     /* few experts: one subgroup takes a row where E fits four subgroups' lanes (last: their

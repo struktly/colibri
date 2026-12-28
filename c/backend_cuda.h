@@ -44,8 +44,8 @@ extern "C" {
  * same arrangement colibri.c uses for metal_fused_fmt_ok.
  *
  * NOT a statement about which formats the CUDA BACKEND supports: quant_matmul
- * has its own explicit branches for fmt=6 (E8/IQ3) and fmt=7 (MXFP4) that
- * never route through weight_at (and its own fmt=8 branch for the dense path
+ * has its own explicit branches for fmt=6 (E8/IQ3), fmt=7 (MXFP4) and fmt=9 (bf16:
+ * not admitted here, it rides coli_cuda_matmul's own branch) that never route through weight_at (and its own fmt=8 branch for the dense path
  * -- weight_at's fmt=8 branch serves the absorb kernels, which share the same
  * c_e4m3 LUT). This predicate is scoped to weight_at's own dispatch, which is
  * what the absorb and grouped-expert kernels decode through.
@@ -116,6 +116,7 @@ COLI_CUDA_DLLEXPORT int coli_cuda_device_count(void);
 COLI_CUDA_DLLEXPORT int coli_cuda_device_at(int index);
 COLI_CUDA_DLLEXPORT int coli_cuda_mem_info(int device, size_t *free_bytes, size_t *total_bytes);
 COLI_CUDA_DLLEXPORT int coli_cuda_device_integrated(int device);
+COLI_CUDA_DLLEXPORT int coli_cuda_device_ats(int device);
 /* device < 0 returns aggregate statistics for all configured devices. */
 COLI_CUDA_DLLEXPORT void coli_cuda_stats(int device, size_t *tensor_count, size_t *tensor_bytes);
 COLI_CUDA_DLLEXPORT void coli_cuda_group_stats(uint64_t *calls, uint64_t *experts, uint64_t *rows,
@@ -193,8 +194,34 @@ COLI_CUDA_DLLEXPORT int coli_cuda_block_elems(int fmt);
  * arena's slot, at least O rows of the file's row padded to words), its rows uploaded from
  * weights; coli_cuda_tensor_free leaves the memory. No cudaMalloc, so none of its rounding
  * (a 576 KiB matrix took 1 MiB) and none of its synchronisation. Optional in the DLL loader. */
+COLI_CUDA_DLLEXPORT int coli_cuda_tensor_upload_g_at(ColiCudaTensor **tensor, void *dev, size_t cap, const void *weights,
+                                                      const float *scales, int fmt, int I, int O, int device, int gs);
+COLI_CUDA_DLLEXPORT int coli_cuda_upload_g_at_ok(void);
 COLI_CUDA_DLLEXPORT int coli_cuda_tensor_upload_at(ColiCudaTensor **tensor, void *dev, size_t cap, const void *weights,
                                                    int fmt, int I, int O, int device);
+/* Page-locked host memory on the device's context (host USM), for staging what is copied to the device:
+ * the copy from it is the device's own, where one from pageable memory passes through a copy on the
+ * calling thread. NULL when refused. Optional: NULL from a backend without it (the CUDA backend). */
+COLI_CUDA_DLLEXPORT void *coli_cuda_host_alloc(int device, size_t bytes);
+COLI_CUDA_DLLEXPORT void coli_cuda_host_free(int device, void *p);
+/* An expert of the tier's native int4 format (packed nibbles, grouped scales) in device memory the
+ * caller owns (an arena's slot): its nw bytes of weights, the matrices back to back, in one copy to
+ * dev_w; its ns scale floats in one copy to dev_s; the nibbles made signed; one wait. Then a tensor
+ * a matrix over the filled ranges (coli_cuda_tensor_at_g: no allocation, no copy), which
+ * coli_cuda_tensor_free leaves in place. Both optional: 0 from a backend without them, and the tier
+ * keeps a device allocation a matrix (coli_cuda_tensor_upload_g). */
+COLI_CUDA_DLLEXPORT int coli_cuda_slot_fill_s4(int device, void *dev_w, const void *w, size_t nw,
+                                               float *dev_s, const float *s, size_t ns);
+COLI_CUDA_DLLEXPORT int coli_cuda_tensor_at_g(ColiCudaTensor **tensor, void *dev_w, float *dev_s,
+                                              int I, int O, int device, int gs);
+/* A matrix of the fp8-e4m3 format (fmt 8: a byte an element, a float a 128 x 128 block, [ceil(O/128),
+ * ceil(I/128)]) over device memory the caller owns and has filled: an arena's slot, which the tier fills
+ * with ONE coli_cuda_pipe_upload of gate | up | down | the three scale tables. No allocation and no copy
+ * here; coli_cuda_tensor_free leaves both ranges. 0 before the decode table is published, for a pointer
+ * that is not 4-byte aligned, or from a backend without it (the CUDA backend, an older DLL): the tier asks
+ * once at qt_init and then keeps a device allocation a matrix. Optional in the DLL loader. */
+COLI_CUDA_DLLEXPORT int coli_cuda_tensor_at_f8(ColiCudaTensor **tensor, void *dev_w, float *dev_s,
+                                               int I, int O, int device);
 #ifdef COLI_ANS
 /* Experimental Linux-only GPU-resident entropy tier. The archive remains in
  * VRAM and is decoded into per-device scratch immediately before a grouped
@@ -206,8 +233,13 @@ COLI_CUDA_DLLEXPORT int coli_cuda_tensor_upload_compressed(ColiCudaTensor **tens
 
 /*
  * y[S,O] = x[S,I] @ W[O,I]^T.
- * fmt matches QT in glm.c: 0=f32, 1=int8, 2=int4, 3=int2, 4=grouped int4.
+ * fmt matches QT in glm.c: 0=f32, 1=int8, 2=int4, 3=int2, 4=grouped int4,
+ * plus 9=bf16, which this backend decodes in a device branch of its own: a
+ * checkpoint whose dense side (attention projections, gated residual, shared
+ * expert, router, lm_head) is bf16 end to end carries no scales at all, and
+ * bf16 -> f32 is the identity on the top 16 bits.
  * gs is the group size for fmt=4 (0 for all other formats).
+ * Formats 0, 6 and 9 are scale-free: pass scales = NULL for them.
  * The first successful call uploads W and its scales; later calls reuse it.
  * Returns 1 on success and 0 when CUDA is not initialized or the format is invalid.
  */
@@ -221,6 +253,13 @@ COLI_CUDA_DLLEXPORT int coli_cuda_matmul_mxfp4(float *y, const float *x,
                                                const unsigned char *e8s,
                                                int S, int I, int O);
 
+/* coli_cuda_tensor_upload of a block-format matrix (fmt >= 100) a range of rows at a time, so
+ * the rows can pass through a bounded staging buffer: rows [row0, row0 + n) from n of the file's
+ * rows at weights. With *tensor NULL, row0 is 0 and the tensor's O rows are allocated first;
+ * later calls fill the tensor that call made. 0 on failure (the caller frees the tensor).
+ * tensor == NULL is the probe: 1 from a backend that has it. Optional in the DLL loader. */
+COLI_CUDA_DLLEXPORT int coli_cuda_tensor_upload_rows(ColiCudaTensor **tensor, const void *weights, int fmt, int I, int O,
+                                                     int device, int row0, int n);
 /* Streaming Kimi expert: down(SiTU(gate(x), up(x))). Weights are MXFP4
  * host buffers; intermediate activations remain on device. No weight cache.
  * Returns 0 on failure; callers must accumulate y only after success. */
@@ -234,6 +273,63 @@ COLI_CUDA_DLLEXPORT int coli_cuda_matmul(ColiCudaTensor **tensor,
                      float *y, const float *x,
                      const void *weights, const float *scales,
                      int fmt, int S, int I, int O, int device, int gs);
+/* A resident fmt=1 tensor (int8 rows, one float scale a row) times activations the caller quantized to int8 with one
+ * scale a row (xq: S x I, sx: S): each dot exact in int32, then y[s][o] = ((float)dot * scale[o]) * sx[s] -- the
+ * CPU's matmul_q_idot, so the CPU's bits. 0: not done (another format, a size mismatch, a lost device). */
+COLI_CUDA_DLLEXPORT int coli_cuda_matmul_i8act(ColiCudaTensor *tensor, float *y, const signed char *xq,
+                     const float *sx, int S, int I, int O);
+/* The default a platform's measurements give a switch the environment leaves unset. The SYCL backend answers from
+ * its device profiles (coli_sycl_tuned_default: e.g. COLI_CUDA_MUX_BATCH 15 and COLI_TRUNK_PROBE 0 on a Data Center
+ * GPU Max) when every opened device gives the same value, and says so once a switch; before coli_cuda_init, with
+ * devices that disagree, under COLI_PLATFORM_DEFAULTS=0, and in the CUDA and HIP backends: `generic`. The caller
+ * reads the switch's own variable first: an explicit value always wins. */
+COLI_CUDA_DLLEXPORT int coli_cuda_tuned_default(const char *knob, int generic);
+
+/* A vision tower's attention (the Qwen family's, qwen38_vision.h): every row of qkv [n][3][heads][D]
+ * (q, k and v side by side, rotated already) attends to all n, softmax(q.k * scale) over v, into
+ * out [n][heads][D], float32. D 64, 72, 80, 96 or 128. 1 on success; 0 (out untouched) leaves it
+ * to the CPU. Optional in the DLL loader. */
+COLI_CUDA_DLLEXPORT int coli_cuda_vision_attention(int device, float *out, const float *qkv,
+                                                   int n, int heads, int D, float scale);
+
+/* Hy4-Flash's attention for S rows (hy4_flash.c), absorbed MLA with a learnable sink per head over
+ * chosen rows of a KV cache on the card. w_dev bf16 [H][Q+V][K]: per head Q rows taking the latent
+ * to q's nope part, then V rows taking the attended latent to the head's output. kv_dev f32
+ * [rows][K+R] ([latent | rope]); sinks_dev f32 [H]. The nw rows new_rows (host [nw][K+R]) are
+ * written to kv_dev rows new_slots first. q host [S][H][Q+R], RoPE applied; row s attends the
+ * kv_dev rows idx[offs[s] .. offs[s+1]), 1 to 4096 of them; ctx host [S][H][V]. 1, or 0 (ctx
+ * untouched) leaving it to the CPU, whose cache then no longer matches the card's. K up to 1024.
+ * Optional in the DLL loader. */
+COLI_CUDA_DLLEXPORT int coli_cuda_hy4_attention(int device, float *ctx, const float *q, int S,
+                                                const float *new_rows, const int *new_slots, int nw,
+                                                const int *idx, const int *offs, const void *w_dev,
+                                                float *kv_dev, const float *sinks_dev, int H, int Q, int R,
+                                                int V, int K, float scale);
+
+/* A vision tower's matrix (the Qwen family's, qwen38_vision.h): y [S][O] = x [S][I] w^T, w [O][I], all
+ * float32, the chain's tiled f32 GEMM (TF32 in three parts on sm_80 and later, f32's precision within a
+ * few units). w, x and y cross for the call and their device copies are freed after it. 1 on success;
+ * 0 (y untouched) leaves it to the CPU. Optional in the DLL loader. */
+COLI_CUDA_DLLEXPORT int coli_cuda_vision_linear(int device, float *y, const float *x, const float *w,
+                                                int S, int I, int O);
+
+/* One block of a Qwen vision tower (qwen38_vision.h's Q38VBlock): its LayerNorms (weight, bias), its
+ * attention's qkv [3H][H] and proj [H][H], its MLP's fc1 [inter][H] and fc2 [H][inter], each with its
+ * bias; float32 host arrays. */
+typedef struct ColiCudaVisBlock {
+    const float *norm1_w, *norm1_b, *norm2_w, *norm2_b;
+    const float *qkv_w, *qkv_b, *proj_w, *proj_b, *fc1_w, *fc1_b, *fc2_w, *fc2_b;
+} ColiCudaVisBlock;
+
+/* x [n][H] (H = heads * D) through `count` blocks on the card, as q38_vision_forward's loop:
+ * x += proj(attention(rope(qkv(LN1(x))))), x += fc2(GELU-tanh(fc1(LN2(x)))), the 2D RoPE from
+ * cos_t / sin_t [n][D], the attention coli_cuda_vision_attention's. x crosses once each way, each
+ * block's weights once (the next one's while this one computes); the copies are freed after the call.
+ * D as coli_cuda_vision_attention takes. 1 on success, x the blocks' output; 0 (x untouched) leaves
+ * them to the CPU. Optional in the DLL loader. */
+COLI_CUDA_DLLEXPORT int coli_cuda_vision_blocks(int device, float *x, int n, int heads, int D, int inter,
+                                                float eps, const float *cos_t, const float *sin_t,
+                                                const ColiCudaVisBlock *blocks, int count);
 
 /* Fused expert pipeline: y = down(silu(gate(x)) * up(x)).  All three tensors
  * must already be resident on one device.  Activations cross PCIe once in
@@ -253,8 +349,9 @@ COLI_CUDA_DLLEXPORT int coli_cuda_shared_mlp_w4a16(ColiCudaTensor *gate, ColiCud
  * consecutive [D] rows in call order. */
 /* Async issue/take split of the group call below (Inc.4): issue launches on the
  * device stream and returns; take syncs and returns the pinned result rows (valid
- * until the next issue on that device). Small totals only (<=8 rows); one
- * outstanding issue per device. */
+ * until the next issue on that device). Decode-scale totals only (<=32 rows, the
+ * same numeric family as coli_cuda_expert_group_pinned); one outstanding issue
+ * per device. */
 COLI_CUDA_DLLEXPORT int coli_cuda_expert_group_issue(ColiCudaTensor *const *gates,
                                ColiCudaTensor *const *ups,
                                ColiCudaTensor *const *downs,
@@ -299,12 +396,16 @@ COLI_CUDA_DLLEXPORT int coli_cuda_attention_project_ragged(ColiCudaTensor *kv_b,
         float *out,const float *q,const void *const *keys,
         const float *const *latent,const float *const *rope,
         const int *lengths,int S,int H,int Q,int R,int V,int K,int max_t,float attention_scale);
+COLI_CUDA_DLLEXPORT void coli_cuda_ragged_forget(ColiCudaTensor *kv_b,const void *key,int from_pos);
 
 COLI_CUDA_DLLEXPORT void coli_cuda_tensor_free(ColiCudaTensor *tensor);
 COLI_CUDA_DLLEXPORT size_t coli_cuda_tensor_bytes(const ColiCudaTensor *tensor);
 COLI_CUDA_DLLEXPORT size_t coli_cuda_alloc_footprint(size_t bytes);
 COLI_CUDA_DLLEXPORT size_t coli_cuda_tensor_vram(const ColiCudaTensor *tensor);
 COLI_CUDA_DLLEXPORT int coli_cuda_tensor_device(const ColiCudaTensor *tensor);
+/* a resident tensor's device copy, its scales and their group size: an engine's own table of routed experts for the
+ * dense chain's cc_moe (glm53_cuchain.h's MTP head). 1, or 0 for none */
+COLI_CUDA_DLLEXPORT int coli_cuda_tensor_dev(const ColiCudaTensor *tensor, const void **w, const float **sc, int *gs);
 
 /* Replace a resident tensor's contents without reallocating its device slot. */
 COLI_CUDA_DLLEXPORT int coli_cuda_tensor_update(ColiCudaTensor *tensor,
@@ -313,6 +414,12 @@ COLI_CUDA_DLLEXPORT int coli_cuda_tensor_update(ColiCudaTensor *tensor,
 /* ---- resident-pipeline primitives (Inc.0): device-pointer entry points ---- */
 COLI_CUDA_DLLEXPORT float *coli_cuda_pipe_scratch(int device,int slot,size_t bytes);
 COLI_CUDA_DLLEXPORT void *coli_cuda_pipe_alloc(int device,size_t bytes);
+/* Ledger (ledger_map.h; no effect without LEDGER_OUT): what the engine calls its next
+ * allocations on this thread -- kind "weight", "cache" or "buffer", a NULL name for the
+ * backend's own -- and the end of a decode step (writes the map, opens and closes
+ * COLI_LEDGER_WINDOW=<skip>:<take>). */
+COLI_CUDA_DLLEXPORT void coli_cuda_ledger_label(const char *kind,const char *name);
+COLI_CUDA_DLLEXPORT void coli_cuda_ledger_step(void);
 COLI_CUDA_DLLEXPORT void coli_cuda_pipe_free(int device,void *p);
 COLI_CUDA_DLLEXPORT int coli_cuda_pipe_upload(int device,void *dst,const void *src,size_t bytes);
 COLI_CUDA_DLLEXPORT int coli_cuda_pipe_download(int device,const void *src,void *dst,size_t bytes);

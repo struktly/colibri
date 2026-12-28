@@ -60,31 +60,10 @@ static void q36_mtp_expert_qw(QW *w, const int8_t *q, const float *sc,
         w->w = f;
     }
 }
-static int q36_mtp_load(Model *m) {
+/* A MoE head's router, its shared expert's gate and its routed experts, as the container keeps them */
+static void q36_mtp_load_experts(Model *m) {
     Cfg *c = &m->c; Q36Mtp *p = &g_q36_mtp;
-    int D = c->hidden, E = c->n_experts, I = c->inter, Ish = c->shared_inter;
-    if (!st_find(&m->S, "mtp.fc.weight")) return 0;
-    if (E <= 0 || E > 1024 || c->topk > 16 || Ish <= 0) {
-        fprintf(stderr, "[mtp] head requires a MoE model with shared expert\n"); return 0;
-    }
-    p->E = E; p->K = c->topk; p->I = I; p->ish = Ish;
-#define MN(field, name, n) p->field = load_norm_n(m, "mtp." name ".weight", n)
-    MN(enorm, "pre_fc_norm_embedding", D); MN(hnorm, "pre_fc_norm_hidden", D);
-    MN(head_norm, "norm", D); MN(L.in_ln, "layers.0.input_layernorm", D);
-    MN(L.post_ln, "layers.0.post_attention_layernorm", D);
-    MN(L.qn, "layers.0.self_attn.q_norm", c->head_dim);
-    MN(L.kn, "layers.0.self_attn.k_norm", c->k_head_dim);
-#undef MN
-#define MW(field, name, ni, no) load_tq(m, "mtp." name ".weight", ni, no, 1, "mtp", &p->field)
-    MW(eh, "fc", 2 * D, D);
-    MW(L.q, "layers.0.self_attn.q_proj", D, c->q_heads * c->q_head_dim);
-    MW(L.k, "layers.0.self_attn.k_proj", D, c->kv_heads * c->k_head_dim);
-    MW(L.v, "layers.0.self_attn.v_proj", D, c->kv_heads * c->v_head_dim);
-    MW(L.o, "layers.0.self_attn.o_proj", c->q_heads * c->head_dim, D);
-    MW(sh_g, "layers.0.mlp.shared_expert.gate_proj", D, Ish);
-    MW(sh_u, "layers.0.mlp.shared_expert.up_proj", D, Ish);
-    MW(sh_d, "layers.0.mlp.shared_expert.down_proj", Ish, D);
-#undef MW
+    int D = c->hidden, E = p->E, I = p->I;
     p->router = load_t_n(m, "mtp.layers.0.mlp.gate.weight", (int64_t)E * D);
     p->sh_gate = load_t_n(m, "mtp.layers.0.mlp.shared_expert_gate.weight", D);
     p->eg = calloc(E, sizeof(QW)); p->eu = calloc(E, sizeof(QW)); p->ed = calloc(E, sizeof(QW));
@@ -112,7 +91,45 @@ static int q36_mtp_load(Model *m) {
         q36_mtp_expert_qw(&p->ed[e], q+2*n, sc+2*ns, I, D, mixed ? g_expert_down_gs : g_expert_gs, packed);
         free(q); free(raw); free(sc);
     }
+}
+static int q36_mtp_load(Model *m) {
+    Cfg *c = &m->c; Q36Mtp *p = &g_q36_mtp;
+    int D = c->hidden, E = c->n_experts, I = c->inter, Ish = c->shared_inter;
+    if (!mt_has(m, "mtp.fc.weight")) return 0;
+    /* a dense model's head (Qwen3.8-27B): its layer's MLP, no router and no gate (the engine
+     * holds the model's own MLP the same way, a shared expert shared_inter wide) */
+    const int dense = E <= 0 && Ish > 0 && mt_has(m, "mtp.layers.0.mlp.gate_proj.weight");
+    if (!dense && (E <= 0 || E > 1024 || c->topk > 16 || Ish <= 0)) {
+        fprintf(stderr, "[mtp] head requires a MoE model with shared expert, or a dense model's MLP\n"); return 0;
+    }
+    if (dense) E = I = 0;
+    p->E = E; p->K = dense ? 0 : c->topk; p->I = I; p->ish = Ish;
+#define MN(field, name, n) p->field = load_norm_n(m, "mtp." name ".weight", n)
+    MN(enorm, "pre_fc_norm_embedding", D); MN(hnorm, "pre_fc_norm_hidden", D);
+    MN(head_norm, "norm", D); MN(L.in_ln, "layers.0.input_layernorm", D);
+    MN(L.post_ln, "layers.0.post_attention_layernorm", D);
+    MN(L.qn, "layers.0.self_attn.q_norm", c->head_dim);
+    MN(L.kn, "layers.0.self_attn.k_norm", c->k_head_dim);
+#undef MN
+#define MW(field, name, ni, no) load_tq(m, "mtp." name ".weight", ni, no, 1, "mtp", &p->field)
+    MW(eh, "fc", 2 * D, D);
+    MW(L.q, "layers.0.self_attn.q_proj", D, c->q_heads * c->q_head_dim);
+    MW(L.k, "layers.0.self_attn.k_proj", D, c->kv_heads * c->k_head_dim);
+    MW(L.v, "layers.0.self_attn.v_proj", D, c->kv_heads * c->v_head_dim);
+    MW(L.o, "layers.0.self_attn.o_proj", c->q_heads * c->head_dim, D);
+    if (dense) {
+        MW(sh_g, "layers.0.mlp.gate_proj", D, Ish);
+        MW(sh_u, "layers.0.mlp.up_proj", D, Ish);
+        MW(sh_d, "layers.0.mlp.down_proj", Ish, D);
+    } else {
+        MW(sh_g, "layers.0.mlp.shared_expert.gate_proj", D, Ish);
+        MW(sh_u, "layers.0.mlp.shared_expert.up_proj", D, Ish);
+        MW(sh_d, "layers.0.mlp.shared_expert.down_proj", Ish, D);
+    }
+#undef MW
+    if (!dense) q36_mtp_load_experts(m);
     const char *file = getenv("Q36_MTP_VOCAB_IDS");
+    if (file && *file && g_gguf) { fprintf(stderr, "Q36_MTP_VOCAB_IDS reads a safetensors lm_head, which a GGUF does not have\n"); exit(1); }
     if (file && *file) {
         FILE *f = fopen(file, "r");
         if (!f) { fprintf(stderr, "cannot read Q36_MTP_VOCAB_IDS %s\n", file); exit(1); }
@@ -201,7 +218,8 @@ static int q36_mtp_load(Model *m) {
         }
     }
     p->pend = falloc(D); p->on = 1;
-    fprintf(stderr, "[mtp] Qwen3.6 checkpoint head: %d experts\n", E);
+    if (dense) fprintf(stderr, "[mtp] the checkpoint's head: a dense MLP %d wide\n", Ish);
+    else fprintf(stderr, "[mtp] Qwen3.6 checkpoint head: %d experts\n", E);
     return 1;
 }
 
@@ -229,7 +247,9 @@ static int q36_mtp_kv(Model *m) {
         p->Vp = malloc(sizeof(void *) * (size_t)(c->n_layers + 1));
         if (!p->Kp || !p->Vp) { p->on = 0; return 0; }
     }
-    for (int i = 0; i < c->n_layers; i++) { p->Kp[i] = m->K[i]; p->Vp[i] = m->V[i]; }
+    /* the trunk's pointers, the CPU head's (a multiplexed step runs the device head with every
+     * conversation parked, the Model's own K and V unset) */
+    for (int i = 0; i < c->n_layers; i++) { p->Kp[i] = m->K ? m->K[i] : NULL; p->Vp[i] = m->V ? m->V[i] : NULL; }
     p->Kp[c->n_layers] = p->Kc; p->Vp[c->n_layers] = p->Vc;
     return 1;
 }
@@ -253,6 +273,14 @@ static void q36_mtp_route(float *l, int E, int K, int *idx, float *val) {
  * a prompt's rows grouped per expert, so its catch-up is a few batched matmuls */
 static void q36_mtp_moe(const float *x, int R, int D, float *out) {
     Q36Mtp *p = &g_q36_mtp; int E = p->E, K = p->K, I = p->I, Ish = p->ish;
+    if (!E) {   /* a dense model's head: its MLP, no router and no gate */
+        float *g = falloc((int64_t)R * Ish), *u = falloc((int64_t)R * Ish);
+        matmul_d(g, x, &p->sh_g, R, D, Ish); matmul_d(u, x, &p->sh_u, R, D, Ish);
+        for (int64_t i = 0; i < (int64_t)R * Ish; i++) g[i] = g[i] / (1.f + expf(-g[i])) * u[i];
+        matmul_d(out, g, &p->sh_d, R, Ish, D);
+        free(g); free(u);
+        return;
+    }
     int *idx = malloc(sizeof(int) * (size_t)R * K); float *val = falloc((int64_t)R * K), *lg = falloc((int64_t)R * E);
     /* the router's logits: every (row, expert) dot apart */
     #pragma omp parallel for schedule(static)
@@ -366,6 +394,7 @@ typedef struct {
     size_t o_en, o_hn, o_in, o_post, o_qn, o_kn, o_head;
 } Q36MtpGpu;
 static Q36MtpGpu g_q36_mg;
+static int g_q36_mtp_vkauto;   /* Q36_MTP unset beside the Vulkan chain: the head on its device or none (q36_mtp_rows) */
 
 static int q36_mg_res(VkcBuf **b, size_t floats, int kind) { return vkc_reserve(b, (floats ? floats : 1) * sizeof(float), kind); }
 static int q36_mg_init(Model *m) {
@@ -373,6 +402,7 @@ static int q36_mg_init(Model *m) {
     if (g->on) return 1;
     if (g->failed) return 0;
     const char *e = getenv("Q36_MTP_GPU");
+    /* a dense model's head (no experts, Qwen3.8-27B): its MLP is the shared expert's three matrices, as on CUDA */
     if ((e && *e == '0') || !g_vk_chain || !vkc_ready() || m->mpos || m->rope_delta) { g->failed = 1; return 0; }
     int D = c->hidden, E = p->E, K = p->K, I = p->I, Ish = p->ish, hd = c->head_dim, kvd = c->k_head_dim;
     /* the norms' weights, one arena */
@@ -389,7 +419,7 @@ static int q36_mg_init(Model *m) {
     /* every matrix on the device now, not at the first draft */
     int ok = vk_qw_tensor(&p->eh) && vk_qw_tensor(&p->L.q) && vk_qw_tensor(&p->L.k) && vk_qw_tensor(&p->L.v) &&
              vk_qw_tensor(&p->L.o) && vk_qw_tensor(&p->sh_g) && vk_qw_tensor(&p->sh_u) && vk_qw_tensor(&p->sh_d) &&
-             vk_qw_tensor(&g->rq) && vk_qw_tensor(&g->sq) && (p->nvoc ? vk_qw_tensor(&p->dvoc) : vk_qw_tensor(&m->lm_head));
+             (!E || (vk_qw_tensor(&g->rq) && vk_qw_tensor(&g->sq))) && (p->nvoc ? vk_qw_tensor(&p->dvoc) : vk_qw_tensor(&m->lm_head));
     for (int x = 0; ok && x < E; x++) ok = vk_qw_tensor(&p->eg[x]) && vk_qw_tensor(&p->eu[x]) && vk_qw_tensor(&p->ed[x]);
     ok = ok && q36_mg_res(&g->lg, E, VKC_DEV) && q36_mg_res(&g->lgd, E, VKC_DOWN) && q36_mg_res(&g->gs, Ish, VKC_DEV) &&
          q36_mg_res(&g->us, Ish, VKC_DEV) && q36_mg_res(&g->hs, Ish, VKC_DEV) && q36_mg_res(&g->sd, D, VKC_DEV) &&
@@ -430,6 +460,39 @@ static int q36_mg_bufs(Model *m, int R) {
            q36_mg_res(&g->k, r * KV * kvd, VKC_DEV) && q36_mg_res(&g->v, r * KV * kvd, VKC_DEV) &&
            q36_mg_res(&g->ctx, r * H * c->head_dim, VKC_DEV) && q36_mg_res(&g->tmp, r * D, VKC_DEV) &&
            q36_mg_res(&g->cs, r * (c->rotary_dim > 0 ? c->rotary_dim : 2), VKC_UP);
+}
+/* What the head puts on the device, its matrices and its KV cache at the context's length, and what the chain's KV
+ * mirrors still grow by to that length (q36c_mirror starts them at Q36C_KV_START positions) */
+static size_t q36_mg_need(Model *m) {
+    Q36Mtp *p = &g_q36_mtp; const Cfg *c = &m->c; size_t b = 0;
+    const int top = qwen36_max_ctx() > m->kv_cap ? qwen36_max_ctx() : m->kv_cap;
+    const Q36Chain *ch = (const Q36Chain *)m->vkchain;
+    const int held = ch && ch->cap > 0 ? ch->cap : 0;
+    int na = 0;
+    for (int i = 0; i < c->n_layers; i++) na += c->is_attn[i] != 0;
+    if (top > held)
+        b += (size_t)c->kv_heads * c->k_head_dim * 2 * (q36c_kvh_want() ? 2 : sizeof(float)) * na * (size_t)(top - held);
+    const QW *ws[] = {&p->eh, &p->L.q, &p->L.k, &p->L.v, &p->L.o, &p->sh_g, &p->sh_u, &p->sh_d};
+    for (size_t k = 0; k < sizeof ws / sizeof *ws; k++) {
+        const QW *w = ws[k];
+        b += w->gq ? (size_t)gq_row_bytes(w->gq_type, w->I) * w->O : w->q ? (size_t)w->I * w->O + (size_t)w->O * 4 :
+             w->h ? (size_t)w->I * w->O * 2 : (size_t)w->I * w->O * 4;
+    }
+    return b + (size_t)2 * c->kv_heads * top * c->k_head_dim * sizeof(float);
+}
+/* The head off the device again (Q36_MTP unset where it would crowd the chain): its matrices' device copies, not the
+ * trunk's lm_head it shares, and its buffers; the CPU's copies stay, unused */
+static void q36_mg_drop(Model *m) {
+    Q36MtpGpu *g = &g_q36_mg; Q36Mtp *p = &g_q36_mtp; (void)m;
+    QW *ws[] = {&p->eh, &p->L.q, &p->L.k, &p->L.v, &p->L.o, &p->sh_g, &p->sh_u, &p->sh_d, &g->rq, &g->sq};
+    for (size_t k = 0; k < sizeof ws / sizeof *ws; k++)
+        if (ws[k]->vk) { coli_vk_tensor_free((ColiVkTensor *)ws[k]->vk); ws[k]->vk = NULL; ws[k]->vk_imported = 0; }
+    VkcBuf **bs[] = {&g->prm, &g->emb, &g->hin, &g->cat, &g->x, &g->nrm, &g->q, &g->k, &g->v, &g->ctx, &g->tmp, &g->cs, &g->kc, &g->vc,
+                     &g->lg, &g->lgd, &g->gs, &g->us, &g->hs, &g->sd, &g->sg, &g->ge, &g->ue, &g->he, &g->ys, &g->wt, &g->rt,
+                     &g->fin, &g->hid, &g->outd, &g->dtab, &g->dix, &g->dhid, &g->pk, &g->pv};
+    if (vkc_ready()) vkc_finish();
+    for (size_t k = 0; k < sizeof bs / sizeof *bs; k++) { vkc_free(*bs[k]); *bs[k] = NULL; }
+    g->on = 0; g->failed = 1; g->cap = 0;
 }
 /* The first n rows of the head's device cache into a copy of their own (out), or back from
  * it: the server's parked conversation (qwen36.c, q36_park); out < 0 drops it. 1 when the
@@ -533,7 +596,7 @@ static int q36_mg_row(Model *m, int tok, const float *hid, int pos, float *logit
     int qo = H * qdim, half = c->rotary_dim / 2, gate_dim = qdim > hd ? qdim - hd : 0;
     int E = p->E, K = p->K, I = p->I, Ish = p->ish, V = p->nvoc ? p->nvoc : c->vocab;
     double t0 = now_s();
-    if (!q36_mg_dmoe(m) || !q36_mg_bufs(m, 1) || !vkc_begin()) return 0;
+    if ((E && !q36_mg_dmoe(m)) || !q36_mg_bufs(m, 1) || !vkc_begin()) return 0;
     VkcNorm qn = {H, hd, H, 0, qo, qdim, 0, qo, qdim, (int)g->o_qn, 0, VKC_NORM_ADD1, c->eps, 1.f};
     VkcRope qr = {H, H, 0, qo, qdim, half, 0, 2 * half};
     VkcAttn a = {1, H, KV, hd, pos, g->cap, 0, qo, qdim, hd, qo, qdim, gate_dim > 0, 0, H * hd, 0, 0, 1.f / sqrtf((float)hd), 0, 0};
@@ -546,13 +609,22 @@ static int q36_mg_row(Model *m, int tok, const float *hid, int pos, float *logit
              vkc_matmul(vk_qw_tensor(&p->L.o), g->ctx, 0, g->tmp, 0, 1) &&
              vkc_ew(g->x, g->x, g->tmp, NULL, NULL, &add) &&
              q36_mg_norm(g->x, 0, D, g->o_post, g->nrm, 0, D, 1, D, c->eps) &&
-             vkc_matmul(vk_qw_tensor(&g->rq), g->nrm, 0, g->lg, 0, 1) && vkc_copy(g->lgd, 0, g->lg, 0, E) &&
+             (!E || (vkc_matmul(vk_qw_tensor(&g->rq), g->nrm, 0, g->lg, 0, 1) && vkc_copy(g->lgd, 0, g->lg, 0, E))) &&
              vkc_matmul(vk_qw_tensor(&p->sh_g), g->nrm, 0, g->gs, 0, 1) &&
              vkc_matmul(vk_qw_tensor(&p->sh_u), g->nrm, 0, g->us, 0, 1) &&
              vkc_ew(g->hs, g->gs, g->us, NULL, NULL, &sw) &&
              vkc_matmul(vk_qw_tensor(&p->sh_d), g->hs, 0, g->sd, 0, 1) &&
-             vkc_matmul(vk_qw_tensor(&g->sq), g->nrm, 0, g->sg, 0, 1);
-    if (ok) {   /* one frame: routing, the routed experts and their rank-order sum, the head's end */
+             (!E || vkc_matmul(vk_qw_tensor(&g->sq), g->nrm, 0, g->sg, 0, 1));
+    /* prism.hadamard: the head (the trunk's rotated lm_head) reads the row rotated, into the Vulkan chain's hdx */
+    Q36Chain *hch = m->lm_head.hd ? (Q36Chain *)m->vkchain : NULL;
+    if (m->lm_head.hd && (!hch || !hch->hdx)) ok = 0;
+    VkcBuf *hin = hch ? hch->hdx : g->fin;
+    if (ok && !E) {   /* a dense model's head: the MLP's sum into the residual, then the head's end */
+        ok = vkc_ew(g->x, g->x, g->sd, NULL, NULL, &add) &&
+             q36_mg_norm(g->x, 0, D, g->o_head, g->fin, 0, D, 1, D, c->eps) && vkc_copy(g->hid, 0, g->fin, 0, D) &&
+             (!hch || q36c_hd_in(hch, &m->lm_head, g->fin, 0, 1)) &&
+             vkc_matmul(vk_qw_tensor(p->nvoc ? &p->dvoc : &m->lm_head), hin, 0, g->outd, 0, 1) && vkc_submit(1);
+    } else if (ok) {   /* one frame: routing, the routed experts and their rank-order sum, the head's end */
         VkcRoute rp = {.S = 1, .E = E, .K = K, .kind = 0, .l_row = E, .i_row = K, .w_row = K,
                        .n_group = 1, .topk_group = 1, .norm = 1, .temp = 1.f, .scale = 1.f};
         VkcMoe mp = {.S = 1, .K = K, .D = D, .I = I, .act = 0, .x_row = D, .i_row = K, .w_row = K, .y_row = D,
@@ -562,7 +634,8 @@ static int q36_mg_row(Model *m, int tok, const float *hid, int pos, float *logit
              vkc_moe(g->nrm, g->dix, g->wt, g->dtab, g->dhid, g->rt, &mp) &&
              vkc_ew(g->x, g->x, g->rt, g->sd, g->sg, &cb1) &&
              q36_mg_norm(g->x, 0, D, g->o_head, g->fin, 0, D, 1, D, c->eps) && vkc_copy(g->hid, 0, g->fin, 0, D) &&
-             vkc_matmul(vk_qw_tensor(p->nvoc ? &p->dvoc : &m->lm_head), g->fin, 0, g->outd, 0, 1) && vkc_submit(1);
+             (!hch || q36c_hd_in(hch, &m->lm_head, g->fin, 0, 1)) &&
+             vkc_matmul(vk_qw_tensor(p->nvoc ? &p->dvoc : &m->lm_head), hin, 0, g->outd, 0, 1) && vkc_submit(1);
     }
     if (!ok) return 0;
     if (p->vid) {   /* the listed ids' scores, every other id out */
@@ -608,6 +681,19 @@ static void q36_mtp_rows(Model *m, const int *tok, const float *hid, int R, int 
     if (!q36_mtp_kv(m)) return;
     pos0--; /* pair h_p/token_{p+1} occupies head cache row p; no dummy row */
 #ifdef COLI_VULKAN
+    if (g_q36_mtp_vkauto && !g_q36_mg.on && !g_q36_mg.failed) {
+        /* Q36_MTP unset beside the Vulkan chain: the head on its device, with a GiB to spare for the chain's longer
+         * prompts, or none (on the CPU it would slow the decode, and pressed for memory a frame of it failed in the
+         * first answer: Qwen3.8-27B UD-IQ2_XXS on 12 GB, 2.1 tok/s) */
+        const size_t need = q36_mg_need(m) + ((size_t)1 << 30), avail = vkc_dev_avail();
+        if (avail < need || (g_q36c_fit_on && g_q36c_fit.n < m->c.n_layers) || !q36_mg_init(m) || !q36_mg_bufs(m, 4)) {
+            if (g_q36_mg.on) q36_mg_drop(m);
+            g_q36_mg.failed = 1; p->on = 0;
+            fprintf(stderr, "[mtp] the checkpoint's MTP head stays off: the Vulkan device has %.2f GiB beside the model, it "
+                            "wants %.2f (Q36_MTP=1 runs it anyway)\n", avail / 1073741824.0, need / 1073741824.0);
+            return;
+        }
+    }
     if (q36_mg_init(m)) {   /* the head on the device; hid NULL: its own state of the row before */
         if (!logits ? q36_mg_kv_rows(m, tok, hid, R, pos0) : R == 1 && q36_mg_row(m, tok[0], hid, pos0, logits)) return;
         fprintf(stderr, "[mtp] the head's device frames failed: it stays off\n");
@@ -617,11 +703,11 @@ static void q36_mtp_rows(Model *m, const int *tok, const float *hid, int R, int 
 #ifdef COLI_CUDA
     if (q36_mc_init(m)) {   /* the head on the CUDA chain's device; hid NULL: its own state of the row before */
         if (!logits ? q36_mc_kv_rows(m, tok, hid, R, pos0) : R == 1 && q36_mc_row(m, tok[0], hid, pos0, logits)) return;
-        fprintf(stderr, "[mtp] the head's CUDA frames failed: it stays off\n");
+        fprintf(stderr, "[mtp] the head's " COLI_GPU_W " frames failed: it stays off\n");
         p->on = 0; return;
     }
     if (q36_cuda_tier_drafts(m)) {   /* beside the CUDA chain the CPU's head costs about half a decode step a draft */
-        fprintf(stderr, "[mtp] the head is not on the CUDA chain's device (Q36_MTP_GPU=0 or it did not fit): it stays off\n");
+        fprintf(stderr, "[mtp] the head is not on the " COLI_GPU_W " chain's device (Q36_MTP_GPU=0 or it did not fit): it stays off\n");
         p->on = 0; return;
     }
 #endif
@@ -653,7 +739,7 @@ static void q36_mtp_rows(Model *m, const int *tok, const float *hid, int R, int 
             for (int i = 0; i < c->vocab; i++) logits[i] = -INFINITY;
             for (int j = 0; j < p->nvoc; j++) logits[p->vid[j]] = scores[j];
             free(scores);
-        } else if (p->voc) {
+        } else if (p->voc && p->voc->list_n > 0) {
             const int *ids = p->voc->list; int n = p->voc->list_n;
             float *scores = falloc(n);
             q36_mtp_lm_rows(m, last, ids, n, scores);
@@ -674,18 +760,22 @@ static void q36_mtp_rows(Model *m, const int *tok, const float *hid, int R, int 
 /* After a forward fed ids[0..S) at pos_base with its residual rows res[S] (normalized here):
  * the head reads the rows it completes and keeps the last one pending. A forward that
  * starts behind the head (a verify's rejected rows undone) continues from the forward
- * before's row there; one that leaves a gap stops the head until the next prompt. */
-static void q36_mtp_feed_rows(Model *m, const int *ids, int S, int pos_base, const float *hid);
+ * before's row there; one that leaves a gap stops the head until the next prompt.
+ * A prompt's rows go to the head Q36_MTP_FEED_ROWS at a time and the forward keeps its last
+ * Q36_MTP_FEED_ROWS rows: the head's buffers (the host's, and q36_mc_bufs' on the card) held the
+ * whole prompt, 220 KiB a row on Qwen3.8-27B's card (93K tokens: 21 GB; every later verify's
+ * copies refused). A later forward that starts further back than that waits as after a gap. */
+#define Q36_MTP_FEED_ROWS 4096
+static void q36_mtp_feed_in(Model *m, const int *ids, int S, int pos_base, const float *rows, int normed);
 static void q36_mtp_feed(Model *m, const int *ids, int S, int pos_base, const float *res) {
-    Q36Mtp *p = &g_q36_mtp; int D = m->c.hidden;
-    if (!p->on || S < 1 || !q36_mtp_kv(m)) return;
-    float *hid = falloc((int64_t)S * D);   /* h_p: the model's output, after its final norm */
-    #pragma omp parallel for schedule(static) if(S > 8)
-    for (int s = 0; s < S; s++) rmsnorm_row(hid + (int64_t)s * D, res + (int64_t)s * D, m->final_norm, D, m->c.eps);
-    q36_mtp_feed_rows(m, ids, S, pos_base, hid);
-    free(hid);
+    if (!g_q36_mtp.on || S < 1 || !q36_mtp_kv(m)) return;
+    q36_mtp_feed_in(m, ids, S, pos_base, res, 0);
 }
 static void q36_mtp_feed_rows(Model *m, const int *ids, int S, int pos_base, const float *hid) {
+    q36_mtp_feed_in(m, ids, S, pos_base, hid, 1);
+}
+/* rows: the forward's residuals (normed 0: the final norm here, a chunk at a time) or h_p (1) */
+static void q36_mtp_feed_in(Model *m, const int *ids, int S, int pos_base, const float *rows, int normed) {
     Q36Mtp *p = &g_q36_mtp; int D = m->c.hidden;
     if (pos_base == 0) { p->len = 0; p->has_pend = 0; p->done_pos = -1; }
     else {
@@ -703,14 +793,28 @@ static void q36_mtp_feed_rows(Model *m, const int *ids, int S, int pos_base, con
         }
     }
     p->done_pos = -1;
-    if (pos_base == 0 || p->has_pend) {
-        if (S > 1) q36_mtp_rows(m, ids + 1, hid, S - 1, pos_base + 1, NULL, NULL);
-        memcpy(p->pend, hid + (int64_t)(S - 1) * D, sizeof(float) * D);
+    const int feed = pos_base == 0 || p->has_pend, C = S < Q36_MTP_FEED_ROWS ? S : Q36_MTP_FEED_ROWS;
+    if (C > p->last_cap) { free(p->last); p->last = falloc((int64_t)C * D); p->last_cap = C; }
+    float *buf = normed ? NULL : falloc((int64_t)C * D);   /* h_p: the model's output, after its final norm */
+    for (int s0 = 0; s0 < S; s0 += C) {
+        const int n = S - s0 < C ? S - s0 : C;
+        const float *h = rows + (int64_t)s0 * D;
+        if (!normed) {
+            #pragma omp parallel for schedule(static) if(n > 8)
+            for (int s = 0; s < n; s++) rmsnorm_row(buf + (int64_t)s * D, h + (int64_t)s * D, m->final_norm, D, m->c.eps);
+            h = buf;
+        }
+        const int pairs = s0 + n < S ? n : n - 1;   /* each row with the token after it; the last waits (pend) */
+        if (feed && pairs > 0 && p->on) q36_mtp_rows(m, ids + 1 + s0, h, pairs, pos_base + 1 + s0, NULL, NULL);
+        const int k0 = S - C > s0 ? S - C - s0 : 0;   /* this chunk's rows among the forward's last C */
+        if (k0 < n) memcpy(p->last + (int64_t)(s0 + k0 - (S - C)) * D, h + (int64_t)k0 * D, sizeof(float) * (size_t)(n - k0) * D);
+    }
+    free(buf);
+    if (feed) {
+        memcpy(p->pend, p->last + (int64_t)(C - 1) * D, sizeof(float) * D);
         p->len = pos_base + S - 1; p->has_pend = 1;
     }
-    if (S > p->last_cap) { free(p->last); p->last = falloc((int64_t)S * D); p->last_cap = S; }
-    memcpy(p->last, hid, sizeof(float) * (size_t)S * D);
-    p->last_base = pos_base; p->last_n = S;
+    p->last_base = pos_base + S - C; p->last_n = C;
 }
 
 /* Whether the head can draft for a token about to be fed at pos */
@@ -731,9 +835,18 @@ static void q36_mtp_pend_at(Model *m, int pos) {
 }
 /* The head's draft for the token after `tok` (about to be fed at pos): its row at pos;
  * `hidden` (D floats, may be NULL) gets the row's state for a deeper draft */
+static float *q36_mtp_scratch(float **buf, int *cap, int need) {
+    if (need > *cap) {
+        float *nb = (float *)realloc(*buf, (size_t)need * sizeof(float));
+        if (!nb) { fprintf(stderr, "[mtp] scratch OOM (%d floats)\n", need); exit(1); }
+        *buf = nb; *cap = need;
+    }
+    return *buf;
+}
 static int q36_mtp_draft(Model *m, int tok, int pos, float *hidden) {
     Q36Mtp *p = &g_q36_mtp; int V = m->c.vocab;
-    float *lg = falloc(V);
+    static float *lg_buf; static int lg_cap;
+    float *lg = q36_mtp_scratch(&lg_buf, &lg_cap, V);
     q36_mtp_pend_at(m, pos);
     q36_mtp_rows(m, &tok, p->pend, 1, pos, lg, hidden);
     const char *dump = getenv("Q36_MTP_DUMP");
@@ -753,7 +866,6 @@ static int q36_mtp_draft(Model *m, int tok, int pos, float *hidden) {
         for (int i = 0; i < V; i++) if (lg[i] - mx > -20.f) z += expf(lg[i] - mx);
         p->last_p = z > 0 ? (float)(1.0 / z) : 0.f;
     }
-    free(lg);
     return best;
 }
 
@@ -762,7 +874,9 @@ static int q36_mtp_draft(Model *m, int tok, int pos, float *hidden) {
  * fed row the verify's standing rows bring overwrites it. */
 static int q36_mtp_draft_more(Model *m, float *hidden, int tok, int pos) {
     Q36Mtp *p = &g_q36_mtp; int V = m->c.vocab;
-    float *lg = falloc(V), *h = falloc(m->c.hidden);
+    static float *lg_buf, *h_buf; static int lg_cap, h_cap;
+    float *lg = q36_mtp_scratch(&lg_buf, &lg_cap, V);
+    float *h = q36_mtp_scratch(&h_buf, &h_cap, m->c.hidden);
     memcpy(h, hidden, sizeof(float) * (size_t)m->c.hidden);
 #ifdef COLI_VULKAN
     if (g_q36_mg.on) q36_mtp_rows(m, &tok, NULL, 1, pos, lg, NULL);   /* the state before stays on the device */
@@ -783,21 +897,33 @@ static int q36_mtp_draft_more(Model *m, float *hidden, int tok, int pos) {
         for (int i = 0; i < V; i++) if (lg[i] - mx > -20.f) z += expf(lg[i] - mx);
         p->last_p = z > 0 ? (float)(1.0 / z) : 0.f;
     }
-    free(lg); free(h);
     return best;
 }
 
-/* Q36_MTP=1: the head, after the model and the device are up */
+/* Q36_MTP=1: the head, after the model and the device are up. Unset, the head drafts by itself for a dense model
+ * whose checkpoint has one (Qwen3.8-27B's GGUFs, Ternary-Bonsai-2.5-27B), where its drafts run on the device or the
+ * decode is the CPU's: the CUDA chain 20.7 -> 45 tok/s, a Ryzen 7 PRO 8700GE 3.3-3.6 -> 5.3-7.8 (three drafts).
+ * Beside the Vulkan chain only where the head runs on its device and leaves the chain's KV mirrors their room at the
+ * context's length, decided at its first draft (q36_mtp_rows): on the CPU there it would slow the decode (21 -> 13
+ * tok/s). Not where nothing drafts (below). Q36_MTP=0 keeps it off. */
+static int q36_mtp_auto(Model *m) {
+    const char *path = getenv("Q36_MTP");
+    return (!path || !*path) && m->c.n_experts <= 0 && mt_has(m, "mtp.fc.weight");
+}
 static void q36_mtp_attach(Model *m) {
     const char *path = getenv("Q36_MTP");
-    if (!path || strcmp(path, "1") || g_q36_mtp.on) return;
+    const int autod = q36_mtp_auto(m);
+    if (g_q36_mtp.on || (!autod && (!path || strcmp(path, "1")))) return;
+    if (autod && !getenv("Q36_MTP_DRAFTS")) setenv("Q36_MTP_DRAFTS", "3", 1);   /* three drafts a verify: the measured best */
+    if (autod) path = "auto";
     /* where a verify would not reproduce plain decoding there are no drafts (q36_spec_begin):
      * a head there would only be fed, every row brought back from the chain for nothing.
      * Under the CUDA chain with the whole tier there are, and the head runs on its device
      * (qwen36_mtp_cuda.h). */
     if ((qt_ready() || m->dn_dev) && !q36_cuda_tier_drafts(m)) {
-        fprintf(stderr, "[mtp] Q36_MTP=1: the head stays off under a CUDA tier holding part of the experts, "
-                        "where there are no speculative steps\n");
+        if (!autod)
+            fprintf(stderr, "[mtp] Q36_MTP=1: the head stays off under a " COLI_GPU_W " tier holding part of the experts, "
+                            "where there are no speculative steps\n");
         return;
     }
     if (g_cache_route || qq_active()) {
@@ -805,7 +931,19 @@ static void q36_mtp_attach(Model *m) {
                 g_cache_route ? "CACHE_ROUTE" : "a qpack container");
         return;
     }
+    if (QWEN_GRAPH(m)) {   /* the graph drafts with its own head (qwen36_graph_mtp_load in qwen36.c) */
+        fprintf(stderr, "[mtp] Q36_MTP=1: the Metal graph drafts with its own MTP head, on when the container has "
+                        "one (QWEN36_MTP=0 turns it off)\n");
+        return;
+    }
     if (!q36_mtp_load(m)) { fprintf(stderr, "[mtp] Q36_MTP=%s: the head stays off\n", path); return; }
+#ifdef COLI_VULKAN
+    /* beside the Vulkan chain the head decides at its first draft (q36_mtp_rows): the chain's weights, KV mirrors and
+     * scratch are on the device by then, and what they leave says whether the head fits beside them */
+    g_q36_mtp_vkauto = autod && g_vk_chain;
+#endif
+    if (autod) fprintf(stderr, "[mtp] the checkpoint's MTP head drafts, %s drafts a verify (Q36_MTP=0 turns it off)\n",
+                       getenv("Q36_MTP_DRAFTS"));
 }
 /* A request starts: its prompt joins the list and counts, but the tokens serve kept from the
  * last request (counted then) do not count again. draft_vocab_begin rebuilds the list. */
