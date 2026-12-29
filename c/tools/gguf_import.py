@@ -1724,6 +1724,19 @@ def dspark_candidates(src):
     return sorted(found, key=rank)
 
 
+def dspark_noise(meta, head):
+    # Some V4.1 exports put the noise ID only in the draft tokenizer.
+    noise = meta.get("deepseek41.dspark.noise_token_id")
+    mask = head.get("tokenizer.ggml.mask_token_id")
+    if noise is not None:
+        return noise if mask is None or noise == mask else None
+    tokens = meta.get("tokenizer.ggml.tokens")
+    if (type(mask) is int and tokens and 0 <= mask < len(tokens)
+            and tokens == head.get("tokenizer.ggml.tokens")):
+        return mask
+    return None
+
+
 def dspark_head(path, meta):
     """(the text_config keys of DeepSeek V4.1's DSpark head, '') when path is one for this
     deepseek41 model (arch dflash: its stages as blk.<s>, its own tensors beside them), else
@@ -1750,8 +1763,9 @@ def dspark_head(path, meta):
         if q + "dspark.target_layers" in meta and targets != [int(x) for x in meta[q + "dspark.target_layers"]]:
             return None, "its target layers are not the model's"
         stages = int(hm.get(p + "block_count", 0))
-        if stages < 1 or not targets or (q + "dspark.noise_token_id") not in meta:
-            return None, "no stages, no target layers, or the model has no dspark.noise_token_id"
+        noise = dspark_noise(meta, hm)
+        if stages < 1 or not targets or noise is None:
+            return None, "no stages, no target layers, or no matching DSpark noise token"
         need = ["fc.weight", "enc.output_norm.weight", "output_norm.weight", "conf_proj.weight",
                 "markov_w1.weight", "markov_w2.weight"] + [f"blk.{s}.ffn_gate_exps.weight" for s in range(stages)]
         if any(n not in t for n in need):
@@ -1762,7 +1776,7 @@ def dspark_head(path, meta):
         if q + "dspark.markov_rank" in meta and rank != int(meta[q + "dspark.markov_rank"]):
             return None, f"a Markov rank of {rank}, the model's {meta[q + 'dspark.markov_rank']}"
         return {"n_mtp_layers": stages, "dspark_block_size": int(hm[p + "block_size"]),
-                "dspark_noise_token_id": int(meta[q + "dspark.noise_token_id"]),
+                "dspark_noise_token_id": int(noise),
                 "dspark_target_layer_ids": targets, "dspark_markov_rank": rank,
                 "dspark_n_routed_experts": int(hm[p + "expert_count"]),
                 "dspark_n_activated_experts": int(hm[p + "expert_used_count"])}, ""

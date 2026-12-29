@@ -39,6 +39,7 @@
  * vendor's own forward runs on tilelang GPU kernels and cannot be an oracle here.
  */
 #define _GNU_SOURCE
+#include "v41_stream_policy.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -4200,14 +4201,16 @@ typedef struct {
     int have[V41_MAX_LAYERS], guess[V41_MAX_LAYERS][MOE_TOPK_MAX];
     uint8_t held[V41_MAX_LAYERS][MOE_TOPK_MAX];
     int fetched[V41_MAX_LAYERS][MOE_TOPK_MAX], n_fetched[V41_MAX_LAYERS];
+    V41History history[V41_MAX_LAYERS][MOE_TOPK_MAX];
     uint32_t hit[MOE_TOPK_MAX], tried[MOE_TOPK_MAX];
 } Prefetch;
 static Prefetch g_pf = { .mx = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
-static int g_pf_on = -1, g_pf_min;
+static int g_pf_on = -1, g_pf_min, g_pf_fixed;
 static int prefetch_on(void) {
     if (g_pf_on < 0) {
         const char *e = getenv("V41_PREFETCH"), *mn = getenv("V41_PREFETCH_MIN");
         g_pf_on = !e || !*e || *e != '0';
+        g_pf_fixed = mn && *mn;
         g_pf_min = mn && *mn ? atoi(mn) : V41_PREFETCH_MIN_DEFAULT;
     }
     return g_pf_on;
@@ -4240,7 +4243,9 @@ static int prefetch_held(Model *m, int layer, int e) {
     return 0;
 }
 /* Until a rank has a few dozen guesses behind it, it is read. */
-static int prefetch_rank_ok(int r) {
+static int prefetch_rank_ok(int layer, int r) {
+    if (!g_pf_fixed)
+        return v41_predict(g_pf.history[layer][r], g_pf.hit[r], g_pf.tried[r], g_pf_min);
     if (g_pf_min <= 0 || g_pf.tried[r] < 64) return 1;
     return (uint64_t)g_pf.hit[r] * 100 >= (uint64_t)g_pf_min * g_pf.tried[r];
 }
@@ -4273,7 +4278,7 @@ static void prefetch_after_reads(Model *m, const char *kind, int layer, const fl
     if (cache->cap < c->n_activated + 1) return;   /* the step's own experts need every slot */
     int want[MOE_TOPK_MAX], n = 0;
     for (int k = 0; k < c->n_activated; k++)
-        if (!g_pf.held[next][k] && prefetch_rank_ok(k)) want[n++] = g_pf.guess[next][k];
+        if (!g_pf.held[next][k] && prefetch_rank_ok(next, k)) want[n++] = g_pf.guess[next][k];
     g_pf.guessed += (uint64_t)n;
     if (n > cache->cap - 1) n = cache->cap - 1;
     if (!n) return;
@@ -4308,6 +4313,7 @@ static void prefetch_score(int layer, const int *chosen, int topk) {
         if (g_pf.held[layer][r]) continue;
         int hit = 0;
         for (int k = 0; k < topk; k++) if (chosen[k] == g_pf.guess[layer][r]) { hit = 1; break; }
+        v41_observe(&g_pf.history[layer][r], hit);
         if (++g_pf.tried[r] >= V41_PREFETCH_WINDOW) { g_pf.tried[r] /= 2; g_pf.hit[r] /= 2; }
         g_pf.hit[r] += (uint32_t)hit;
     }
@@ -7569,6 +7575,12 @@ static void vk_tier_start(Model *m, const char *snap, int cap) {
         if (floor_slots > cap) floor_slots = cap;
         if (floor_slots < c->n_activated) floor_slots = c->n_activated;
     }
+    size_t draft_reserve = 0;
+    if (m->spec.active) {
+        for (int part = 0; part < V41_EXPERT_TENSORS; part++)
+            draft_reserve += ((size_t)stage_part_bytes(m, part) + ST_DIRECT_ALIGN)
+                           * (size_t)m->ecap * (size_t)c->n_mtp;
+    }
     g_v41_cache_floor = floor_slots;
     VktConfig vc = {.engine = "deepseek_v41", .layers = c->n_layers, .experts = c->n_routed,
                     .hidden = c->dim, .inter = c->moe_inter, .topk = c->n_activated,
@@ -7578,7 +7590,7 @@ static void vk_tier_start(Model *m, const char *snap, int cap) {
                     .max_rows = MOE_ROW_CHUNK * c->n_activated,
                     .ram_reserve = expert * (size_t)cap * (size_t)c->n_layers,
                     .ram_floor = expert * (size_t)floor_slots * (size_t)c->n_layers, .ram_given = vk_ram_given,
-                    .ram_later = v41_state_later(m) + v41_ps_plan(),
+                    .ram_later = draft_reserve + v41_state_later(m) + v41_ps_plan(),
                     .dense_bytes = v41_tier_dense_bytes(m), .chain_bytes = v41_tier_chain_bytes(m), .in_ram = vk_in_ram, .ram_ctx = m,
                     .load = vk_load, .release = vk_unhold, .load_ctx = m, .load_batch = vk_load_batch};
     rt_init("deepseek_v41", c->n_layers, c->n_routed);
