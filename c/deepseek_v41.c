@@ -2089,12 +2089,16 @@ static int v41_tier_layer(const Model *m, const char *kind, int layer) {
 }
 /* The slot a full cache gives up: the least recently used, and before it the least
  * recently used of those whose expert the Vulkan tier holds (vkt_ram_first). */
-static int v41_victim(const Model *m, const LCache *cache, const char *kind, int layer) {
+static int v41_victim_except(const Model *m, const LCache *cache, const char *kind, int layer,
+                             const int *keep, int n_keep, uint64_t before) {
     const int tl = v41_tier_layer(m, kind, layer);
     for (;;) {   /* a slot the tier's uploader reads (pin) is skipped; all of them so: one is released when its copy lands */
         int oldest = -1, dev = -1;
         for (int i = 0; i < cache->n; i++) {
             if (__atomic_load_n(&cache->slot[i].pin, __ATOMIC_ACQUIRE)) continue;
+            /* A miss can precede a hit in the same batch. Neither that hit nor
+             * a reservation already made for this batch is an eviction candidate. */
+            if (cache->slot[i].used > before || v41_selected(cache->slot[i].eid, keep, n_keep)) continue;
             if (oldest < 0 || cache->slot[i].used < cache->slot[oldest].used) oldest = i;
             if (cache->slot[i].eid >= 0 && XT(ram_first)(tl, cache->slot[i].eid) &&
                 (dev < 0 || cache->slot[i].used < cache->slot[dev].used)) dev = i;
@@ -2103,6 +2107,9 @@ static int v41_victim(const Model *m, const LCache *cache, const char *kind, int
         if (oldest >= 0) return oldest;
         sched_yield();
     }
+}
+static int v41_victim(const Model *m, const LCache *cache, const char *kind, int layer) {
+    return v41_victim_except(m, cache, kind, layer, NULL, 0, UINT64_MAX);
 }
 /* the tier's uploader done with a slot's bytes (vkt_note_ref) */
 static void slot_unpin(void *p) { __atomic_fetch_sub(&((Slot *)p)->pin, 1, __ATOMIC_RELEASE); }
@@ -2150,6 +2157,7 @@ static void expert_slots_at(Model *m, LCache *cache, const char *kind, int layer
                             const int *chosen, int topk, Slot **out) {
     int miss_eid[64];
     Slot *miss_slot[64];
+    const uint64_t before = m->clock;
     int misses = 0;
     for (int k = 0; k < topk; k++) {
         int eid = chosen[k];
@@ -2168,7 +2176,7 @@ static void expert_slots_at(Model *m, LCache *cache, const char *kind, int layer
         if (cache->n < cache->cap) {
             victim = &cache->slot[cache->n++];
         } else {
-            victim = &cache->slot[v41_victim(m, cache, kind, layer)];
+            victim = &cache->slot[v41_victim_except(m, cache, kind, layer, chosen, topk, before)];
         }
         victim->used = ++m->clock;
         victim->eid = -1;                  /* not this expert yet: the read is still pending */
@@ -4208,12 +4216,16 @@ typedef struct {
     uint32_t hit[MOE_TOPK_MAX], tried[MOE_TOPK_MAX];
 } Prefetch;
 static Prefetch g_pf = { .mx = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER };
-static int g_pf_on = -1, g_pf_min, g_pf_fixed;
+static int g_pf_on = -1, g_pf_min, g_pf_fixed, g_pf_bounded;
 static int prefetch_on(void) {
     if (g_pf_on < 0) {
         const char *e = getenv("V41_PREFETCH"), *mn = getenv("V41_PREFETCH_MIN");
         g_pf_on = !e || !*e || *e != '0';
         g_pf_fixed = mn && *mn;
+#ifdef COLI_VULKAN
+        g_pf_bounded = !g_pf_fixed && g_vk_ready && !xt_cuda() && coli_vk_device_shares_ram() &&
+                       v41_uma_target_ok("deepseek_v41", coli_vk_device_name());
+#endif
         g_pf_min = mn && *mn ? atoi(mn) : V41_PREFETCH_MIN_DEFAULT;
     }
     return g_pf_on;
@@ -4283,13 +4295,16 @@ static void prefetch_after_reads(Model *m, const char *kind, int layer, const fl
     for (int k = 0; k < c->n_activated; k++)
         if (!g_pf.held[next][k] && prefetch_rank_ok(next, k)) want[n++] = g_pf.guess[next][k];
     g_pf.guessed += (uint64_t)n;
+    if (g_pf_bounded) n = v41_prefetch_count(n, cache->cap, c->n_activated);
     if (n > cache->cap - 1) n = cache->cap - 1;
     if (!n) return;
     prefetch_wait();
+    const uint64_t before = m->clock;
     Slot *slot[MOE_TOPK_MAX];
     for (int i = 0; i < n; i++) {   /* reserved as expert_slots_at reserves a miss */
         Slot *victim = cache->n < cache->cap ? &cache->slot[cache->n++]
-                                              : &cache->slot[v41_victim(m, cache, "layers", next)];
+                                              : &cache->slot[v41_victim_except(m, cache, "layers", next,
+                                                                              g_pf.guess[next], c->n_activated, before)];
         victim->used = ++m->clock;
         victim->eid = -1;
         slot[i] = victim;
@@ -4310,7 +4325,7 @@ static void prefetch_after_reads(Model *m, const char *kind, int layer, const fl
     pthread_mutex_unlock(&g_pf.mx);
 }
 /* once layer L+1 routes: score each rank of its guess, and count the reads it used */
-static void prefetch_score(int layer, const int *chosen, int topk) {
+static void prefetch_score(LCache *cache, int layer, const int *chosen, int topk) {
     if (layer >= V41_MAX_LAYERS || !g_pf.have[layer]) return;
     for (int r = 0; r < topk; r++) {
         if (g_pf.held[layer][r]) continue;
@@ -4320,8 +4335,16 @@ static void prefetch_score(int layer, const int *chosen, int topk) {
         if (++g_pf.tried[r] >= V41_PREFETCH_WINDOW) { g_pf.tried[r] /= 2; g_pf.hit[r] /= 2; }
         g_pf.hit[r] += (uint32_t)hit;
     }
-    for (int i = 0; i < g_pf.n_fetched[layer]; i++)
-        for (int k = 0; k < topk; k++) if (chosen[k] == g_pf.fetched[layer][i]) { g_pf.used++; break; }
+    for (int i = 0; i < g_pf.n_fetched[layer]; i++) {
+        int eid = g_pf.fetched[layer][i];
+        if (v41_selected(eid, chosen, topk)) g_pf.used++;
+        else if (g_pf_bounded) {
+            /* The reader has joined. A wrong prediction stays usable until
+             * evicted, but loses to every demand hit in the LRU. */
+            for (int j = 0; j < cache->n; j++)
+                if (cache->slot[j].eid == eid) cache->slot[j].used = 0;
+        }
+    }
     g_pf.have[layer] = 0;
     g_pf.n_fetched[layer] = 0;
 }
@@ -4370,7 +4393,7 @@ static void moe_run_at(Model *m, Layer *l, LCache *cache, const char *kind, int 
             moe_gate(m, l, E, topk, scores + (size_t)r * E,
                      chosen + r * topk, weights + r * topk);
         free(scores);
-        if (g_pf_on == 1 && n == 1 && !strcmp(kind, "layers")) prefetch_score(layer, chosen, topk);
+        if (g_pf_on == 1 && n == 1 && !strcmp(kind, "layers")) prefetch_score(cache, layer, chosen, topk);
         PH_MARK(PH_GATE);
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
         if (XT(ready)() && v41_tier_layer(m, kind, layer) < XT(layers)()) {   /* the backbone, a stage the tier took */

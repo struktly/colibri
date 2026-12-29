@@ -2,6 +2,14 @@
 #include <assert.h>
 
 int main(void) {
+    const int chosen[] = {7, 3, 5, 2, 1, 0};
+    assert(v41_selected(0, chosen, 6));
+    assert(!v41_selected(-1, chosen, 6));
+    assert(!v41_selected(7, NULL, 0));
+    assert(v41_prefetch_count(6, 8, 6) == 2);
+    assert(v41_prefetch_count(6, 6, 6) == 0);
+    assert(v41_prefetch_count(1, 8, 6) == 1);
+    assert(v41_prefetch_count(6, 16, 6) == 6);
     V41History cold = {0}, hot = {0};
     assert(v41_predict(cold, 0, 0, 40));
     for (int i = 0; i < 128; i++) {

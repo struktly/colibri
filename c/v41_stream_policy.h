@@ -19,6 +19,18 @@ static inline int v41_predict(V41History h, uint32_t hits, uint32_t samples, int
     return 100 * expected >= minimum * (h.samples + prior);
 }
 
+/* A speculative batch can use the slack above one full routing step.
+ * Keep the best-ranked guesses first. */
+static inline int v41_prefetch_count(int candidates, int slots, int topk) {
+    if (slots <= topk) return 0;
+    return candidates < slots - topk ? candidates : slots - topk;
+}
+
+static inline int v41_selected(int eid, const int *ids, int n) {
+    for (int i = 0; i < n; i++) if (ids[i] == eid) return 1;
+    return 0;
+}
+
 static inline int v41_uma_target_ok(const char *engine, const char *device) {
     if (!engine || (strcmp(engine, "deepseek_v41") && strcmp(engine, "deepseek_v4")))
         return 0;
