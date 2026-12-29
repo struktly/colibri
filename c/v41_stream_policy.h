@@ -1,5 +1,6 @@
 #ifndef V41_STREAM_POLICY_H
 #define V41_STREAM_POLICY_H
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -18,14 +19,48 @@ static inline int v41_predict(V41History h, uint32_t hits, uint32_t samples, int
     return 100 * expected >= minimum * (h.samples + prior);
 }
 
+static inline int v41_uma_target_ok(const char *engine, const char *device) {
+    if (!engine || (strcmp(engine, "deepseek_v41") && strcmp(engine, "deepseek_v4")))
+        return 0;
+    return device && (strstr(device, "AMD") || strstr(device, "Radeon"));
+}
+
 static inline double v41_uma_bytes(double spare, const char *engine, const char *device) {
     double base = spare / 4;
-    if (spare <= 0 || strcmp(engine, "deepseek_v41") || !device ||
-        (!strstr(device, "AMD") && !strstr(device, "Radeon"))) return base;
-    /* Bound expansion on small hosts. Never shrink a larger existing tier. */
-    const double limit = 3.0 * 1073741824;
+    if (spare <= 0 || !v41_uma_target_ok(engine, device)) return base;
+    /* Unified AMD memory: CPU and GPU share one physical pool, so once duplicate
+     * CPU expert slots are reclaimed down to the staging floor, give 75% of the
+     * remaining spare pool to persistent Vulkan GPU experts without an artificial
+     * 3 GiB ceiling. */
     double target = spare * 0.75;
-    if (target > limit) target = limit;
     return target > base ? target : base;
+}
+
+static inline double v41_uma_reclaim_room(double avail, size_t ram_reserve, size_t ram_floor,
+                                          size_t dense_bytes, size_t ram_later, double user_ram_gb) {
+    const double gib = 1073741824.0;
+    double room = avail - (double)ram_floor - (double)dense_bytes - (double)ram_later - 3.5 * gib;
+    if (user_ram_gb > 0 && user_ram_gb * 1e9 < avail) {
+        double lim = user_ram_gb * 1e9 - (double)ram_floor - (double)dense_bytes - (double)ram_later - 2.0 * gib;
+        double min_reclaim = ram_reserve > ram_floor ? (double)(ram_reserve - ram_floor) : 0.0;
+        if (lim < min_reclaim) lim = min_reclaim;
+        if (room > lim) room = lim;
+    }
+    return room;
+}
+
+static inline size_t v41_uma_give_bytes(size_t tier_budget, size_t ram_reserve, size_t ram_floor) {
+    if (!tier_budget || ram_reserve <= ram_floor) return 0;
+    size_t max_give = ram_reserve - ram_floor;
+    return tier_budget < max_give ? tier_budget : max_give;
+}
+
+static inline size_t v41_uma_prefix_budget(size_t budget, int uma_amd, int max_positions,
+                                           const char *explicit_store, const char *explicit_mb) {
+    if (explicit_store && *explicit_store == '0') return 0;
+    if (!budget || !uma_amd || (explicit_mb && *explicit_mb)) return budget;
+    const size_t cap = (size_t)512 << 20;
+    if (max_positions > 0 && max_positions <= 16384 && budget > cap) return cap;
+    return budget;
 }
 #endif

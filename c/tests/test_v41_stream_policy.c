@@ -14,10 +14,33 @@ int main(void) {
     for (int i = 0; i < 128; i++) v41_observe(&cold, 1);
     assert(v41_predict(cold, 0, 100, 40));
     const double g = 1073741824;
+    assert(v41_uma_target_ok("deepseek_v41", "AMD Radeon 8060S"));
+    assert(v41_uma_target_ok("deepseek_v4", "AMD Radeon Graphics"));
+    assert(!v41_uma_target_ok("other", "AMD Radeon"));
+    assert(!v41_uma_target_ok("deepseek_v41", "llvmpipe"));
     assert(v41_uma_bytes(2*g, "deepseek_v41", "AMD Radeon") == 1.5*g);
-    assert(v41_uma_bytes(8*g, "deepseek_v41", "AMD") == 3*g);
-    assert(v41_uma_bytes(16*g, "deepseek_v41", "AMD") == 4*g);
+    assert(v41_uma_bytes(8*g, "deepseek_v41", "AMD") == 6*g);
+    assert(v41_uma_bytes(16*g, "deepseek_v41", "AMD") == 12*g);
+    assert(v41_uma_bytes(12*g, "deepseek_v4", "AMD Radeon") == 9*g);
     assert(v41_uma_bytes(8*g, "other", "AMD") == 2*g);
     assert(v41_uma_bytes(8*g, "deepseek_v41", "other") == 2*g);
+
+    const size_t mb = (size_t)1 << 20;
+    assert(v41_uma_prefix_budget(5120 * mb, 1, 8192, NULL, NULL) == 512 * mb);
+    assert(v41_uma_prefix_budget(5120 * mb, 1, 16384, "", "") == 512 * mb);
+    assert(v41_uma_prefix_budget(5120 * mb, 1, 32768, NULL, NULL) == 5120 * mb);
+    assert(v41_uma_prefix_budget(2048 * mb, 1, 8192, NULL, "2048") == 2048 * mb);
+    assert(v41_uma_prefix_budget(5120 * mb, 1, 8192, "0", NULL) == 0);
+    assert(v41_uma_prefix_budget(256 * mb, 1, 8192, NULL, NULL) == 256 * mb);
+    assert(v41_uma_prefix_budget(5120 * mb, 0, 8192, NULL, NULL) == 5120 * mb);
+
+    const size_t gb_i = (size_t)1 << 30;
+    double room_vm = v41_uma_reclaim_room(18.0 * g, 6 * gb_i, 2 * gb_i, 0, 512 * mb, 24.0);
+    assert(room_vm == 12.0 * g);
+    double room_capped = v41_uma_reclaim_room(48.0 * g, 3 * gb_i, 1 * gb_i, 0, 0, 8.0);
+    assert(room_capped < 6.0 * g && room_capped > 4.0 * g);
+    assert(v41_uma_give_bytes(9 * gb_i, 14 * gb_i, 3 * gb_i) == 9 * gb_i);
+    assert(v41_uma_give_bytes(12 * gb_i, 8 * gb_i, 3 * gb_i) == 5 * gb_i);
+    assert(v41_uma_give_bytes(4 * gb_i, 3 * gb_i, 3 * gb_i) == 0);
     return 0;
 }

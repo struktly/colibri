@@ -4020,7 +4020,7 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
     double reserve = env_gb("COLI_VK_TIER_RESERVE_GB", reserve_def) * GiB;
     double room = heap_free - reserve - (double)T.c.dense_bytes - (double)T.c.chain_bytes;
     double want;
-    int whole = 0;
+    int whole = 0, uma_reclaim = 0;
     const char *cap = getenv("COLI_VK_TIER_GB");
 #ifdef VKT_PLAN_GB_ENV
     /* the CUDA tier on a card that shares the host's memory (a GB10): the plan's number for the shared pool
@@ -4034,6 +4034,18 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
     else if (T.uma) {
         double avail = (double)mem_available();
         double ram_room = avail > 0 ? avail - (double)T.c.ram_reserve - (double)T.c.dense_bytes - (double)T.c.ram_later - 2.0 * GiB : room;
+#if defined(COLI_VULKAN) && !defined(VKT_PLAN_GB_ENV)
+        const char *ex_uma = getenv("COLI_VK_TIER_EXCLUSIVE"), *dcap_uma = getenv("COLI_VK_DEVICE_CAP_MB");
+        if (avail > 0 && !(ex_uma && *ex_uma == '0') && !(dcap_uma && *dcap_uma) &&
+            T.c.ram_given && T.c.ram_reserve > T.c.ram_floor &&
+            v41_uma_target_ok(eng, coli_vk_device_name())) {
+            const char *ram_env = getenv("RAM_GB");
+            uma_reclaim = 1;
+            ram_room = v41_uma_reclaim_room(avail, T.c.ram_reserve, T.c.ram_floor,
+                                            T.c.dense_bytes, T.c.ram_later,
+                                            ram_env && *ram_env ? atof(ram_env) : 0.0);
+        }
+#endif
         want = ram_room / 4;
 #if defined(COLI_VULKAN) && !defined(VKT_PLAN_GB_ENV)
         if (avail > 0) want = v41_uma_bytes(ram_room, eng, coli_vk_device_name());
@@ -4193,6 +4205,10 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
         T.routed_at = calloc((size_t)T.c.layers * T.c.experts, sizeof(uint32_t));
         T.layer_seq = calloc((size_t)T.c.layers, sizeof(uint32_t));
         if (!T.routed_at || !T.layer_seq) { free(T.routed_at); free(T.layer_seq); T.routed_at = T.layer_seq = NULL; T.excl = 0; }
+    }
+    if (uma_reclaim && T.excl && T.budget > 0 && T.c.ram_given) {
+        size_t give = v41_uma_give_bytes(T.budget, T.c.ram_reserve, T.c.ram_floor);
+        if (give > 0) T.c.ram_given(T.c.ram_ctx, give);
     }
     const char *bal = getenv("COLI_VK_TIER_BALANCE");
     T.balance = T.c.in_ram != NULL && !(bal && *bal == '0');

@@ -2394,10 +2394,13 @@ static void v41_dho_place(Model *m, int mark) {   /* mark: the layer just read (
 #define V41_DHO(call) call
 #endif
 
+static int g_v41_ps_max_pos;
+
 static void model_load(Model *m, const char *snap, int ecap, int engram_cache_rows) {
     Cfg *c = &m->c;
     cfg_load(c, snap);
     if (g_v41_dry && c->max_positions > 4 * c->window) c->max_positions = 4 * c->window;   /* nothing runs */
+    g_v41_ps_max_pos = c->max_positions;
     attn_project_check(c);
     /* Sized with the state it describes. CTX caps max_positions (#1526), so this
      * is one int per position the engine can actually hold, not per position the
@@ -6495,6 +6498,21 @@ static int v41_ps_on(void) {
         const char *e = getenv("COLI_KV_PREFIX");
         g_v41_ps_init = 1;
         coli_ps_init_env(&g_v41_ps, e && *e == '0', compat_mem_available_gb() * 1024.0);
+        int uma_amd = 0;
+#ifdef COLI_VULKAN
+        if (g_vk_ready && !xt_cuda() && coli_vk_device_shares_ram() &&
+            v41_uma_target_ok("deepseek_v41", coli_vk_device_name()))
+            uma_amd = 1;
+#endif
+        size_t capped = v41_uma_prefix_budget(g_v41_ps.budget, uma_amd, g_v41_ps_max_pos,
+                                              getenv("COLI_PREFIX_STORE"),
+                                              getenv("COLI_PREFIX_STORE_MB"));
+        if (capped != g_v41_ps.budget) {
+            g_v41_ps.budget = capped;
+            g_v41_ps.on = capped > 0;
+            fprintf(stderr, "[PREFIX] store: UMA short-context cap %zu MiB (COLI_PREFIX_STORE_MB overrides)\n",
+                    capped >> 20);
+        }
     }
     return g_v41_ps.on;
 }
@@ -7570,7 +7588,7 @@ static void vk_tier_start(Model *m, const char *snap, int cap) {
     int floor_slots = c->n_activated;
     {
         const char *fe = getenv("V41_CACHE_FLOOR");
-        const int want_floor = fe && *fe ? atoi(fe) : xt_cuda() ? 16 : 0;   /* measured on the CUDA tier; the Vulkan one keeps top-k */
+        const int want_floor = fe && *fe ? atoi(fe) : xt_cuda() ? 16 : v41_tier_shares_ram() ? c->n_activated + 2 : 0;
         if (want_floor > floor_slots) floor_slots = want_floor;
         if (floor_slots > cap) floor_slots = cap;
         if (floor_slots < c->n_activated) floor_slots = c->n_activated;
