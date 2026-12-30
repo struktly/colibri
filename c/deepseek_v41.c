@@ -1250,6 +1250,7 @@ typedef struct {
      * tier reads one held interleaved, its file rows (vk_slot_src, dropped after). */
     int gt[3];
     uint8_t *vk_rows; size_t vk_rows_n;
+    uint8_t reuse;
     int pin;   /* the tier's uploader reads its bytes in place (vkt_note_ref): not a victim until released */
 } Slot;
 
@@ -1360,6 +1361,7 @@ typedef struct {
     LCache *cache;
     int ecap;                   /* expert slots per layer */
     uint64_t clock, hits, miss;
+    uint64_t replacements, hot_replacements;
     double t_disk, t_expert, t_attn, t_engram, t_spec;
     uint64_t forwards, expert_bytes;
     /* rope tables: [max_pos, rope_dim/2] cos/sin pairs, one per theta in use */
@@ -2044,6 +2046,7 @@ static void expert_fetch(Model *m, const char *kind, int layer,
     m->t_disk += now_s() - started;
     const int gi = v41_gx_index(m, kind, layer);
     for (int i = 0; i < n; i++) {
+        slot[i]->reuse = 0;
         slot[i]->eid = eid[i];
         for (int k = 0; k < 3; k++) slot[i]->gt[k] = gi >= 0 ? m->gx_h[3 * gi + k] : -1;
     }
@@ -2089,7 +2092,13 @@ static int v41_tier_layer(const Model *m, const char *kind, int layer) {
 }
 /* The slot a full cache gives up: the least recently used, and before it the least
  * recently used of those whose expert the Vulkan tier holds (vkt_ram_first). */
-static int v41_victim_except(const Model *m, const LCache *cache, const char *kind, int layer,
+static unsigned v41_reuse_step;
+static int v41_older(const Slot *a, const Slot *b) {
+    uint64_t x = v41_rank(a->used, a->reuse, v41_reuse_step);
+    uint64_t y = v41_rank(b->used, b->reuse, v41_reuse_step);
+    return x < y || (x == y && a->used < b->used);
+}
+static int v41_victim_except(Model *m, const LCache *cache, const char *kind, int layer,
                              const int *keep, int n_keep, uint64_t before) {
     const int tl = v41_tier_layer(m, kind, layer);
     for (;;) {   /* a slot the tier's uploader reads (pin) is skipped; all of them so: one is released when its copy lands */
@@ -2099,16 +2108,20 @@ static int v41_victim_except(const Model *m, const LCache *cache, const char *ki
             /* A miss can precede a hit in the same batch. Neither that hit nor
              * a reservation already made for this batch is an eviction candidate. */
             if (cache->slot[i].used > before || v41_selected(cache->slot[i].eid, keep, n_keep)) continue;
-            if (oldest < 0 || cache->slot[i].used < cache->slot[oldest].used) oldest = i;
+            if (oldest < 0 || v41_older(&cache->slot[i], &cache->slot[oldest])) oldest = i;
             if (cache->slot[i].eid >= 0 && XT(ram_first)(tl, cache->slot[i].eid) &&
-                (dev < 0 || cache->slot[i].used < cache->slot[dev].used)) dev = i;
+                (dev < 0 || v41_older(&cache->slot[i], &cache->slot[dev]))) dev = i;
         }
-        if (dev >= 0) { XT(ram_gave)(); return dev; }
-        if (oldest >= 0) return oldest;
+        if (dev >= 0) { XT(ram_gave)(); oldest = dev; }
+        if (oldest >= 0) {
+            m->replacements++;
+            m->hot_replacements += cache->slot[oldest].reuse >= 2;
+            return oldest;
+        }
         sched_yield();
     }
 }
-static int v41_victim(const Model *m, const LCache *cache, const char *kind, int layer) {
+static int v41_victim(Model *m, const LCache *cache, const char *kind, int layer) {
     return v41_victim_except(m, cache, kind, layer, NULL, 0, UINT64_MAX);
 }
 /* the tier's uploader done with a slot's bytes (vkt_note_ref) */
@@ -2127,6 +2140,7 @@ static Slot *expert_slot_at(Model *m, LCache *cache, const char *kind, int layer
     if (!strcmp(kind, "layers")) ehit_mark(m, layer, eid);
     for (int i = 0; i < cache->n; i++)
         if (cache->slot[i].eid == eid) {
+            if (cache->slot[i].reuse < 4) cache->slot[i].reuse++;
             cache->slot[i].used = ++m->clock;
             m->hits++;
             return &cache->slot[i];
@@ -2166,6 +2180,7 @@ static void expert_slots_at(Model *m, LCache *cache, const char *kind, int layer
         for (int i = 0; i < cache->n; i++)
             if (cache->slot[i].eid == eid) { found = &cache->slot[i]; break; }
         if (found) {
+            if (found->reuse < 4) found->reuse++;
             found->used = ++m->clock;
             m->hits++;
             out[k] = found;
@@ -2217,7 +2232,7 @@ static void cache_init(Model *m, LCache *cache, int ecap, int stage) {
     cache->slot = xmalloc((size_t)ecap * sizeof(Slot), "expert slots");
     for (int k = 0; k < ecap; k++) {
         Slot *s = &cache->slot[k];
-        s->eid = -1; s->used = 0; s->pin = 0;
+        s->eid = -1; s->used = 0; s->reuse = 0; s->pin = 0;
         /* One window per tensor, page-aligned and with ST_DIRECT_ALIGN of slack
          * past its payload. The slack is not padding for its own sake: it is what
          * lets st_read_range_rep turn an unaligned safetensors range into one
@@ -4259,6 +4274,8 @@ static int prefetch_held(Model *m, int layer, int e) {
 }
 /* Until a rank has a few dozen guesses behind it, it is read. */
 static int prefetch_rank_ok(int layer, int r) {
+    if (v41_reuse_step && !g_pf_fixed && g_pf.history[layer][r].samples >= 8 &&
+        2 * g_pf.history[layer][r].hits < g_pf.history[layer][r].samples) return 0;
     if (!g_pf_fixed)
         return v41_predict(g_pf.history[layer][r], g_pf.hit[r], g_pf.tried[r], g_pf_min);
     if (g_pf_min <= 0 || g_pf.tried[r] < 64) return 1;
@@ -4295,7 +4312,10 @@ static void prefetch_after_reads(Model *m, const char *kind, int layer, const fl
     for (int k = 0; k < c->n_activated; k++)
         if (!g_pf.held[next][k] && prefetch_rank_ok(next, k)) want[n++] = g_pf.guess[next][k];
     g_pf.guessed += (uint64_t)n;
-    if (g_pf_bounded) n = v41_prefetch_count(n, cache->cap, c->n_activated);
+    if (g_pf_bounded) {
+        n = v41_prefetch_count(n, cache->cap, c->n_activated);
+        if (v41_reuse_step && n > 1) n = 1;
+    }
     if (n > cache->cap - 1) n = cache->cap - 1;
     if (!n) return;
     prefetch_wait();
@@ -7276,6 +7296,24 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
             (turn_hits + turn_miss) ? 100.0 * turn_hits / (double)(turn_hits + turn_miss) : 0.0,
             rss_gb(), n_prompt, limited,
         };
+#if defined(V41_CACHE_METRICS) && defined(__linux__) && defined(COLI_VULKAN)
+        /* Opt-in numeric snapshot for supervisors that discard stderr. No
+         * paths or prompt data. A failed observation cannot fail a turn. */
+        if (v41_reuse_step && vkt_ready()) {
+            static int fd = -1;
+            static unsigned long long seq;
+            if (fd < 0) fd = memfd_create("v41-cache", MFD_CLOEXEC);
+            unsigned long long tier[5] = {0};
+            vkt_cache_snapshot(tier);
+            unsigned long long counts[] = {++seq, tier[0], tier[1], tier[2], tier[3], tier[4],
+                turn_hits, turn_miss, m->replacements, m->hot_replacements,
+                g_pf.read, g_pf.used, (unsigned long long)((m->t_disk - disk0) * 1e6)};
+            if (fd >= 0 && pwrite(fd, counts, sizeof counts, 0) != (ssize_t)sizeof counts) {
+                close(fd);
+                fd = -1;
+            }
+        }
+#endif
         coli_serve_write_done_cached(stdout, command.id, &done, rq.cached_tokens);
         ph_report(emitted);
         serve_line("PROF %.3f %d %d %.3f %.3f %.3f %.3f %.3f %llu\n", wall, n_prompt, emitted,
@@ -7283,6 +7321,10 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
                    m->t_engram - engram0, (unsigned long long)(m->forwards - forwards0));
 #if defined(COLI_VULKAN) || defined(COLI_CUDA)
         if (XT(ready)()) { XT(report)("turn", turn_hits, turn_miss); vk_tier_save(); }
+        if (v41_reuse_step)
+            fprintf(stderr, "[v41-cache] hits=%llu misses=%llu disk_s=%.3f total_evictions=%llu total_hot_evictions=%llu\n",
+                    (unsigned long long)turn_hits, (unsigned long long)turn_miss, m->t_disk - disk0,
+                    (unsigned long long)m->replacements, (unsigned long long)m->hot_replacements);
 #endif
 #ifdef COLI_VULKAN
         v41c_report();   /* the dense chain's line, when it ran */
@@ -7867,6 +7909,9 @@ int main(int argc, char **argv) {
             if (g_v41_fit.L > 0) coli_vk_dense_host_layers(v41_dense_layers(&m), c->n_layers);
         }
     }
+    if (V41_UMA_SLOTS && g_vk_ready && !xt_cuda() && coli_vk_device_shares_ram() &&
+        v41_uma_target_ok("deepseek_v41", coli_vk_device_name()))
+        v41_reuse_step = (unsigned)c->n_layers;
     if (g_v41_dho)
         coli_vk_dense_host_placed("deepseek_v41", g_v41_dho_kept
             ? "the embedding, the head, the router, norms and mixers, DSpark's stages, the vision tower; and matrices the device refused"

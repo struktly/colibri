@@ -4,6 +4,26 @@
 #include <stdint.h>
 #include <string.h>
 
+/* Opt-in build profile for constrained AMD UMA deployments. Zero leaves
+ * residency sizing and eviction unchanged. Never raise a planner limit. */
+#ifndef V41_UMA_SLOTS
+#define V41_UMA_SLOTS 0
+#endif
+#if V41_UMA_SLOTS < 0 || V41_UMA_SLOTS == 1 || V41_UMA_SLOTS > 65535
+#error "V41_UMA_SLOTS must be 0 or 2..65535"
+#endif
+static inline long long v41_slot_limit(long long fit, int ceiling) {
+    return ceiling > 0 && fit > ceiling ? ceiling : fit;
+}
+
+/* Rank only eligible victims. Keep the actual reservation clock untouched.
+ * Four reuses buy at most four layer sweeps of the shared clock. */
+static inline uint64_t v41_rank(uint64_t used, unsigned hits, unsigned layers) {
+    uint64_t bonus = (uint64_t)(hits > 4 ? 4 : hits) * layers;
+    if (!used) return 0;
+    return UINT64_MAX - used < bonus ? UINT64_MAX : used + bonus;
+}
+
 /* Use a short local history with up to 16 global observations as a prior.
  * Count suppressed guesses too so a cold layer can recover. */
 typedef struct { uint32_t hits, samples; } V41History;

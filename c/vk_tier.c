@@ -4188,6 +4188,20 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
         } else if (want_st)
             fprintf(stderr, VKT_TAG " tier %s: no room for streaming slots beside the residents, cold experts stay on the CPU\n", eng);
     }
+#if V41_UMA_SLOTS && !defined(VKT_PLAN_GB_ENV)
+    if (T.uma && !strcmp(eng, "deepseek_v41") &&
+        v41_uma_target_ok(eng, coli_vk_device_name())) {
+        fit = v41_slot_limit(fit, V41_UMA_SLOTS);
+        /* Account for block fragmentation and staging before returning slack
+         * to the CPU planner. Never inflate the original byte budget. */
+        size_t per = blk / T.exp_bytes;
+        if (per) {
+            size_t slots = (size_t)fit + (T.st_ok ? (size_t)T.st_slots : 0);
+            double bytes = (double)((slots + per - 1) / per) * blk + T.x_budget;
+            if (bytes < want) want = bytes;
+        }
+    }
+#endif
     T.max_resident = (int)fit;
     T.dmax[0] = (int)fit;
     T.budget = (size_t)want;
@@ -4305,6 +4319,16 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
     return 1;
 }
 
+#if defined(V41_CACHE_METRICS) && defined(__linux__) && !defined(VKT_PLAN_GB_ENV)
+/* Engine thread, at a completed turn boundary. */
+void vkt_cache_snapshot(unsigned long long counts[5]) {
+    counts[0] = T.dres[0];
+    counts[1] = T.dmax[0];
+    counts[2] = T.served;
+    counts[3] = T.routed;
+    counts[4] = T.evictions;
+}
+#endif
 void vkt_report(const char *scope, unsigned long long ram_hits, unsigned long long disk_loads) {
     if (!T.s) return;
     ColiVkPoolStats ps; coli_vk_pool_stats(1, &ps);

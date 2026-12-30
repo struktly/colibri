@@ -2,6 +2,15 @@
 #include <assert.h>
 
 int main(void) {
+    assert(v41_slot_limit(955, 0) == 955);
+    assert(v41_slot_limit(108, 160) == 108);
+    assert(v41_slot_limit(955, 220) == 220);
+    assert(v41_slot_limit(308, 308) == 308);
+    assert(v41_rank(0, 4, 43) == 0);
+    assert(v41_rank(10, 4, 2) > v41_rank(15, 0, 2));
+    assert(v41_rank(10, 255, 2) < v41_rank(30, 0, 2));
+    assert(v41_rank(UINT64_MAX - 1, 4, 2) == UINT64_MAX);
+    assert(v41_rank(13, 4, 0) == 13);
     const int chosen[] = {7, 3, 5, 2, 1, 0};
     assert(v41_selected(0, chosen, 6));
     assert(!v41_selected(-1, chosen, 6));

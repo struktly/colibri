@@ -549,3 +549,27 @@ never enabled by discovery. Details, measurements and limitations:
 include OpenVINO; `NPU=1` compiles them into `inkling` and defines `COLI_NPU`.
 A build without it answers an explicit request with
 *"requested, but this build has no NPU support"*.
+
+### V4.1 AMD UMA residency experiments
+
+For a constrained AMD integrated GPU, an opt-in Linux build can cap primary
+resident experts after the regular memory planner and staging reservations.
+
+```sh
+make -C c VK=1 VK_CHAIN=1 EXTRA_CFLAGS="-DV41_UMA_SLOTS=220 -DV41_CACHE_METRICS" deepseek_v41
+```
+
+The ceiling cannot guarantee residency. The planner can allocate fewer slots.
+With a nonzero ceiling, demand reuse gets a bounded recency bonus of up to
+four times the layer count in cache clock ticks. Automatic prefetch admits
+at most one guess and suppresses ranks with under 50% local precision after
+eight observations. An explicit V41_PREFETCH_MIN retains its own policy.
+
+V41_CACHE_METRICS enables a Linux process-local v41-cache memory file for
+the single-request serving loop. Its 13 native unsigned 64-bit counters are
+turn sequence, primary residents, primary capacity, cumulative device-served
+and routed experts, cumulative device evictions, turn host hits and misses,
+cumulative host replacements and replacements with two or more reuses,
+cumulative speculative reads and useful reads, and turn disk time in
+microseconds. Read at idle and compare sequences within a single process.
+An absent snapshot does not imply the model was unloaded.

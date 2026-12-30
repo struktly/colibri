@@ -1282,7 +1282,7 @@ nemochonk$(EXE): nemochonk.c $(NC_CUDA_OBJ) .build-config
 # Vulkan backend object (plain C + vulkan headers) and its SPIR-V shaders.
 backend_vulkan.o: backend_vulkan.c .build-config
 	$(CC) $(CFLAGS) -c backend_vulkan.c -o $@
-vk_tier.o: vk_tier.c .build-config
+vk_tier.o: vk_tier.c v41_stream_policy.h .build-config
 	$(CC) $(CFLAGS) -c vk_tier.c -o $@
 # The expert batch's grouped GEMM (qmatmul_grp.comp): down, and gate+up+SwiGLU with
 # -DGATE_UP. Same glslc requirement and fallback as qmatmul_coop.spv; at run
@@ -2273,7 +2273,7 @@ ifneq ($(EXE),)
 .PHONY: deepseek_v41
 deepseek_v41: deepseek_v41$(EXE)
 endif
-deepseek_v41$(EXE): deepseek_v41.c $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) $(CHAIN_METAL_OBJ) .build-config
+deepseek_v41$(EXE): deepseek_v41.c v41_stream_policy.h $(CUDA_OBJ) $(VK_OBJ) $(VK_SPV) $(CHAIN_METAL_OBJ) .build-config
 	$(CC) $(CFLAGS) $(CHAIN_METAL_CFLAGS) deepseek_v41.c $(CUDA_OBJ) $(VK_OBJ) $(CHAIN_METAL_OBJ) -o deepseek_v41$(EXE) $(LDFLAGS)
 
 # Amazon Ergo (1.1T, 55B active): one file reading the MXFP4 release as it is -- the
