@@ -2093,6 +2093,11 @@ static int v41_tier_layer(const Model *m, const char *kind, int layer) {
 /* The slot a full cache gives up: the least recently used, and before it the least
  * recently used of those whose expert the Vulkan tier holds (vkt_ram_first). */
 static unsigned v41_reuse_step;
+#ifdef V41_CACHE_METRICS
+#define V41_METRICS_ON 1
+#else
+#define V41_METRICS_ON 0
+#endif
 static int v41_older(const Slot *a, const Slot *b) {
     uint64_t x = v41_rank(a->used, a->reuse, v41_reuse_step);
     uint64_t y = v41_rank(b->used, b->reuse, v41_reuse_step);
@@ -2115,7 +2120,7 @@ static int v41_victim_except(Model *m, const LCache *cache, const char *kind, in
         if (dev >= 0) { XT(ram_gave)(); oldest = dev; }
         if (oldest >= 0) {
             /* The fetch-ahead worker can replace a different layer concurrently. */
-            if (v41_reuse_step && cache->slot[oldest].eid >= 0) {
+            if ((v41_reuse_step || V41_METRICS_ON) && cache->slot[oldest].eid >= 0) {
                 __atomic_fetch_add(&m->replacements, 1, __ATOMIC_RELAXED);
                 if (cache->slot[oldest].reuse >= 2)
                     __atomic_fetch_add(&m->hot_replacements, 1, __ATOMIC_RELAXED);
@@ -7302,7 +7307,7 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
 #if defined(V41_CACHE_METRICS) && defined(__linux__) && defined(COLI_VULKAN)
         /* Opt-in numeric snapshot for supervisors that discard stderr. No
          * paths or prompt data. A failed observation cannot fail a turn. */
-        if (v41_reuse_step && vkt_ready()) {
+        if (vkt_ready()) {
             static int fd = -1;
             static unsigned long long seq;
             if (fd < 0) fd = memfd_create("v41-cache", MFD_CLOEXEC);
@@ -7914,9 +7919,6 @@ int main(int argc, char **argv) {
             if (g_v41_fit.L > 0) coli_vk_dense_host_layers(v41_dense_layers(&m), c->n_layers);
         }
     }
-    if (V41_UMA_SLOTS && g_vk_ready && !xt_cuda() && coli_vk_device_shares_ram() &&
-        v41_uma_target_ok("deepseek_v41", coli_vk_device_name()))
-        v41_reuse_step = (unsigned)c->n_layers;
     if (g_v41_dho)
         coli_vk_dense_host_placed("deepseek_v41", g_v41_dho_kept
             ? "the embedding, the head, the router, norms and mixers, DSpark's stages, the vision tower; and matrices the device refused"
@@ -7929,6 +7931,10 @@ int main(int argc, char **argv) {
     else
 #endif
     vk_tier_start(&m, snap, cap);
+    if (v41_uma_reuse_active(g_vk_ready && !xt_cuda() && coli_vk_device_shares_ram() &&
+                             v41_uma_target_ok("deepseek_v41", coli_vk_device_name()),
+                             V41_UMA_SLOTS, vkt_ready(), m.ecap, c->n_activated))
+        v41_reuse_step = (unsigned)c->n_layers;
     v41c_atexit();               /* after the tier's: the chain goes before the device */
     if (g_vk_ready && !vkt_ready() && !coli_vk_dense())
         coli_vk_dense_decide("deepseek_v41", 0, 1);   /* no tier after all: the trunk to the device */

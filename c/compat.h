@@ -1055,6 +1055,62 @@ static inline double compat_mem_available_gb(void){
     return avail;
 }
 
+/* Linux unified-memory GPU budget helper: /proc/meminfo's MemAvailable leaves
+ * out GPUReclaim (freed WC/UC pages retained in DRM/TTM page pools such as
+ * amdgpu's ttm_pool), even though vkAllocateMemory reuses those pages directly
+ * before touching MemFree and the kernel's TTM shrinker reclaims them under
+ * host pressure. Bound the GPUReclaim credit by the Vulkan device's free heap
+ * budget, by physical MemTotal less pinned/active host+GPU allocations (guards
+ * against kernel counter drift), and finally by the process cgroup's room. */
+static inline double compat_linux_uma_avail_gb(const char *meminfo_path, const char *cg_root,
+                                               const char *proc_cg, double heap_free_bytes){
+    double total_b = 0, avail_b = 0, reclaim_b = 0, gpu_act_b = 0;
+    double anon_b = 0, sunrec_b = 0, kstack_b = 0, pt_b = 0, secpt_b = 0, unev_b = 0, shmem_b = 0;
+    int seen_total = 0, seen_avail = 0, seen_reclaim = 0;
+    FILE *f = meminfo_path ? fopen(meminfo_path, "r") : NULL;
+    if(f){
+        char ln[256]; double kb;
+        while(fgets(ln, sizeof ln, f)){
+            if(!seen_total && sscanf(ln, "MemTotal: %lf", &kb) == 1){ total_b = kb * 1024.0; seen_total = 1; }
+            else if(!seen_avail && sscanf(ln, "MemAvailable: %lf", &kb) == 1){ avail_b = kb * 1024.0; seen_avail = 1; }
+            else if(!seen_reclaim && sscanf(ln, "GPUReclaim: %lf", &kb) == 1){ reclaim_b = kb * 1024.0; seen_reclaim = 1; }
+            else if(sscanf(ln, "GPUActive: %lf", &kb) == 1) gpu_act_b = kb * 1024.0;
+            else if(sscanf(ln, "AnonPages: %lf", &kb) == 1) anon_b = kb * 1024.0;
+            else if(sscanf(ln, "SUnreclaim: %lf", &kb) == 1) sunrec_b = kb * 1024.0;
+            else if(sscanf(ln, "KernelStack: %lf", &kb) == 1) kstack_b = kb * 1024.0;
+            else if(sscanf(ln, "PageTables: %lf", &kb) == 1) pt_b = kb * 1024.0;
+            else if(sscanf(ln, "SecPageTables: %lf", &kb) == 1) secpt_b = kb * 1024.0;
+            else if(sscanf(ln, "Unevictable: %lf", &kb) == 1) unev_b = kb * 1024.0;
+            else if(sscanf(ln, "Shmem: %lf", &kb) == 1) shmem_b = kb * 1024.0;
+        }
+        fclose(f);
+    }
+    if(seen_avail && seen_reclaim && reclaim_b > 0.0 && heap_free_bytes > 0.0){
+        double add = reclaim_b < heap_free_bytes ? reclaim_b : heap_free_bytes;
+        if(seen_total && total_b > 0.0){
+            double pinned = anon_b + gpu_act_b + sunrec_b + kstack_b + pt_b + secpt_b + unev_b + shmem_b;
+            double phys_room = total_b > pinned ? total_b - pinned : 0.0;
+            if(phys_room < avail_b) phys_room = avail_b;
+            if(avail_b + add > phys_room) add = phys_room - avail_b;
+        }
+        if(add > 0.0) avail_b += add;
+    }
+    double total = total_b / 1e9, avail = avail_b / 1e9;
+    uint64_t lim, room;
+    if(cg_root && proc_cg && compat_cgroup_room(cg_root, proc_cg, &lim, &room))
+        compat_cg_bound(&total, &avail, lim, room);
+    return avail;
+}
+
+static inline double compat_mem_available_uma_gb(double heap_free_bytes){
+#if defined(__APPLE__) || defined(_WIN32) || defined(__FreeBSD__)
+    (void)heap_free_bytes;
+    return compat_mem_available_gb();
+#else
+    return compat_linux_uma_avail_gb("/proc/meminfo", "/sys/fs/cgroup", "/proc/self/cgroup", heap_free_bytes);
+#endif
+}
+
 /* --- the monotonic clock and the peak resident set, one definition for the engines ---
  * Each engine had its own copy, and the copies of rss_gb had come to disagree: GiB in most,
  * GB in DeepSeek V4.1 and MiMo, and GLM-5.3 divided macOS's bytes as if they were KB (a

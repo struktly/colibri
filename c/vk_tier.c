@@ -4033,6 +4033,12 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
     if (cap && *cap) want = atof(cap) * GiB;
     else if (T.uma) {
         double avail = (double)mem_available();
+#if defined(COLI_VULKAN) && !defined(VKT_PLAN_GB_ENV)
+        if (v41_uma_target_ok(eng, coli_vk_device_name())) {
+            double uma_avail = compat_mem_available_uma_gb(heap_free) * 1e9;
+            if (uma_avail > avail) avail = uma_avail;
+        }
+#endif
         double ram_room = avail > 0 ? avail - (double)T.c.ram_reserve - (double)T.c.dense_bytes - (double)T.c.ram_later - 2.0 * GiB : room;
 #if defined(COLI_VULKAN) && !defined(VKT_PLAN_GB_ENV)
         const char *ex_uma = getenv("COLI_VK_TIER_EXCLUSIVE"), *dcap_uma = getenv("COLI_VK_DEVICE_CAP_MB");

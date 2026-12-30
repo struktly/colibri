@@ -62,5 +62,13 @@ int main(void) {
     assert(v41_uma_give_bytes(9 * gb_i, 14 * gb_i, 3 * gb_i) == 9 * gb_i);
     assert(v41_uma_give_bytes(12 * gb_i, 8 * gb_i, 3 * gb_i) == 5 * gb_i);
     assert(v41_uma_give_bytes(4 * gb_i, 3 * gb_i, 3 * gb_i) == 0);
+
+    assert(!v41_uma_reuse_active(0, 220, 1, 8, 6));
+    assert(v41_uma_reuse_active(1, 220, 0, 16, 6));
+    assert(v41_uma_reuse_active(1, 0, 1, 8, 6));
+    assert(v41_uma_reuse_active(1, 0, 1, 12, 6));
+    assert(!v41_uma_reuse_active(1, 0, 1, 13, 6));
+    assert(!v41_uma_reuse_active(1, 0, 1, 16, 6));
+    assert(!v41_uma_reuse_active(1, 0, 0, 8, 6));
     return 0;
 }

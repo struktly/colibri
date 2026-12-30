@@ -560,13 +560,22 @@ make -C c VK=1 VK_CHAIN=1 EXTRA_CFLAGS="-DV41_UMA_SLOTS=220 -DV41_CACHE_METRICS"
 ```
 
 The ceiling cannot guarantee residency. The planner can allocate fewer slots.
-With a nonzero ceiling, demand reuse gets a bounded recency bonus of up to
-four times the layer count in cache clock ticks. Automatic prefetch admits
-at most one guess and suppresses ranks with under 50% local precision after
-eight observations. An explicit V41_PREFETCH_MIN retains its own policy.
+On Linux kernels that report `GPUReclaim` in `/proc/meminfo` (freed WC/UC pages
+retained in the DRM/TTM page pool), AMD UMA tier sizing credits those reusable
+pages up to the free Vulkan heap budget, physical non-pinned RAM, and the
+active cgroup ceiling so model handoffs do not starve expert residency.
+`V41_CACHE_FLOOR` and `V4_CACHE_FLOOR` override the minimum host expert slots
+kept per layer after UMA slot reclaim.
+When a nonzero ceiling is compiled in or UMA slot reclaim shrinks the host
+staging cache to at most twice top-k slots per layer, demand reuse gets a
+bounded recency bonus of up to four times the layer count in cache clock ticks.
+Automatic prefetch admits at most one guess and suppresses ranks with under 50%
+local precision after eight observations. An explicit V41_PREFETCH_MIN retains
+its own policy.
 
 V41_CACHE_METRICS enables a Linux process-local v41-cache memory file for
-the single-request serving loop. Its 13 native unsigned 64-bit counters are
+the single-request serving loop whenever the Vulkan expert tier is active.
+Its 13 native unsigned 64-bit counters are
 turn sequence, primary residents, primary capacity, cumulative device-served
 and routed experts, cumulative device evictions, turn host hits and misses,
 cumulative host replacements and replacements with two or more reuses,

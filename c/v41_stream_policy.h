@@ -98,4 +98,14 @@ static inline size_t v41_uma_prefix_budget(size_t budget, int uma_amd, int max_p
     if (max_positions > 0 && max_positions <= 16384 && budget > cap) return cap;
     return budget;
 }
+
+/* Activate bounded demand-reuse retention and 1-slot recurrent prefetch on AMD
+ * UMA either when an explicit V41_UMA_SLOTS ceiling is compiled in or when UMA
+ * slot reclaim shrinks the host staging cache down to <= 2 * topk slots/layer. */
+static inline int v41_uma_reuse_active(int uma_amd, int slot_ceiling, int tier_ready,
+                                       int ecap, int topk) {
+    if (!uma_amd) return 0;
+    if (slot_ceiling > 0) return 1;
+    return tier_ready && topk > 0 && ecap > 0 && ecap <= 2 * topk;
+}
 #endif
