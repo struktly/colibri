@@ -317,6 +317,9 @@ int  vkt_map_tier(int layer, int eid);
  * Optional: the tier tells forwards apart by the layer index going back, which a model
  * with a single MoE layer never does; such an engine calls this at its first MoE layer. */
 void vkt_begin_forward(void);
+#if defined(V41_CACHE_METRICS) && defined(__linux__) && !defined(VKT_PLAN_GB_ENV)
+void vkt_cache_snapshot(unsigned long long counts[5]);
+#endif
 void vkt_report(const char *scope, unsigned long long ram_hits, unsigned long long disk_loads);
 /* Sizing helpers for engines: bytes one expert takes on the device in a source format. */
 size_t vkt_expert_bytes(int hidden, int inter, VktFmt gate_up, VktFmt down);

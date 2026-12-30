@@ -361,10 +361,12 @@ const void *coli_v4_layer_data(const ColiDeepSeekV4LayerWeights *weights,
 typedef int (*ColiV4DenseDeviceDecide)(ColiV4Engine *engine, uint64_t device_bytes,
                                        uint64_t host_bytes);
 extern ColiV4DenseDeviceDecide coli_v4_dense_device_decide;
+extern int (*coli_v4_dense_device_integrated)(void);
 extern int (*coli_v4_dense_place)(ColiV4Engine *engine, int layer);
 extern int (*coli_v4_dense_device_lost)(void);
 /* A droppable tensor read again from disk per forward after the device was lost (bytes). */
 extern void (*coli_v4_dense_reread)(uint64_t bytes);
+void coli_v4_expert_store_give_ram(ColiExpertStore *store, size_t bytes, int floor_slots);
 /* Gives back the pages of resident tensor i of a layer (mapped, droppable); 0 on success. */
 int coli_v4_layer_host_drop(ColiV4Engine *engine, int layer, size_t i);
 /* Reads back from disk the dropped tensor that holds `data`, at its own address: 1 and

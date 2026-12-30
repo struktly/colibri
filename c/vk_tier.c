@@ -4020,7 +4020,7 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
     double reserve = env_gb("COLI_VK_TIER_RESERVE_GB", reserve_def) * GiB;
     double room = heap_free - reserve - (double)T.c.dense_bytes - (double)T.c.chain_bytes;
     double want;
-    int whole = 0;
+    int whole = 0, uma_reclaim = 0;
     const char *cap = getenv("COLI_VK_TIER_GB");
 #ifdef VKT_PLAN_GB_ENV
     /* the CUDA tier on a card that shares the host's memory (a GB10): the plan's number for the shared pool
@@ -4033,7 +4033,25 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
     if (cap && *cap) want = atof(cap) * GiB;
     else if (T.uma) {
         double avail = (double)mem_available();
+#if defined(COLI_VULKAN) && !defined(VKT_PLAN_GB_ENV)
+        if (v41_uma_target_ok(eng, coli_vk_device_name())) {
+            double uma_avail = compat_mem_available_uma_gb(heap_free) * 1e9;
+            if (uma_avail > avail) avail = uma_avail;
+        }
+#endif
         double ram_room = avail > 0 ? avail - (double)T.c.ram_reserve - (double)T.c.dense_bytes - (double)T.c.ram_later - 2.0 * GiB : room;
+#if defined(COLI_VULKAN) && !defined(VKT_PLAN_GB_ENV)
+        const char *ex_uma = getenv("COLI_VK_TIER_EXCLUSIVE"), *dcap_uma = getenv("COLI_VK_DEVICE_CAP_MB");
+        if (avail > 0 && !(ex_uma && *ex_uma == '0') && !(dcap_uma && *dcap_uma) &&
+            T.c.ram_given && T.c.ram_reserve > T.c.ram_floor &&
+            v41_uma_target_ok(eng, coli_vk_device_name())) {
+            const char *ram_env = getenv("RAM_GB");
+            uma_reclaim = 1;
+            ram_room = v41_uma_reclaim_room(avail, T.c.ram_reserve, T.c.ram_floor,
+                                            T.c.dense_bytes, T.c.ram_later,
+                                            ram_env && *ram_env ? atof(ram_env) : 0.0);
+        }
+#endif
         want = ram_room / 4;
 #if defined(COLI_VULKAN) && !defined(VKT_PLAN_GB_ENV)
         if (avail > 0) want = v41_uma_bytes(ram_room, eng, coli_vk_device_name());
@@ -4176,6 +4194,20 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
         } else if (want_st)
             fprintf(stderr, VKT_TAG " tier %s: no room for streaming slots beside the residents, cold experts stay on the CPU\n", eng);
     }
+#if V41_UMA_SLOTS && !defined(VKT_PLAN_GB_ENV)
+    if (T.uma && !strcmp(eng, "deepseek_v41") &&
+        v41_uma_target_ok(eng, coli_vk_device_name())) {
+        fit = v41_slot_limit(fit, V41_UMA_SLOTS);
+        /* Account for block fragmentation and staging before returning slack
+         * to the CPU planner. Never inflate the original byte budget. */
+        size_t per = blk / T.exp_bytes;
+        if (per) {
+            size_t slots = (size_t)fit + (T.st_ok ? (size_t)T.st_slots : 0);
+            double bytes = (double)((slots + per - 1) / per) * blk + T.x_budget;
+            if (bytes < want) want = bytes;
+        }
+    }
+#endif
     T.max_resident = (int)fit;
     T.dmax[0] = (int)fit;
     T.budget = (size_t)want;
@@ -4193,6 +4225,10 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
         T.routed_at = calloc((size_t)T.c.layers * T.c.experts, sizeof(uint32_t));
         T.layer_seq = calloc((size_t)T.c.layers, sizeof(uint32_t));
         if (!T.routed_at || !T.layer_seq) { free(T.routed_at); free(T.layer_seq); T.routed_at = T.layer_seq = NULL; T.excl = 0; }
+    }
+    if (uma_reclaim && T.excl && T.budget > 0 && T.c.ram_given) {
+        size_t give = v41_uma_give_bytes(T.budget, T.c.ram_reserve, T.c.ram_floor);
+        if (give > 0) T.c.ram_given(T.c.ram_ctx, give);
     }
     const char *bal = getenv("COLI_VK_TIER_BALANCE");
     T.balance = T.c.in_ram != NULL && !(bal && *bal == '0');
@@ -4289,6 +4325,16 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
     return 1;
 }
 
+#if defined(V41_CACHE_METRICS) && defined(__linux__) && !defined(VKT_PLAN_GB_ENV)
+/* Engine thread, at a completed turn boundary. */
+void vkt_cache_snapshot(unsigned long long counts[5]) {
+    counts[0] = T.dres[0];
+    counts[1] = T.dmax[0];
+    counts[2] = T.served;
+    counts[3] = T.routed;
+    counts[4] = T.evictions;
+}
+#endif
 void vkt_report(const char *scope, unsigned long long ram_hits, unsigned long long disk_loads) {
     if (!T.s) return;
     ColiVkPoolStats ps; coli_vk_pool_stats(1, &ps);

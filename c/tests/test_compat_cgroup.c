@@ -237,6 +237,79 @@ int main(void) {
     check(compat_cgroup_cpu_quota(root, proc, &q) && q > 0.49 && q < 0.51,
           "sub-core quota 0.5 cores");
 
+    /* --- Linux UMA GPUReclaim (TTM page pool) tests --- */
+    char mi[512];
+    tree(38, "0::/\n");
+    V2(38, "", "32212254720\n", "7650000000\n", NULL);
+    put("t38/meminfo",
+        "MemTotal:       32820000 kB\n"
+        "MemAvailable:   20255000 kB\n"
+        "AnonPages:       2400000 kB\n"
+        "SUnreclaim:       330000 kB\n"
+        "GPUActive:       5085000 kB\n"
+        "GPUReclaim:            0 kB\n");
+    snprintf(mi, sizeof mi, "%s/t38/meminfo", base);
+    double u_clean = compat_linux_uma_avail_gb(mi, root, proc, 18.0e9);
+    check(u_clean > 20.74 && u_clean < 20.75,
+          "clean RAM (GPUReclaim 0): matches MemAvailable (20.74 GB)");
+
+    tree(39, "0::/\n");
+    V2(39, "", "32212254720\n", "7650000000\n", NULL);
+    put("t39/meminfo",
+        "MemTotal:       32820000 kB\n"
+        "MemAvailable:   11080000 kB\n"
+        "AnonPages:       2400000 kB\n"
+        "SUnreclaim:       330000 kB\n"
+        "GPUActive:       5085000 kB\n"
+        "GPUReclaim:      9175000 kB\n");
+    snprintf(mi, sizeof mi, "%s/t39/meminfo", base);
+    double u_ttm = compat_linux_uma_avail_gb(mi, root, proc, 18.0e9);
+    check(u_ttm > 20.74 && u_ttm < 20.75 && u_ttm == u_clean,
+          "post-handoff TTM pool (GPUReclaim 9.40 GB): matches clean-boot UMA budget");
+
+    double u_heap = compat_linux_uma_avail_gb(mi, root, proc, 2.0e9);
+    check(u_heap > 13.34 && u_heap < 13.35,
+          "GPUReclaim credit is bounded by free Vulkan heap budget (2.0 GB)");
+    check(compat_linux_uma_avail_gb(mi, root, proc, 0.0) < 11.35,
+          "zero free Vulkan heap credits zero GPUReclaim");
+
+    tree(40, "0::/\n");
+    V2(40, "", "max\n", "1000\n", NULL);
+    put("t40/meminfo",
+        "MemTotal:       32000000 kB\n"
+        "MemAvailable:    4000000 kB\n"
+        "AnonPages:      20000000 kB\n"
+        "SUnreclaim:       500000 kB\n"
+        "GPUActive:       5000000 kB\n"
+        "GPUReclaim:     18000000 kB\n");
+    snprintf(mi, sizeof mi, "%s/t40/meminfo", base);
+    double u_drift = compat_linux_uma_avail_gb(mi, root, proc, 20.0e9);
+    check(u_drift > 6.65 && u_drift < 6.66,
+          "inflated GPUReclaim under high AnonPages+GPUActive is clamped by MemTotal - pinned");
+
+    tree(41, "0::/\n");
+    V2(41, "", "14000000000\n", "8000000000\n", NULL);
+    put("t41/meminfo",
+        "MemTotal:       32820000 kB\n"
+        "MemAvailable:   11080000 kB\n"
+        "AnonPages:       2400000 kB\n"
+        "GPUActive:       5085000 kB\n"
+        "GPUReclaim:      9175000 kB\n");
+    snprintf(mi, sizeof mi, "%s/t41/meminfo", base);
+    double u_cg = compat_linux_uma_avail_gb(mi, root, proc, 18.0e9);
+    check(u_cg > 5.99 && u_cg < 6.01,
+          "tight cgroup memory.max still clamps MemAvailable + GPUReclaim to 6.0 GB");
+
+    tree(42, "0::/\n");
+    V2(42, "", "max\n", "1000\n", NULL);
+    put("t42/meminfo",
+        "MemTotal:       32820000 kB\n"
+        "MemAvailable:   11080000 kB\n");
+    snprintf(mi, sizeof mi, "%s/t42/meminfo", base);
+    double u_old = compat_linux_uma_avail_gb(mi, root, proc, 18.0e9);
+    check(u_old > 11.34 && u_old < 11.35,
+          "older kernel without GPUReclaim falls back cleanly to MemAvailable");
+
     clean();
     rmdir(base);
     if (fails) { printf("test_compat_cgroup: %d failed\n", fails); return 1; }

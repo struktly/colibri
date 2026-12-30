@@ -1263,6 +1263,60 @@ static int vram_first_note_union(ColiExpertStore *store) {
     return expect_pins(store, 3, 6, "note_union with experts 0 and 1 in VRAM");
 }
 
+static int test_expert_store_give_ram(void) {
+    char directory[] = "colibri-v4-give-XXXXXX";
+    char path[256], history[300], error[256];
+    setenv("COLI_V4_AUTOPIN", "0", 1);
+    setenv("COLI_V4_SAVE_USAGE", "0", 1);
+    setenv("COLI_V4_ROWS16", "0", 1);
+    if (!mkdtemp(directory)) { perror("mkdtemp give-ram"); return 1; }
+    snprintf(path, sizeof(path), "%s/model.safetensors", directory);
+    snprintf(history, sizeof(history), "%s/.coli_usage", directory);
+    if (write_fixture_experts(path, 12) != 0) {
+        perror("write give-ram fixture");
+        rmdir(directory);
+        return 1;
+    }
+    ColiDeepSeekV4ExpertStoreOptions options = {
+        directory, 1, 12, 12 * 51, 4, 1, 0, 0
+    };
+    ColiExpertStore *store = NULL;
+    if (coli_deepseek_v4_expert_store_open(&options, &store,
+                                            error, sizeof(error)) != 0) {
+        fprintf(stderr, "%s\n", error);
+        unlink(path); rmdir(directory);
+        return 1;
+    }
+    ColiExpertStoreStats st = {0};
+    int failed = 0;
+    store->ops->stats(store, &st);
+    if (st.capacity_bytes != 12 * 51) failed = 1;
+    if (coli_v4_expert_store_lease_capacity(store, 0) != 12) failed = 1;
+    coli_v4_expert_store_give_ram(store, 6 * 51, 8);
+    store->ops->stats(store, &st);
+    if (st.capacity_bytes != 8 * 51) failed = 1;
+    if (coli_v4_expert_store_lease_capacity(store, 0) != 8) failed = 1;
+    coli_v4_expert_store_give_ram(store, 100 * 51, 6);
+    store->ops->stats(store, &st);
+    if (st.capacity_bytes != 6 * 51) failed = 1;
+    if (coli_v4_expert_store_lease_capacity(store, 0) != 6) failed = 1;
+    for (int e = 0; !failed && e < 10; e++) {
+        ColiExpertView view;
+        if (coli_expert_lookup(store, (ColiExpertKey){0, e}, &view) != 0) {
+            failed = 1;
+            break;
+        }
+        coli_expert_release(store, &view);
+    }
+    store->ops->stats(store, &st);
+    if (st.resident_bytes != 6 * 51) failed = 1;
+    store->ops->destroy(store);
+    unlink(history);
+    unlink(path);
+    rmdir(directory);
+    return failed;
+}
+
 static int test_expert_store_vram_first(void) {
     char directory[] = "colibri-v4-vram-XXXXXX";
     char path[256], history[300], error[256];
@@ -3243,6 +3297,10 @@ int main(int argc, char **argv) {
     }
     if (test_expert_store_miss_scaling() != 0) {
         fprintf(stderr, "FAIL: test_expert_store_miss_scaling\n");
+        return 1;
+    }
+    if (test_expert_store_give_ram() != 0) {
+        fprintf(stderr, "FAIL: test_expert_store_give_ram\n");
         return 1;
     }
     if (test_expert_store_vram_first() != 0) {

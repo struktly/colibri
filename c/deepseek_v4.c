@@ -1598,6 +1598,7 @@ static int build_runtime_plan(ColiV4Engine *engine,
 /* Dense weights on the Vulkan device only (deepseek_v4_internal.h): set by the engine
  * binary built with VK=1, NULL in every other link. */
 ColiV4DenseDeviceDecide coli_v4_dense_device_decide;
+int (*coli_v4_dense_device_integrated)(void);
 
 /* The bytes of the first `layers` dense layers a device may hold alone
  * (coli_v4_dense_device_only_tensor). */
@@ -1666,12 +1667,17 @@ int coli_v4_expert_store_open_planned(
     }
     engine->dense_resident.device_only = device_bytes != 0;
     engine->dense_resident.device_bytes = device_bytes;
-    if (dense_bytes > plan.planner_available_bytes - fixed) {
+    /* Integrated UMA GPUs keep the single device copy in shared physical RAM,
+     * so price those bytes once when sizing the remaining expert pool. */
+    uint64_t uma_dense = (device_bytes && coli_v4_dense_device_integrated &&
+                          coli_v4_dense_device_integrated())
+        ? device_bytes : 0;
+    if (dense_bytes + uma_dense > plan.planner_available_bytes - fixed) {
         snprintf(error, error_size, "resident V4 tiers exceed available RAM");
         return -1;
     }
     uint64_t safe_payload = plan.planner_available_bytes - fixed -
-                            dense_bytes;
+                            dense_bytes - uma_dense;
     int requested_head = -1;
     int resident_head = safe_payload >= plan.minimum_expert_bytes +
                                       head_bytes + 256 * MIB;
@@ -1697,7 +1703,7 @@ int coli_v4_expert_store_open_planned(
     }
     plan.expert_cache_bytes = (uint64_t)slots * per_slot;
     runtime->target_expert_cache_bytes = plan.expert_cache_bytes;
-    plan.projected_bytes = fixed + dense_bytes +
+    plan.projected_bytes = fixed + dense_bytes + uma_dense +
         plan.expert_cache_bytes + (resident_head ? head_bytes : 0);
     if (resident_head && coli_v4_head_cache_load(
             engine, engine->target_index, error, error_size)) return -1;
@@ -9974,6 +9980,7 @@ typedef struct {
     int layers;
     int experts_per_layer;
     int slots_per_layer;
+    int max_slots_per_layer;
     uint64_t record_bytes;
     V4ExpertRecord *records;
     V4ExpertSlot *slots;
@@ -10239,7 +10246,7 @@ static void cold_lru_slot(V4ExpertStoreState *state, V4ExpertSlot *slot) {
 
 static V4ExpertSlot *next_empty_slot(V4ExpertStoreState *state, int layer) {
     int next = state->allocated_per_layer[layer];
-    if (next >= state->slots_per_layer) return NULL;
+    if (next >= state->max_slots_per_layer) return NULL;
     return layer_slots(state, layer) + next;
 }
 
@@ -10763,6 +10770,7 @@ int coli_deepseek_v4_expert_store_open(
     }
     if (state->slots_per_layer > state->experts_per_layer)
         state->slots_per_layer = state->experts_per_layer;
+    state->max_slots_per_layer = state->slots_per_layer;
     state->slots = calloc((size_t)state->layers * state->slots_per_layer,
                           sizeof(*state->slots));
     state->allocated_per_layer = calloc(
@@ -12061,7 +12069,7 @@ int coli_v4_expert_store_lease_capacity(ColiExpertStore *store, int layer) {
     V4ExpertStoreState *state = store->state;
     pthread_mutex_lock(&state->mutex);
     int capacity = state->pool_layer >= 0 && state->pool_layer == layer
-        ? state->layers * state->slots_per_layer : state->slots_per_layer;
+        ? state->layers * state->max_slots_per_layer : state->max_slots_per_layer;
     pthread_mutex_unlock(&state->mutex);
     return capacity;
 }
@@ -12296,9 +12304,13 @@ int coli_v4_expert_store_prewarm(ColiExpertStore *store) {
     policy->prewarmed = 1;
     V4ExpertStoreState *state = store->state;
     int layers = state->layers, experts = state->experts_per_layer;
-    int per_layer = state->slots_per_layer < experts
-        ? state->slots_per_layer : experts;
-    int every = per_layer >= experts;
+    int per_layer = state->max_slots_per_layer < experts
+        ? state->max_slots_per_layer : experts;
+    int has_dev_tier = 0;
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+    has_dev_tier = coli_v4_expert_store_device_tier != NULL;
+#endif
+    int every = per_layer >= experts && !has_dev_tier;
     if (!every && !policy->history_total) {
         fprintf(stderr, "[v4] expert cache: %d of %d experts per layer fit and no "
                 "usage history says which, so it fills as experts are used\n",
@@ -12315,16 +12327,23 @@ int coli_v4_expert_store_prewarm(ColiExpertStore *store) {
                 keys[count++] = (ColiExpertKey){layer, expert};
             continue;
         }
-        /* the per_layer most selected, ties to the lower id; never selected ones stay out */
+        /* the per_layer most selected not already held on the device tier */
         const uint64_t *use = policy->usage + (size_t)layer * experts;
         for (int expert = 0; expert < experts; expert++) order[expert] = expert;
-        for (int rank = 0; rank < per_layer; rank++) {
+        int taken = 0;
+        for (int rank = 0; rank < experts && taken < per_layer; rank++) {
             int best = rank;
             for (int j = rank + 1; j < experts; j++)
                 if (use[order[j]] > use[order[best]]) best = j;
             int chosen = order[best]; order[best] = order[rank]; order[rank] = chosen;
             if (!use[chosen]) break;
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+            if (coli_v4_expert_store_device_tier &&
+                coli_v4_expert_store_device_tier(layer, chosen) == 2)
+                continue;
+#endif
             keys[count++] = (ColiExpertKey){layer, chosen};
+            taken++;
         }
     }
     free(order);
@@ -12584,6 +12603,45 @@ void coli_v4_expert_store_emit_hits(ColiExpertStore *store) {
     fflush(stdout);
     free(bitmap);
     free(hex);
+}
+
+void coli_v4_expert_store_give_ram(ColiExpertStore *store, size_t bytes, int floor_slots) {
+    if (!store || !store->state || !bytes) return;
+    V4HotPolicy *policy = hot_find(store);
+    if (!policy) return;
+    V4ExpertStoreState *state = store->state;
+    pthread_mutex_lock(&state->mutex);
+    if (state->layers < 1 || !state->record_bytes) {
+        pthread_mutex_unlock(&state->mutex);
+        return;
+    }
+    uint64_t per = (uint64_t)state->layers * state->record_bytes;
+    int cut = (int)(((uint64_t)bytes + per - 1) / per);
+    int minimum_slots = state->experts_per_layer < 6 ? state->experts_per_layer : 6;
+    int floor_cap = floor_slots > minimum_slots ? floor_slots : minimum_slots;
+    if (floor_cap > state->max_slots_per_layer) floor_cap = state->max_slots_per_layer;
+    int was = state->max_slots_per_layer;
+    int cap = was - cut;
+    if (cap < floor_cap) cap = floor_cap;
+    for (int l = 0; l < state->layers; l++)
+        if (state->allocated_per_layer[l] > cap) cap = state->allocated_per_layer[l];
+    if (cap > was) cap = was;
+    state->max_slots_per_layer = cap;
+    state->stats.capacity_bytes = (uint64_t)state->layers * (uint64_t)cap * state->record_bytes;
+    int max_pins = cap - minimum_slots;
+    if (max_pins < 0) max_pins = 0;
+    if (policy->pin_count > max_pins) {
+        policy->pin_count = max_pins;
+        for (int i = 0; i < state->layers * max_pins; i++)
+            policy->pins[i] = -1;
+        if (policy->history_seeded)
+            for (int l = 0; l < state->layers; l++)
+                hot_repin_locked(policy, state, l);
+    }
+    pthread_mutex_unlock(&state->mutex);
+    fprintf(stderr, "[VK] deepseek_v4: the tier took %.1f GiB of the RAM the expert cache was sized from: "
+                    "%d slots a layer, not %d\n",
+            bytes / 1073741824.0, cap, was);
 }
 
 double coli_v4_expert_store_disk_sec(ColiExpertStore *store) {
@@ -18210,6 +18268,11 @@ static int v4_tier_mx_wanted(void) {
     const char *e = getenv("COLI_V4_TIER_MXFP4");
     return !(e && *e == '0');
 }
+static int g_v4_cache_floor;
+static void v4_vk_ram_given(void *ctx, size_t bytes) {
+    coli_v4_expert_store_give_ram((ColiExpertStore *)ctx, bytes, g_v4_cache_floor);
+}
+
 static void v4_vk_tier_start(const ColiV4Engine *engine) {
     const ColiDeepSeekV4Config *c = &engine->config;
     ColiExpertStore *store = engine->experts;
@@ -18277,14 +18340,26 @@ static void v4_vk_tier_start(const ColiV4Engine *engine) {
         fprintf(stderr, "%s tier deepseek_v4: the checkpoint's FP4 experts go to the device as MXFP4 blocks (the same "
                         "values; COLI_V4_TIER_MXFP4=0: as the checkpoint has them)\n", XT_TAG);
     }
+    int floor_slots = c->num_experts_per_tok + 2;
+    {
+        const char *fe = getenv("V4_CACHE_FLOOR");
+        if (fe && *fe && atoi(fe) > 0) floor_slots = atoi(fe);
+        if (floor_slots < c->num_experts_per_tok) floor_slots = c->num_experts_per_tok;
+        if (floor_slots > c->n_routed_experts) floor_slots = c->n_routed_experts;
+    }
+    size_t floor_bytes = (size_t)floor_slots * (size_t)c->num_hidden_layers * (size_t)record;
+    size_t reserve_bytes = st.capacity_bytes > st.resident_bytes
+        ? (size_t)(st.capacity_bytes - st.resident_bytes) : 0;
+    if (floor_bytes > reserve_bytes) floor_bytes = reserve_bytes;
+    g_v4_cache_floor = floor_slots;
     VktConfig vc = {.engine = "deepseek_v4", .layers = c->num_hidden_layers,
                     .experts = c->n_routed_experts, .hidden = c->hidden_size,
                     .inter = c->moe_intermediate_size, .topk = c->num_experts_per_tok,
                     .gate_up = gu, .down = dn, .layer_gate_up = lgu, .layer_down = ldn,
                     .act = VKT_ACT_SWIGLU_V4,
                     .act_limit = c->swiglu_limit, .max_rows = 128 * c->num_experts_per_tok,
-                    .ram_reserve = st.capacity_bytes > st.resident_bytes
-                        ? (size_t)(st.capacity_bytes - st.resident_bytes) : 0,
+                    .ram_reserve = reserve_bytes,
+                    .ram_floor = floor_bytes, .ram_given = v4_vk_ram_given,
                     .ram_later = v4_state_later(engine),
                     /* what the device has still to take: matrices placed already
                      * (the dense weights on the device only) are in its usage */
@@ -18664,9 +18739,15 @@ static void v4_vk_open(const ColiV4Engine *engine) {
 }
 
 /* Before the engine opens: the RAM plan may put the dense layers on the device only. */
+#ifdef COLI_VULKAN
+static int v4_dho_integrated(void) {
+    return g_v4_vk_ready && coli_vk_device_integrated();
+}
+#endif
 static void v4_vk_hooks(void) {
 #ifdef COLI_VULKAN
     coli_v4_dense_device_decide = v4_dho_decide;
+    coli_v4_dense_device_integrated = v4_dho_integrated;
     coli_v4_dense_place = v4_dho_place;
     coli_v4_dense_device_lost = v4_dho_lost;
     coli_v4_dense_reread = v4_dho_reread;
