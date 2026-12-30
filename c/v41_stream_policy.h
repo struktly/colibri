@@ -17,7 +17,7 @@ static inline long long v41_slot_limit(long long fit, int ceiling) {
 }
 
 /* Rank only eligible victims. Keep the actual reservation clock untouched.
- * Four reuses buy at most four layer sweeps of the shared clock. */
+ * Four reuses buy at most four times the layer count in ticks. */
 static inline uint64_t v41_rank(uint64_t used, unsigned hits, unsigned layers) {
     uint64_t bonus = (uint64_t)(hits > 4 ? 4 : hits) * layers;
     if (!used) return 0;
@@ -27,6 +27,9 @@ static inline uint64_t v41_rank(uint64_t used, unsigned hits, unsigned layers) {
 /* Use a short local history with up to 16 global observations as a prior.
  * Count suppressed guesses too so a cold layer can recover. */
 typedef struct { uint32_t hits, samples; } V41History;
+static inline int v41_recurrent(V41History h) {
+    return h.samples < 8 || 2ULL * h.hits >= h.samples;
+}
 static inline void v41_observe(V41History *h, int hit) {
     if (h->samples >= 64) { h->samples /= 2; h->hits /= 2; }
     h->samples++;

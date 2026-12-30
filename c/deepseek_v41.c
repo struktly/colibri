@@ -2114,8 +2114,12 @@ static int v41_victim_except(Model *m, const LCache *cache, const char *kind, in
         }
         if (dev >= 0) { XT(ram_gave)(); oldest = dev; }
         if (oldest >= 0) {
-            m->replacements++;
-            m->hot_replacements += cache->slot[oldest].reuse >= 2;
+            /* The fetch-ahead worker can replace a different layer concurrently. */
+            if (v41_reuse_step && cache->slot[oldest].eid >= 0) {
+                __atomic_fetch_add(&m->replacements, 1, __ATOMIC_RELAXED);
+                if (cache->slot[oldest].reuse >= 2)
+                    __atomic_fetch_add(&m->hot_replacements, 1, __ATOMIC_RELAXED);
+            }
             return oldest;
         }
         sched_yield();
@@ -4274,8 +4278,7 @@ static int prefetch_held(Model *m, int layer, int e) {
 }
 /* Until a rank has a few dozen guesses behind it, it is read. */
 static int prefetch_rank_ok(int layer, int r) {
-    if (v41_reuse_step && !g_pf_fixed && g_pf.history[layer][r].samples >= 8 &&
-        2 * g_pf.history[layer][r].hits < g_pf.history[layer][r].samples) return 0;
+    if (v41_reuse_step && !g_pf_fixed && !v41_recurrent(g_pf.history[layer][r])) return 0;
     if (!g_pf_fixed)
         return v41_predict(g_pf.history[layer][r], g_pf.hit[r], g_pf.tried[r], g_pf_min);
     if (g_pf_min <= 0 || g_pf.tried[r] < 64) return 1;
@@ -7306,7 +7309,8 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
             unsigned long long tier[5] = {0};
             vkt_cache_snapshot(tier);
             unsigned long long counts[] = {++seq, tier[0], tier[1], tier[2], tier[3], tier[4],
-                turn_hits, turn_miss, m->replacements, m->hot_replacements,
+                turn_hits, turn_miss, __atomic_load_n(&m->replacements, __ATOMIC_RELAXED),
+                __atomic_load_n(&m->hot_replacements, __ATOMIC_RELAXED),
                 g_pf.read, g_pf.used, (unsigned long long)((m->t_disk - disk0) * 1e6)};
             if (fd >= 0 && pwrite(fd, counts, sizeof counts, 0) != (ssize_t)sizeof counts) {
                 close(fd);
@@ -7324,7 +7328,8 @@ static void serve_loop(Model *m, Tok *tokenizer, const char *snap) {
         if (v41_reuse_step)
             fprintf(stderr, "[v41-cache] hits=%llu misses=%llu disk_s=%.3f total_evictions=%llu total_hot_evictions=%llu\n",
                     (unsigned long long)turn_hits, (unsigned long long)turn_miss, m->t_disk - disk0,
-                    (unsigned long long)m->replacements, (unsigned long long)m->hot_replacements);
+                    (unsigned long long)__atomic_load_n(&m->replacements, __ATOMIC_RELAXED),
+                    (unsigned long long)__atomic_load_n(&m->hot_replacements, __ATOMIC_RELAXED));
 #endif
 #ifdef COLI_VULKAN
         v41c_report();   /* the dense chain's line, when it ran */

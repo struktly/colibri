@@ -19,6 +19,9 @@ int main(void) {
     assert(v41_prefetch_count(6, 6, 6) == 0);
     assert(v41_prefetch_count(1, 8, 6) == 1);
     assert(v41_prefetch_count(6, 16, 6) == 6);
+    assert(v41_recurrent((V41History){0,7}));
+    assert(!v41_recurrent((V41History){3,8}));
+    assert(v41_recurrent((V41History){4,8}));
     V41History cold = {0}, hot = {0};
     assert(v41_predict(cold, 0, 0, 40));
     for (int i = 0; i < 128; i++) {
