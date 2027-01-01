@@ -64,17 +64,17 @@ static inline double v41_uma_bytes(double spare, const char *engine, const char 
     double base = spare / 4;
     if (spare <= 0 || !v41_uma_target_ok(engine, device)) return base;
     /* Unified AMD memory: CPU and GPU share one physical pool, so once duplicate
-     * CPU expert slots are reclaimed down to the staging floor, give 75% of the
-     * remaining spare pool to persistent Vulkan GPU experts without an artificial
-     * 3 GiB ceiling. */
-    double target = spare * 0.75;
+     * CPU expert slots are reclaimed down to the staging floor, give 88% of the
+     * remaining spare pool to persistent Vulkan GPU experts while leaving 12%
+     * proportional slack on top of the fixed 2.5 GiB host/prefill reserve. */
+    double target = spare * 0.88;
     return target > base ? target : base;
 }
 
 static inline double v41_uma_reclaim_room(double avail, size_t ram_reserve, size_t ram_floor,
                                           size_t dense_bytes, size_t ram_later, double user_ram_gb) {
     const double gib = 1073741824.0;
-    double room = avail - (double)ram_floor - (double)dense_bytes - (double)ram_later - 3.5 * gib;
+    double room = avail - (double)ram_floor - (double)dense_bytes - (double)ram_later - 2.5 * gib;
     if (user_ram_gb > 0 && user_ram_gb * 1e9 < avail) {
         double lim = user_ram_gb * 1e9 - (double)ram_floor - (double)dense_bytes - (double)ram_later - 2.0 * gib;
         double min_reclaim = ram_reserve > ram_floor ? (double)(ram_reserve - ram_floor) : 0.0;

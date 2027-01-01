@@ -4030,8 +4030,16 @@ int vkt_init(const VktConfig *cfg, uint32_t *const *heat) {
     if (plan_gb && atof(plan_gb) > 0) want = atof(plan_gb) * 1e9;
     else
 #endif
-    if (cap && *cap) want = atof(cap) * GiB;
-    else if (T.uma) {
+    if (cap && *cap) {
+        want = atof(cap) * GiB;
+#if defined(COLI_VULKAN) && !defined(VKT_PLAN_GB_ENV)
+        const char *ex_uma = getenv("COLI_VK_TIER_EXCLUSIVE"), *dcap_uma = getenv("COLI_VK_DEVICE_CAP_MB");
+        if (T.uma && !(ex_uma && *ex_uma == '0') && !(dcap_uma && *dcap_uma) &&
+            T.c.ram_given && T.c.ram_reserve > T.c.ram_floor &&
+            v41_uma_target_ok(eng, coli_vk_device_name()))
+            uma_reclaim = 1;
+#endif
+    } else if (T.uma) {
         double avail = (double)mem_available();
 #if defined(COLI_VULKAN) && !defined(VKT_PLAN_GB_ENV)
         if (v41_uma_target_ok(eng, coli_vk_device_name())) {
