@@ -1902,7 +1902,15 @@ static int expert_read_depth(void) {
  * assumed. A resumed PREFILL is exact (docs/deepseek-v41.md records the split
  * measurements), so a prompt that only ever grows without generated text in
  * between -- an agent resending a document, a tool loop -- reuses losslessly. */
-static int kv_prefix_on(void){ const char *e = getenv("COLI_KV_PREFIX"); return e && *e != '0'; }
+static int kv_prefix_on(void) {
+    int uma_amd = 0;
+#ifdef COLI_VULKAN
+    if (g_vk_ready && !xt_cuda() && coli_vk_device_shares_ram() &&
+        v41_uma_target_ok("deepseek_v41", coli_vk_device_name()))
+        uma_amd = 1;
+#endif
+    return v41_uma_kv_prefix_on(getenv("COLI_KV_PREFIX"), uma_amd);
+}
 
 static int expert_direct(void) {
     static int on = -1;

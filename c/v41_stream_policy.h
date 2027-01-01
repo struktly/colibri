@@ -108,4 +108,13 @@ static inline int v41_uma_reuse_active(int uma_amd, int slot_ceiling, int tier_r
     if (slot_ceiling > 0) return 1;
     return tier_ready && topk > 0 && ecap > 0 && ecap <= 2 * topk;
 }
+
+/* Multi-turn live KV prefix reuse: opt-in elsewhere so cold-prefill parity is
+ * preserved by default, but enabled by default on AMD UMA where routed experts
+ * stream from disk and re-prefilling prior assistant replies dominates TTFT.
+ * Explicit COLI_KV_PREFIX=0/1 always wins. */
+static inline int v41_uma_kv_prefix_on(const char *env, int uma_amd) {
+    if (env && *env) return *env != '0';
+    return uma_amd ? 1 : 0;
+}
 #endif
