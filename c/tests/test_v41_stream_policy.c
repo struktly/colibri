@@ -38,10 +38,10 @@ int main(void) {
     assert(v41_uma_target_ok("deepseek_v4", "AMD Radeon Graphics"));
     assert(!v41_uma_target_ok("other", "AMD Radeon"));
     assert(!v41_uma_target_ok("deepseek_v41", "llvmpipe"));
-    assert(v41_uma_bytes(2*g, "deepseek_v41", "AMD Radeon") == 1.5*g);
-    assert(v41_uma_bytes(8*g, "deepseek_v41", "AMD") == 6*g);
-    assert(v41_uma_bytes(16*g, "deepseek_v41", "AMD") == 12*g);
-    assert(v41_uma_bytes(12*g, "deepseek_v4", "AMD Radeon") == 9*g);
+    assert(v41_uma_bytes(2*g, "deepseek_v41", "AMD Radeon") == 1.76*g);
+    assert(v41_uma_bytes(8*g, "deepseek_v41", "AMD") == 7.04*g);
+    assert(v41_uma_bytes(16*g, "deepseek_v41", "AMD") == 14.08*g);
+    assert(v41_uma_bytes(12*g, "deepseek_v4", "AMD Radeon") == 10.56*g);
     assert(v41_uma_bytes(8*g, "other", "AMD") == 2*g);
     assert(v41_uma_bytes(8*g, "deepseek_v41", "other") == 2*g);
 
@@ -56,7 +56,10 @@ int main(void) {
 
     const size_t gb_i = (size_t)1 << 30;
     double room_vm = v41_uma_reclaim_room(18.0 * g, 6 * gb_i, 2 * gb_i, 0, 512 * mb, 24.0);
-    assert(room_vm == 12.0 * g);
+    assert(room_vm == 13.0 * g);
+    double vm201_room = v41_uma_reclaim_room(19.32 * g, 6 * gb_i, (size_t)(2.82 * g), 0, 512 * mb, 24.0);
+    double vm201_tier = v41_uma_bytes(vm201_room, "deepseek_v41", "AMD Radeon 8060S");
+    assert(vm201_tier > 11.7 * g && vm201_tier < 12.0 * g);
     double room_capped = v41_uma_reclaim_room(48.0 * g, 3 * gb_i, 1 * gb_i, 0, 0, 8.0);
     assert(room_capped < 6.0 * g && room_capped > 4.0 * g);
     assert(v41_uma_give_bytes(9 * gb_i, 14 * gb_i, 3 * gb_i) == 9 * gb_i);
