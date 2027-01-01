@@ -73,5 +73,13 @@ int main(void) {
     assert(!v41_uma_reuse_active(1, 0, 1, 13, 6));
     assert(!v41_uma_reuse_active(1, 0, 1, 16, 6));
     assert(!v41_uma_reuse_active(1, 0, 0, 8, 6));
+    assert(!v41_uma_kv_prefix_on(NULL, 0));
+    assert(!v41_uma_kv_prefix_on("", 0));
+    assert(v41_uma_kv_prefix_on("1", 0));
+    assert(!v41_uma_kv_prefix_on("0", 0));
+    assert(v41_uma_kv_prefix_on(NULL, 1));
+    assert(v41_uma_kv_prefix_on("", 1));
+    assert(v41_uma_kv_prefix_on("1", 1));
+    assert(!v41_uma_kv_prefix_on("0", 1));
     return 0;
 }
