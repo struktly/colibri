@@ -87,9 +87,9 @@ typedef struct {
     int win_valid;
     VkcBuf *xs, *xn, *mix, *hpa, *hpf, *col, *nrm, *qa, *qr, *q, *kv, *heads, *grp, *br, *craw, *cscr;
     VkcBuf *iq, *ihw, *isc, *mask, *list, *cs, *erows, *ekv, *gs, *us, *hs, *ds;
-    VkcBuf *h2d, *mh, *xd, *hpd, *pull, *routed;
+    VkcBuf *h2d, *mh, *xd, *hpd, *pull, *routed, *lnx, *gsc, *gsc2;
     size_t wcap;                               /* score columns per row */
-    float *host_routed;
+    float *host_routed, *host_sc, *host_nx;
     unsigned long long forwards;
     double host_ms;
     VkcKvSplit ks;                             /* the compressed rows split past the device's budget (ks.on) */
@@ -100,7 +100,7 @@ typedef struct {
     VkcBuf *cmd, *ld;                          /* the handoff: the candidate mask and the index list, down */
     VkcBuf *lw_xs, *lw_hp, *lw_ds;             /* a prompt layer by layer: every row's streams, FFN mix, shared expert, */
     VkcBuf *lw_list, *lw_mask;                 /* list (the selection an index source left for the layers after it) and candidate mask */
-    float *lw_in, *lw_out;                     /* and the routed experts' rows, in and out (host) */
+    float *lw_in, *lw_out, *lw_sc;             /* and the routed experts' rows and router logits, in and out (host) */
     size_t lw_cap;
     /* KV_SLOTS > 1 (serve_mux): a place a conversation, its window rings, compressed rows and index keys on the
      * device behind their own watermarks (v41c_place_*); pl_cur the place the chain's arrays are now */
@@ -722,7 +722,7 @@ static void v41c_layer_free(V41Chain *ch, Model *m, int i) {
     for (size_t k = 0; k < sizeof bs / sizeof *bs; k++) { vkc_free(*bs[k]); *bs[k] = NULL; }
     ch->ccap[i] = ch->kv_valid[i] = 0;
     const W8 *w8[] = {&l->wq_a, &l->wq_b, &l->wkv, &l->wo_a, &l->wo_b, &l->sh_w1, &l->sh_w3, &l->sh_w2, &l->idx_wq_b, &l->eng_wkv};
-    const WB *wb[] = {&l->comp_wkv, &l->comp_wgate, &l->idx_wk, &l->idx_wproj};
+    const WB *wb[] = {&l->comp_wkv, &l->comp_wgate, &l->idx_wk, &l->idx_wproj, &l->gate_w};
     if (ch->d) {   /* the second device's own copies */
         for (size_t k = 0; k < sizeof w8 / sizeof *w8; k++) v41c_d2_forget(w8[k]->q);
         for (int g = 1; g < m->c.o_groups && v41c_woa_groups(&l->wo_a, m->c.o_groups, m->c.o_lora); g++)
@@ -881,6 +881,8 @@ static int v41c_setup_dev(Model *m, int d) {
                          "%.1f MiB of parameters, %zu matrices (%.1f MiB) on the device\n", N, nsrc, nidx, neng, H, n * 4 / 1048576.0,
                  tensors, bytes / 1048576.0);
     vkc_fit_placed(nmc, fit);
+    if (coli_vk_dense() && (d || !g_v41_partial))
+        for (int i = lo; i < lo + N; i++) (void)v41c_wb(&m->L[i].gate_w);
     return 1;
 }
 static int v41c_setup(Model *m) { return v41c_setup_dev(m, 0); }
@@ -997,7 +999,9 @@ static int v41c_scratch(V41Chain *ch, Model *m, int rows, int ctx) {
              v41c_res(&ch->ekv, r * (size_t)D * (H + 1), VKC_DEV) && v41c_res(&ch->gs, r * c->moe_inter, VKC_DEV) &&
              v41c_res(&ch->us, r * c->moe_inter, VKC_DEV) && v41c_res(&ch->hs, r * c->moe_inter, VKC_DEV) &&
              v41c_res(&ch->ds, r * D, VKC_DEV) && v41c_res(&ch->h2d, r * D, VKC_DOWN) && v41c_res(&ch->mh, r * T * D, VKC_DOWN) &&
-             v41c_res(&ch->xd, r * HD, VKC_DOWN) && v41c_res(&ch->hpd, r * hr, VKC_DOWN) && v41c_res(&ch->routed, r * D, VKC_UP);
+             v41c_res(&ch->xd, r * HD, VKC_DOWN) && v41c_res(&ch->hpd, r * hr, VKC_DOWN) && v41c_res(&ch->routed, r * D, VKC_UP) &&
+             v41c_res(&ch->lnx, (size_t)D, VKC_DEV) && v41c_res(&ch->gsc, r * c->n_routed, VKC_DOWN) &&
+             v41c_res(&ch->gsc2, (size_t)c->n_routed, VKC_DOWN);
     if (ok && ch->ks.on) {     /* the split: a chunk's new compressed rows, the two parts of an attention */
         size_t nc = r / (size_t)ch->rmin + 2;
         if (g_v41c_count >= 0)
@@ -1005,10 +1009,14 @@ static int v41c_scratch(V41Chain *ch, Model *m, int rows, int ctx) {
         else ok = v41c_res(&ch->cnew, nc * hd, VKC_DEV) && v41c_res(&ch->cdn, nc * hd, VKC_DOWN);
     }
     if (!ok || g_v41c_count >= 0) return ok;   /* counting: the buffers only */
+    if (!ch->host_nx && !(ch->host_nx = malloc((size_t)c->n_routed * sizeof(float)))) return 0;
     if (ch->rows < rows) {
         float *hrt = realloc(ch->host_routed, r * D * sizeof(float));
-        if (!hrt) return 0;
-        ch->host_routed = hrt; ch->rows = rows;
+        if (hrt) ch->host_routed = hrt;
+        float *hsc = hrt ? realloc(ch->host_sc, r * c->n_routed * sizeof(float)) : NULL;
+        if (hsc) ch->host_sc = hsc;
+        if (!hrt || !hsc) return 0;
+        ch->rows = rows;
     }
     return 1;
 }
@@ -1300,10 +1308,13 @@ static int v41c_prompt_lw(Model *m, V41Chain *ch, const float *h, int n, int sta
     if (on < 0) { const char *e = getenv("COLI_VK_V41_LAYERWISE"); on = !(e && *e == '0'); }
     if (!on || f->spec || T || ch->lo != 0 || ch->n != L || ch->ks.on || n <= rows) return 0;
     if (ch->lw_cap < (size_t)n) {
-        float *a = realloc(ch->lw_in, (size_t)n * D * sizeof(float)), *b = a ? realloc(ch->lw_out, (size_t)n * D * sizeof(float)) : NULL;
+        float *a = realloc(ch->lw_in, (size_t)n * D * sizeof(float));
         if (a) ch->lw_in = a;
+        float *b = a ? realloc(ch->lw_out, (size_t)n * D * sizeof(float)) : NULL;
         if (b) ch->lw_out = b;
-        if (!a || !b) return 0;
+        float *g = b ? realloc(ch->lw_sc, (size_t)n * c->n_routed * sizeof(float)) : NULL;
+        if (g) ch->lw_sc = g;
+        if (!a || !b || !g) return 0;
         ch->lw_cap = (size_t)n;
     }
     const int cand = v41c_cand_on(c), cs = c->candidate_source;
@@ -1338,6 +1349,7 @@ static int v41c_prompt_lw(Model *m, V41Chain *ch, const float *h, int n, int sta
             while (first < n && first + (n - first < rows ? n - first : rows) <= n - m->ptail_rows) first += rows;
         if (first >= n) continue;
         double ta = now_s();
+        ColiVkTensor *gt = coli_vk_dense() && !g_v41_partial ? v41c_wb(&l->gate_w) : NULL;
         vkt_stream_prefetch(i, n - first);
         for (int c0 = first; c0 < n; c0 += rows) {
             if (coli_prompt_break()) return -2;
@@ -1361,17 +1373,21 @@ static int v41c_prompt_lw(Model *m, V41Chain *ch, const float *h, int n, int sta
                  (!cand || i != cs || vkc_copy(ch->lw_mask, (size_t)c0 * ch->wcap, ch->mask, 0, (size_t)nr * ch->wcap)) &&
                  v41c_post(ch, m, ch->hpa, nr) &&
                  v41c_pre(ch, m, ch->fnf[i], ch->o_hcf[i], ch->hpf, ch->hpa, ch->o_fn[i], nr) &&
-                 vkc_copy(ch->h2d, 0, ch->nrm, 0, (size_t)nr * D) && v41c_shared(ch, m, l, nr) &&
+                 vkc_copy(ch->h2d, 0, ch->nrm, 0, (size_t)nr * D) &&
+                 (!gt || vkc_matmul(gt, ch->nrm, 0, ch->gsc, 0, nr)) && v41c_shared(ch, m, l, nr) &&
                  vkc_copy(ch->lw_xs, (size_t)c0 * HD, ch->xs, 0, (size_t)nr * HD) &&
                  vkc_copy(ch->lw_hp, (size_t)c0 * hr, ch->hpf, 0, (size_t)nr * hr) &&
                  vkc_copy(ch->lw_ds, (size_t)c0 * D, ch->ds, 0, (size_t)nr * D) && vkc_submit(1);
             if (!ok) return -1;
             memcpy(ch->lw_in + (size_t)c0 * D, vkc_ptr(ch->h2d), (size_t)nr * D * sizeof(float));
+            if (gt) memcpy(ch->lw_sc + (size_t)c0 * c->n_routed, vkc_ptr(ch->gsc), (size_t)nr * c->n_routed * sizeof(float));
         }
         m->t_attn += now_s() - ta;
         double t1 = now_s();
+        g_v41_pre_scores = gt ? ch->lw_sc + (size_t)first * c->n_routed : NULL;
         moe_run_at(m, l, &m->cache[i], "layers", i, c->n_routed, c->n_activated, ch->lw_in + (size_t)first * D, n - first,
                    ch->lw_out + (size_t)first * D, 0);
+        g_v41_pre_scores = NULL;
         ch->host_ms += (now_s() - t1) * 1e3;
         for (int c0 = first; c0 < n; c0 += rows) {   /* each chunk's FFN branch into its streams */
             int nr = n - c0 < rows ? n - c0 : rows;
@@ -1544,6 +1560,7 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
         /* a served prompt's STOP or CANCEL between two chunks (prompt_break.h): the caller
          * starts the state over, on the host and on the device (model_reset, v41c_reset) */
         if (coli_prompt_break()) {
+            fa_drain_all();
             free(f.keyl); free(f.praw); free(need); free(outs); free(pres); free(wl); free(cs_); free(er); free(pc);
             return 0;
         }
@@ -1594,10 +1611,15 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
                 ok = vkc_mhc(VKC_MHC_MEAN, ch->xs, NULL, NULL, NULL, ch->mh, &mean);
             }
             double ta = now_s();
+            ColiVkTensor *gt = coli_vk_dense() && (ch->d || !g_v41_partial) ? v41c_wb(&l->gate_w) : NULL;
+            ColiVkTensor *gt2 = gt && !spec && nr == 1 && la_on() && i + 1 < top ? v41c_wb(&m->L[i + 1].gate_w) : NULL;
             ok = ok && v41c_pre(ch, m, ch->fna[i], ch->o_hca[i], ch->hpa, ch->hpf, ch->o_an[i], nr) &&
                  v41c_attention(ch, m, i, &f) && v41c_post(ch, m, ch->hpa, nr) &&
                  v41c_pre(ch, m, ch->fnf[i], ch->o_hcf[i], ch->hpf, ch->hpa, ch->o_fn[i], nr) &&
                  vkc_copy(ch->h2d, 0, ch->nrm, 0, (size_t)nr * D) &&
+                 (!gt || vkc_matmul(gt, ch->nrm, 0, ch->gsc, 0, nr)) &&
+                 (!gt2 || (v41c_norm(ch, ch->col, 0, D, ch->o_fn[i + 1], ch->lnx, 0, D, 1, D, c->norm_eps) &&
+                           vkc_matmul(gt2, ch->lnx, 0, ch->gsc2, 0, 1))) &&
                  (!cand_out || i != cs || vkc_copy(ch->cmd, 0, ch->mask, 0, (size_t)nr * ch->wcap)) && vkc_submit(0);   /* A1 */
             /* while it runs, the tier loads the experts this layer will likely stream (a
              * big prompt chunk only) */
@@ -1605,6 +1627,8 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
             ok = ok && vkc_finish();
             m->t_attn += now_s() - ta;
             if (!ok) break;
+            if (gt) memcpy(ch->host_sc, vkc_ptr(ch->gsc), (size_t)nr * c->n_routed * sizeof(float));
+            if (gt2) memcpy(ch->host_nx, vkc_ptr(ch->gsc2), (size_t)c->n_routed * sizeof(float));
             if (ch->ks.on && ch->sli[i] >= 0) {            /* this chunk's new compressed rows into the host's ckv */
                 int r = c->compress_ratio[i], g0 = pb / r, np = (pb + nr) / r - g0;
                 if (np > 0) memcpy(l->ckv + (size_t)g0 * hd, vkc_ptr(ch->cdn), (size_t)np * hd * sizeof(float));
@@ -1630,8 +1654,12 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
             /* A2: the shared expert, while the host computes the routed experts */
             ok = vkc_begin() && v41c_shared(ch, m, l, nr) && vkc_submit(0);
             double t1 = now_s();
+            g_v41_pre_scores = gt ? ch->host_sc : NULL;
+            g_v41_next_scores = gt2 ? ch->host_nx : NULL;
             moe_run_at(m, l, &m->cache[i], "layers", i, c->n_routed, c->n_activated, (const float *)vkc_ptr(ch->h2d), nr,
                        ch->host_routed, 0);
+            g_v41_pre_scores = NULL;
+            g_v41_next_scores = NULL;
             memcpy(vkc_ptr(ch->routed), ch->host_routed, (size_t)nr * D * sizeof(float));
             ch->host_ms += (now_s() - t1) * 1e3;
             ok = ok && vkc_begin();
@@ -1722,6 +1750,7 @@ static int v41c_forward_seg(Model *m, V41Chain *ch, float *h, float *pre_mix, in
     ch->forwards++;
     return ch->n;
 lost:   /* a frame failed: the device is gone (or would not take a command) */
+    fa_drain_all();
     free(f.keyl); free(f.praw); free(need); free(outs); free(pres); free(wl); free(cs_); free(er); free(pc);
     vkc_frame_failed("deepseek_v41", start, n);   /* the device lost only when it said so (#2793) */
     *lost = 1;
