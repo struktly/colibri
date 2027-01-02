@@ -109,6 +109,25 @@ static inline int v41_uma_reuse_active(int uma_amd, int slot_ceiling, int tier_r
     return tier_ready && topk > 0 && ecap > 0 && ecap <= 2 * topk;
 }
 
+/* Host RAM staging slots per layer kept when unified-memory reclaim transfers
+ * duplicate host cache capacity to the persistent GPU tier: leave 4 spare slots
+ * above topk on AMD UMA so 3 async look-ahead slots fit without evicting hot
+ * reused slots, while remaining <= 2 * topk for v41_uma_reuse_active. */
+static inline int v41_uma_floor_slots(int uma_amd, int topk) {
+    if (topk < 1) return 0;
+    return uma_amd ? topk + 4 : topk + 2;
+}
+
+/* Whether streamed routed GGUF experts should be repacked into 16-row CPU
+ * interleaved layout (V41_ILV16): explicit V41_ILV16=0/1 always wins; when
+ * unset and a GPU expert tier is requested, keep the file's native row layout
+ * so expert reads land zero-copy via O_DIRECT, CPU misses use XT(host_pairs_w)
+ * (gq_rows_f8), and GPU tier promotions avoid gq_r16_unpack. */
+static inline int v41_gx_expert_ilv16(const char *env, int tier_wanted) {
+    if (env && *env) return *env != '0';
+    return tier_wanted ? 0 : 1;
+}
+
 /* Multi-turn live KV prefix reuse: opt-in elsewhere so cold-prefill parity is
  * preserved by default, but enabled by default on AMD UMA where routed experts
  * stream from disk and re-prefilling prior assistant replies dominates TTFT.

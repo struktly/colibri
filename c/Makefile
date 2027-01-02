@@ -3210,6 +3210,9 @@ tests/test_st_missing$(EXE): tests/test_st_missing.c
 tests/test_st_range_rep$(EXE): tests/test_st_range_rep.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 
+tests/test_coli_uring$(EXE): tests/test_coli_uring.c
+	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
+
 tests/test_tier$(EXE): tests/test_tier.c
 	$(CC) $(CFLAGS) $< -o $@ $(LDFLAGS)
 

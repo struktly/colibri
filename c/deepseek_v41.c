@@ -1765,6 +1765,16 @@ static int v41_gx_conv(const Model *m, int layer, int k) {
 static void v41_gx_shape(const Cfg *c, int k, int64_t *out) {   /* rows, columns of w1, w3, w2 */
     out[0] = k == 2 ? c->dim : c->moe_inter; out[1] = k == 2 ? c->moe_inter : c->dim;
 }
+static int v41_gx_tier_wanted(void) {
+    int want = 0;
+#ifdef COLI_VULKAN
+    { const char *vk = getenv("COLI_VULKAN"); if (vk && atoi(vk) && vkt_wanted()) want = 1; }
+#endif
+#ifdef COLI_CUDA
+    { const char *cu = getenv("COLI_CUDA"); if (cu && atoi(cu) && cut_wanted()) want = 1; }
+#endif
+    return want;
+}
 /* A GGUF's routed experts: their types by layer, from each layer's expert 0 (a layer's experts
  * are one tensor in the file, so they share it), and the slots' sizes. */
 static void v41_gx_geometry(Model *m) {
@@ -1776,6 +1786,7 @@ static void v41_gx_geometry(Model *m) {
     m->gx_spec = t && st_ggml_type_any(t->dtype) >= 0;
     if (!m->gx && !m->gx_spec) return;
     const int L = c->n_layers, all = L + (m->gx_spec ? c->n_mtp : 0);
+    const int allow_ilv = v41_gx_expert_ilv16(getenv("V41_ILV16"), v41_gx_tier_wanted());
     m->gx_t = xmalloc((size_t)all * 3 * sizeof(int), "gguf expert types");
     m->gx_h = xmalloc((size_t)all * 3 * sizeof(int), "gguf expert forms");
     m->gx_len = xmalloc((size_t)all * 3 * sizeof(int64_t), "gguf expert bytes");
@@ -1799,7 +1810,7 @@ static void v41_gx_geometry(Model *m) {
             int64_t w = t->nbytes, sc = 0;
             if (type == GQ_MXFP4) { held = -1; w = shape[0] * shape[1] / 2; sc = shape[0] * shape[1] / 32; mx += !stage; }
             else {
-                held = coli_ggml_held_type(type, shape[0], shape[1], "V41_ILV16");
+                held = allow_ilv ? coli_ggml_held_type(type, shape[0], shape[1], "V41_ILV16") : type;
                 w = gq_row_bytes(held, shape[1]) * shape[0];
                 ilv += !stage && held != type;
             }
@@ -1959,6 +1970,8 @@ static void scratch_put(uint8_t *p, int64_t n) {
     if (p) compat_aligned_free(p);
 }
 
+#include "coli_uring.h"
+
 /* Read `n` reserved experts at once. The slot ids are stamped only after every
  * read has landed, so a slot never advertises an expert it does not yet hold. */
 static void expert_fetch(Model *m, const char *kind, int layer,
@@ -1985,9 +1998,58 @@ static void expert_fetch(Model *m, const char *kind, int layer,
         }
     }
     double started = now_s();
+    uint64_t bytes = 0;
+    int used_uring = 0;
+    if (coli_uring_on()) {
+        ColiUringRead *ureq = xmalloc((size_t)total * sizeof(*ureq), "uring read list");
+        uint8_t **raw_bufs = NULL;
+        int64_t *raw_ns = NULL;
+        for (int i = 0; i < total; i++) {
+            const ExpertRead *r = &list[i];
+            const int conv = r->gx_layer >= 0 && v41_gx_conv(m, r->gx_layer, r->part / 2);
+            uint8_t *win = r->slot->base[r->part];
+            if (conv) {
+                if (!raw_bufs) {
+                    raw_bufs = xcalloc((size_t)total, sizeof(*raw_bufs), "uring scratch");
+                    raw_ns = xcalloc((size_t)total, sizeof(*raw_ns), "uring scratch sizes");
+                }
+                raw_bufs[i] = scratch_get(r->t->nbytes + 2 * ST_DIRECT_ALIGN, &raw_ns[i]);
+                win = raw_bufs[i];
+            }
+            ureq[i] = (ColiUringRead){r->t->fd, r->rep, r->t->off, r->t->nbytes, win};
+        }
+        if (coli_uring_read_batch(&m->S, ureq, total, expert_direct())) {
+            used_uring = 1;
+            for (int i = 0; i < total; i++) {
+                const ExpertRead *r = &list[i];
+                if (raw_bufs && raw_bufs[i]) {
+                    const int64_t pad = r->t->off % ST_DIRECT_ALIGN;
+                    const int k = r->part / 2, held = m->gx_h[3 * r->gx_layer + k];
+                    int64_t shape[2];
+                    v41_gx_shape(&m->c, k, shape);
+                    if (held < 0) coli_mxfp4_unblock(r->slot->base[r->part + 1], r->slot->base[r->part],
+                                                     raw_bufs[i] + pad, shape[0] * shape[1] / 32);
+                    else gq_r16_pack(held, r->slot->base[r->part], raw_bufs[i] + pad, (int)shape[0], (int)shape[1]);
+                    scratch_put(raw_bufs[i], raw_ns[i]);
+                    raw_bufs[i] = NULL;
+                }
+                int rep = r->rep;
+                if (st_fd_rep(&m->S, r->t->fd, rep) < 0) rep = 0;
+                __atomic_fetch_add(&g_mir_bytes[rep], (uint64_t)r->t->nbytes, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&g_mir_nread[rep], 1, __ATOMIC_RELAXED);
+                bytes += (uint64_t)r->t->nbytes;
+            }
+        } else if (raw_bufs) {
+            for (int i = 0; i < total; i++)
+                if (raw_bufs[i]) scratch_put(raw_bufs[i], raw_ns[i]);
+        }
+        free(raw_bufs);
+        free(raw_ns);
+        free(ureq);
+    }
+    if (!used_uring) {
     const int depth = expert_read_depth();
     const int threads = depth < total ? depth : total;
-    uint64_t bytes = 0;
     int next_read = 0;
 #if defined(_OPENMP)
     /* Run at the default team width: a narrower region makes libgomp retire and respawn pool
@@ -2035,6 +2097,7 @@ static void expert_fetch(Model *m, const char *kind, int layer,
         __atomic_fetch_add(&g_mir_bytes[rep], (uint64_t)r->t->nbytes, __ATOMIC_RELAXED);
         __atomic_fetch_add(&g_mir_nread[rep], 1, __ATOMIC_RELAXED);
         bytes += (uint64_t)r->t->nbytes;
+    }
     }
     }
     /* Publish the payload pointers only now. A slot that advertises an expert has
@@ -2257,7 +2320,7 @@ static void cache_init(Model *m, LCache *cache, int ecap, int stage) {
          * scratch buffer and copying it again (see the expert reader). */
         s->gt[0] = s->gt[1] = s->gt[2] = -1; s->vk_rows = NULL; s->vk_rows_n = 0;
         for (int part = 0; part < V41_EXPERT_TENSORS; part++) {
-            size_t bytes = (size_t)(stage ? stage_part_bytes(m, part) : slot_part_bytes(m, part)) + ST_DIRECT_ALIGN;
+            size_t bytes = (size_t)(stage ? stage_part_bytes(m, part) : slot_part_bytes(m, part)) + 2 * ST_DIRECT_ALIGN;
             void *window = NULL;
             if (posix_memalign(&window, ST_DIRECT_ALIGN, bytes) != 0) {
                 fprintf(stderr, "OOM allocating expert window (%zu bytes)\n", bytes);
@@ -3774,6 +3837,15 @@ static void fa_wait(void) {
     while (g_fa.busy) pthread_cond_wait(&g_fa.done, &g_fa.mx);
     pthread_mutex_unlock(&g_fa.mx);
 }
+static void fa_drain_all(void) {
+    if (!g_fa.started) return;
+    pthread_mutex_lock(&g_fa.mx);
+    g_fa.stop2 = 1;
+    while (g_fa.have || g_fa.busy || g_fa.busy2 || g_fa.wlayer >= 0)
+        pthread_cond_wait(&g_fa.done, &g_fa.mx);
+    g_fa.rn = g_fa.pn = 0;
+    pthread_mutex_unlock(&g_fa.mx);
+}
 
 /* kind "layers" (the backbone) or "mtp" (a DSpark stage, the tier's extra layer: no
  * history row and no EMAP mark, as on the CPU path) */
@@ -3809,7 +3881,7 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
     fa_stop_ahead(layer);   /* waited for only before this layer's cache is read (fa_wait_ahead) */
     int bids[8], bn = 0;
     const int nl = layer + 1;
-    if (ndev && backbone && rows == 1 && g_v41_next_scores && la_on() && nl < m->c.n_layers && topk <= MOE_TOPK_MAX && la_ready()) {
+    if (backbone && rows == 1 && g_v41_next_scores && la_on() && nl < m->c.n_layers && topk <= MOE_TOPK_MAX && la_ready()) {
         const int E = m->c.n_routed;
         float *sc = xmalloc((size_t)E * sizeof(float), "look-ahead scores");
         int pch[MOE_TOPK_MAX]; float pw[MOE_TOPK_MAX];
@@ -3843,6 +3915,7 @@ static void moe_vk_block(Model *m, Layer *l, LCache *cache, const char *kind, in
         fa_wait_ahead(layer, chosen, want, draws);
         if (g_ph_live) g_ph_lawait += now_s() - tl;
         moe_vk_cpu(m, cache, kind, layer, topk, xc, rows, chosen, weights, want, contrib);
+        if (!ndev && bn > 0) fa_start(m, cache, kind, layer, NULL, NULL, 0, &m->cache[nl], nl, bids, bn);
     }
     PH_MARK(PH_CPUEXP);
     if (with_shared && !shared_first) shared_ffn_down(m, l, xc, rows, shared);
@@ -5835,6 +5908,9 @@ static void forward_full(Model *m, const int *ids, int n, float *logits, int spe
     }
 
     prefetch_wait();   /* a STOP between layers can leave the next layer's read in flight */
+#if defined(COLI_VULKAN) || defined(COLI_CUDA)
+    fa_drain_all();
+#endif
     if (stopped) {
         free(collapsed); free(comb); free(post); free(pre);
         free(residual); free(branch_out); free(branch_in); free(pre_mix); free(h);
@@ -7396,11 +7472,16 @@ static int vk_placed(const void *data) {   /* on the device already (the dense w
     V41Home *h = v41_home_of(data);
     return h && h->gone;
 }
+static int vk_already_up(const void *data, int fmt, int O, int I) {
+    if (vk_placed(data)) return 1;
+    VkEntry *e = vk_find(data, fmt, O, I);
+    return e && e->t != NULL;
+}
 static size_t vk_w8_bytes(const W8 *w) {   /* as the device holds it: fmt 12, an f32 per 32 inputs */
-    if (w->gx || vk_placed(w->q)) return 0;   /* a GGUF's ggml blocks stay on the CPU */
+    if (w->gx || vk_already_up(w->q, 12, w->O, w->I)) return 0;   /* a GGUF's ggml blocks stay on the CPU */
     return w->q ? (size_t)w->O * w->I + (size_t)w->O * ((w->I + FP8_TILE - 1) / FP8_TILE) * 4 : 0;
 }
-static size_t vk_wb_bytes(const WB *w) { return !w->gx && w->w && !vk_placed(w->w) ? (size_t)w->O * w->I * 2 : 0; }
+static size_t vk_wb_bytes(const WB *w) { return !w->gx && w->w && !vk_already_up(w->w, 11, w->O, w->I) ? (size_t)w->O * w->I * 2 : 0; }
 /* The trunk the dense hook would put on the device, for the tier's budget. */
 static size_t vk_dense_bytes(Model *m) {
     if (!coli_vk_dense() || g_v41_partial) return 0;   /* a partial chain: the per-matrix path uploads nothing new */
@@ -7554,6 +7635,7 @@ static void vk_ram_given(void *ctx, size_t bytes) {
             }
         was = lc->cap; now = cap; lc->cap = cap;
     }
+    if (now > 0) m->ecap = now;
     fprintf(stderr, "%s deepseek_v41: the tier's host pool took %.1f GiB of the RAM the expert cache was sized from: %d slots a layer, not %d\n", XT_TAG,
             bytes / 1073741824.0, now, was);
 }
@@ -7671,7 +7753,11 @@ static void vk_tier_start(Model *m, const char *snap, int cap) {
     int floor_slots = c->n_activated;
     {
         const char *fe = getenv("V41_CACHE_FLOOR");
-        const int want_floor = fe && *fe ? atoi(fe) : xt_cuda() ? 16 : v41_tier_shares_ram() ? c->n_activated + 2 : 0;
+        int uma_amd = 0;
+#ifdef COLI_VULKAN
+        uma_amd = !xt_cuda() && v41_tier_shares_ram() && v41_uma_target_ok("deepseek_v41", coli_vk_device_name());
+#endif
+        const int want_floor = fe && *fe ? atoi(fe) : xt_cuda() ? 16 : v41_tier_shares_ram() ? v41_uma_floor_slots(uma_amd, c->n_activated) : 0;
         if (want_floor > floor_slots) floor_slots = want_floor;
         if (floor_slots > cap) floor_slots = cap;
         if (floor_slots < c->n_activated) floor_slots = c->n_activated;
@@ -7679,7 +7765,7 @@ static void vk_tier_start(Model *m, const char *snap, int cap) {
     size_t draft_reserve = 0;
     if (m->spec.active) {
         for (int part = 0; part < V41_EXPERT_TENSORS; part++)
-            draft_reserve += ((size_t)stage_part_bytes(m, part) + ST_DIRECT_ALIGN)
+            draft_reserve += ((size_t)stage_part_bytes(m, part) + 2 * ST_DIRECT_ALIGN)
                            * (size_t)m->ecap * (size_t)c->n_mtp;
     }
     g_v41_cache_floor = floor_slots;

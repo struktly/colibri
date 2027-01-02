@@ -81,5 +81,15 @@ int main(void) {
     assert(v41_uma_kv_prefix_on("", 1));
     assert(v41_uma_kv_prefix_on("1", 1));
     assert(!v41_uma_kv_prefix_on("0", 1));
+    assert(v41_uma_floor_slots(0, 6) == 8);
+    assert(v41_uma_floor_slots(1, 6) == 10);
+    assert(v41_uma_reuse_active(1, 0, 1, v41_uma_floor_slots(1, 6), 6));
+    assert(v41_uma_floor_slots(1, 0) == 0);
+    assert(v41_gx_expert_ilv16(NULL, 0) == 1);
+    assert(v41_gx_expert_ilv16("", 0) == 1);
+    assert(v41_gx_expert_ilv16(NULL, 1) == 0);
+    assert(v41_gx_expert_ilv16("", 1) == 0);
+    assert(v41_gx_expert_ilv16("1", 1) == 1);
+    assert(v41_gx_expert_ilv16("0", 0) == 0);
     return 0;
 }
